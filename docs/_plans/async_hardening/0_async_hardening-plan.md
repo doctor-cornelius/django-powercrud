@@ -9,10 +9,12 @@
 - ✅ Phase A complete on 2026-11-04: contracts, qualification, test separation, server verification, and infrastructure follow-ups reviewed ([handoff](0_async_hardening-notes.md#phase-a-completion-and-handoff)).
 - ✅ B1 technical specification complete on 2026-11-07; configuration, modules/interfaces, compatibility, identity lookup, and implementation handoff are recorded in the [Phase B notes](phase_B/phase_B_notes.md#b1-technical-specification--2026-11-07).
 - ✅ Phase B complete on 2026-11-07: q2 isolation, coordinator separation, compatibility review/repairs, assertion ownership, and server verification are recorded in the [handoff](0_async_hardening-notes.md#phase-b-completion-and-handoff). django-q2 remains the only execution backend; issues 1–13 remain open.
+- ✅ C1–C7 implementation and verification are complete for the scope recorded in the [Phase C plan](phase_C/phase_C_plan.md) and [notes](phase_C/phase_C_notes.md). Shared hardening issues still require their individual acceptance evidence.
+- ✅ C6 reconciliation and force cleanup passed verification after the [review corrections](phase_C/phase_C_notes.md#c6-review-corrections--2026-11-30). Shared hardening issues 1–13 remain open pending their individual acceptance evidence.
 
 ## Next
 
-- 🔳 Continue the [Phase C technical discussion](phase_C/phase_C_notes.md#open-technical-decisions); sequence and C1 error-handling direction are [agreed](phase_C/phase_C_notes.md#agreed-discussion-decisions--2026-11-07), with implementation on hold.
+- ✅ C7 consumer alignment and verification completed for the recorded scope ([C7 evidence](phase_C/phase_C_notes.md#c7-consumer-alignment-and-handoff-evidence--2026-11-30)).
 
 ## ✅ Phase A: Define ownership and behavior
 
@@ -36,15 +38,15 @@ Detailed work: [Phase B plan](phase_B/phase_B_plan.md) and [notes](phase_B/phase
 
 ## Phase C: Harden configuration and lifecycle
 
-Detailed discussion draft: [Phase C plan](phase_C/phase_C_plan.md) and [notes](phase_C/phase_C_notes.md).
+Detailed work: [Phase C plan](phase_C/phase_C_plan.md) and [notes](phase_C/phase_C_notes.md).
 
-1. 🔳 Keep dormant imports safe and make explicit background-task use produce targeted configuration errors, with consistent enablement, inactivity logs, and cleanup rules; pass misconfiguration regressions ([issues 1–4](0_async_hardening-notes.md#key-async-hardening-issues)).
-2. 🔳 Preserve manager identity/configuration through launch, worker context, completion, and descendant conflict registration ([issue 12](0_async_hardening-notes.md#key-async-hardening-issues)).
-3. 🔳 Preserve truthful terminal status and operation results across queue execution, progress polling, lifecycle events, and dashboard persistence ([issues 6–7](0_async_hardening-notes.md#key-async-hardening-issues)).
-4. 🔳 Make launch registration and lifecycle ordering safe for fast workers and synchronous execution without resetting newer progress ([issue 8](0_async_hardening-notes.md#key-async-hardening-issues)).
-5. 🔳 Prevent concurrent registry updates from losing active tasks and make lock acquisition, release, expiration, and cache failure handling safe ([issues 9–10](0_async_hardening-notes.md#key-async-hardening-issues)).
-6. 🔳 Reconcile queued, running, unknown, and abandoned work without inferring abandonment from a missing result row or success from missing progress ([issues 6 and 11](0_async_hardening-notes.md#key-async-hardening-issues)).
-7. 🔳 Keep sample demonstrations aligned with the corrected launch, progress, failure, and cleanup contracts; record any example changes against the [coverage matrix](0_async_hardening-notes.md#sample-demonstration-coverage-matrix) ([D1–D6](0_async_hardening-notes.md#sample-demonstration-coverage-matrix)).
+1. ✅ Keep dormant imports safe, make explicit background-task use produce targeted configuration errors, and preserve existing task operations after launches are disabled ([issues 1–4](0_async_hardening-notes.md#key-async-hardening-issues)).
+2. ✅ Preserve manager identity/configuration through launch, worker context, completion, and descendant conflict registration ([issue 12](0_async_hardening-notes.md#key-async-hardening-issues)).
+3. ✅ Preserve truthful terminal status and operation results across queue execution, progress polling, lifecycle events, and dashboard persistence ([issues 6–7](0_async_hardening-notes.md#key-async-hardening-issues)).
+4. ✅ Make launch registration and lifecycle ordering safe for fast workers and synchronous execution without resetting newer progress ([issue 8](0_async_hardening-notes.md#key-async-hardening-issues)).
+5. ✅ Prevent concurrent registry updates from losing active tasks and make lock acquisition, release, expiration, and cache failure handling safe within the verified C5 scope ([issues 9–10](0_async_hardening-notes.md#key-async-hardening-issues)).
+6. ✅ Reconcile queued, running, unknown, and abandoned work without inferring abandonment from a missing result row or success from missing progress; see [C6 evidence](phase_C/phase_C_notes.md#c6-reconcile-conservatively-and-expose-force-cleanup) ([issues 6 and 11](0_async_hardening-notes.md#key-async-hardening-issues)).
+7. ✅ Keep sample demonstrations aligned with the corrected launch, progress, failure, and cleanup contracts ([D1–D6 evidence](phase_C/phase_C_notes.md#c7-consumer-alignment-and-handoff-evidence--2026-11-30)).
 
 ## Phase D: Verify separation and document the contract
 
@@ -53,6 +55,7 @@ Detailed discussion draft: [Phase C plan](phase_C/phase_C_plan.md) and [notes](p
 3. 🔳 Pass focused regressions and appropriate integration checks in the full Compose environment; record results and update the hardening register only for verified outcomes ([issues 1–13](0_async_hardening-notes.md#key-async-hardening-issues)).
 4. 🔳 Correct reusable examples, document enablement and minimal-settings tests, update README, async guides/reference and release notes, and record extraction readiness ([issue 5](0_async_hardening-notes.md#key-async-hardening-issues)).
 5. 🔳 Verify async sample presentation and observed outcomes under DaisyUI and Bootstrap; keep settings/dependency permutations in automated tests ([D1–D7](0_async_hardening-notes.md#sample-demonstration-coverage-matrix)).
+6. 🔳 Review the sample dashboard approach with the user; decide whether its task list or progress detail needs usability improvements, and record the decision and any agreed follow-up before closing D5.
 
 ## Phase E: Extract the standalone package
 

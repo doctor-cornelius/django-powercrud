@@ -75,6 +75,8 @@ def rebuild_project(project_id, *, task_key=None, manager_class=None, **kwargs):
 
 - Workers can be regular functions or dotted-path strings.
 - Always return a result payload (serialisable) so completion hooks can persist it.
+- Ordinary `False`, `None`, and dictionary returns count as successful function returns. To report business failure or partial completion, return `BusinessOutcome` from `powercrud.async_outcomes`; see the [async reference](../reference/async.md#progress--htmx-endpoint).
+- Unknown task status means the available evidence is insufficient. The built-in views explain why and stop polling after 30 seconds; refresh starts a new observation window.
 
 ---
 
@@ -159,7 +161,7 @@ If you send outbound webhooks here, treat the handler as your integration point 
 
 All the same tooling applies:
 
-- `python manage.py pcrud_cleanup_async` clears stale locks/progress.
+- `python manage.py pcrud_cleanup_async` reconciles retained task evidence and clears safe stale locks/progress, even when new async launches are disabled. Use `--force-task TASK_KEY --reason "..."` only after reviewing the possible effects of an execution that may still be running.
 - `AsyncManager.cleanup_completed_tasks()` returns a summary dict if you want to run it yourself.
 - Scheduled cleanup via `powercrud.schedules.cleanup_async_artifacts`.
 

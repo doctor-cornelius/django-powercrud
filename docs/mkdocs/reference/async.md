@@ -61,18 +61,15 @@ This distinction is intentional: PowerCRUD owns task coordination, progress, and
 1. **Launch** – The view (via `AsyncMixin`) generates a UUID, optionally reserves locks (`add_conflict_ids`), seeds a progress key, and enqueues a worker via `django_q.tasks.async_task`. The manager class path/config is stored with the task.
 2. **Worker execution** – The worker rehydrates the same manager (`AsyncManager.resolve_manager`), resolves any configured bulk update persistence backend, updates progress (`update_progress`), and returns a serialisable result.
 3. **Completion hook** – `powercrud.async_hooks.task_completion_hook` resolves the manager again, removes locks/progress, emits lifecycle events (`complete`, `fail`, always followed by `cleanup`), and persists any dashboard data.
-4. **Cleanup** – `AsyncManager.cleanup_completed_tasks()` (and the `pcrud_cleanup_async` command) reconcile the “active task” cache with `django_q.Task`, removing stale locks/progress/dashboard records if a worker died mid-flight.
+4. **Cleanup** – `AsyncManager.cleanup_completed_tasks()` and the `pcrud_cleanup_async` command reconcile active and indexed entries using terminal evidence and release only the task's own resources. A missing q2 result leaves execution uncertain. Cleanup remains available when new launches are disabled; interrupted cleanup is retried from its retained journal.
 
 ### Cache design
 
-PowerCRUD uses a “dual key” cache strategy so locks and cleanup are reliable:
+The coordinator keeps a shared active registry and a record of the resources held by each reservation. It releases resources only while the matching reservation still owns them. One task can register overlapping sets of descendant resources. Progress remains available through the existing progress endpoint.
 
-- **Lock keys**: `powercrud:conflict:model:{app_label.Model}:{pk}` → `task_name`. Created with `cache.add` for atomicity—if another task holds the lock, reservation fails.
-- **Tracking set**: `powercrud:async:conflict:{task_name}` → set of lock keys held by this task. Used during cleanup to delete all locks for a task without scanning the cache blindly.
-- **Progress key**: `powercrud:async:progress:{task_name}` → latest status/progress string (or `pending`). Polled by HTMX.
-- **Active tasks**: `powercrud:async:active_tasks` → set of task names still considered active. Cleaned by `cleanup_completed_tasks`.
+Set `CACHE_NAME` to a shared Redis or Django `DatabaseCache` alias for async coordination.
 
-Always configure a **shared** cache (Redis, Memcached, DatabaseCache). LocMem/Dummy caches will break conflict detection and progress because the worker and web processes maintain separate memory.
+Drain queued and running jobs before deploying the C5 coordination format to every launcher and worker. Keep their clocks synchronized. Running jobs renew their leases independently of the q2 broker receipt timeout. A repeated delivery can run the callable only when retries were explicitly enabled, the previous attempt has stopped and failed, and the reservation remains valid.
 
 ---
 
@@ -82,8 +79,10 @@ Always configure a **shared** cache (Redis, Memcached, DatabaseCache). LocMem/Du
 |---------|---------|---------|
 | `ASYNC_ENABLED` | `False` | Global master switch for async features. |
 | `CACHE_NAME` | `'default'` | Cache alias used for locks/progress. |
-| `CONFLICT_TTL` | `3600` | TTL (seconds) for conflict lock entries. |
+| `CONFLICT_TTL` | `3600` | Positive start window and running lease duration, in seconds. |
 | `PROGRESS_TTL` | `7200` | TTL (seconds) for progress entries. |
+| `TERMINAL_RESULT_TTL` | `86400` | Logical retention period (seconds) for terminal outcomes, measured from completion. |
+| `TERMINAL_RESULT_MAX_BYTES` | `16384` | Maximum serialized size of retained display details (minimum 1024 bytes). |
 | `CLEANUP_GRACE_PERIOD` | `86400` | Grace period before scheduled cleanup reclaims tasks. |
 | `MAX_TASK_DURATION` | `3600` | Consider tasks “stuck” after this duration (can trigger cleanup). |
 | `CLEANUP_SCHEDULE_INTERVAL` | `300` | Suggested interval (seconds) when scheduling cleanup via django-q2. |
@@ -122,15 +121,34 @@ manager.validate_async_system()    # cache + qcluster
 
 ## Progress & HTMX endpoint
 
-The polling endpoint uses `AsyncManager.as_view()` (exposed via `AsyncManager.get_url()` or the namespaced `get_urlpatterns()`). Polling stops when the manager returns HTTP 286 with a final status:
+The polling endpoint uses `AsyncManager.as_view()` (exposed via `AsyncManager.get_url()` or the namespaced `get_urlpatterns()`). Responses include `status`, `terminal`, `reason`, and bounded `outcome` details. Missing or uncertain evidence reports `unknown`; it is not interpreted as success. The built-in modal and dashboard views poll once per second and stop after 30 seconds of continuous uncertainty, offering a manual refresh. A terminal observation or exhausted viewing budget returns HTTP 286.
 
 ```json
 {
   "task_name": "...",
   "status": "success",
-  "progress": "Completed successfully!"
+  "terminal": true,
+  "reason": null,
+  "progress": "Completed successfully!",
+  "outcome": {"business_status": null, "message": null}
 }
 ```
+
+Worker return values retain ordinary Python semantics: `False`, `None`, and dictionaries are successful function returns. A worker that needs to report a business failure or partial result must return `BusinessOutcome` explicitly:
+
+```python
+from powercrud.async_outcomes import BusinessOutcome
+
+return BusinessOutcome(
+    status="partial",
+    processed_count=8,
+    total_count=10,
+    message="Two records could not be updated.",
+    errors=[{"record_id": 42, "message": "Permission denied"}],
+)
+```
+
+Execution failure and optional reporting/callback failure are recorded separately. PowerCRUD does not retry business operations automatically. The retained terminal snapshot is logically available for `TERMINAL_RESULT_TTL` from completion and is independent of progress expiry and dashboard history.
 
 If you need to integrate the progress API elsewhere, import the view and mount it under your own URL. The modal markup in PowerCRUD’s templates is an example you can copy.
 

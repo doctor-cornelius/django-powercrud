@@ -1,14 +1,18 @@
 """PowerCRUD compatibility layer for the reusable async coordinator."""
 
-import importlib
 import logging
+import warnings
 import uuid
+from collections.abc import Mapping
 from typing import Callable
 
+from django.apps import apps
 from django.urls import include, path
+from django.core.exceptions import ImproperlyConfigured
 
 from powercrud.conf import DEFAULTS, get_powercrud_setting
 from powercrud._coordinator.config import CoordinatorConfig
+from powercrud._coordinator.exceptions import AsyncConfigurationError, AsyncDisabledError
 from powercrud._coordinator.manager import AsyncManager as CoordinatorAsyncManager
 from powercrud._coordinator.q2 import Q2Adapter
 from powercrud._coordinator.reconstruction import construct_manager
@@ -20,18 +24,27 @@ log = logging.getLogger(__name__)
 
 def _powercrud_coordination_config():
     """Translate public PowerCRUD settings into explicit coordinator values."""
-    return CoordinatorConfig(
-        enabled=get_powercrud_setting("ASYNC_ENABLED", DEFAULTS["ASYNC_ENABLED"]),
-        cache_name=get_powercrud_setting("CACHE_NAME", DEFAULTS["CACHE_NAME"]),
-        conflict_ttl=get_powercrud_setting("CONFLICT_TTL", DEFAULTS["CONFLICT_TTL"]),
-        progress_ttl=get_powercrud_setting("PROGRESS_TTL", DEFAULTS["PROGRESS_TTL"]),
-        cleanup_grace_period=get_powercrud_setting(
-            "CLEANUP_GRACE_PERIOD", DEFAULTS["CLEANUP_GRACE_PERIOD"]
-        ),
-        max_task_duration=get_powercrud_setting(
-            "MAX_TASK_DURATION", DEFAULTS["MAX_TASK_DURATION"]
-        ),
-    )
+    try:
+        return CoordinatorConfig(
+            enabled=get_powercrud_setting("ASYNC_ENABLED", DEFAULTS["ASYNC_ENABLED"]),
+            cache_name=get_powercrud_setting("CACHE_NAME", DEFAULTS["CACHE_NAME"]),
+            conflict_ttl=get_powercrud_setting("CONFLICT_TTL", DEFAULTS["CONFLICT_TTL"]),
+            progress_ttl=get_powercrud_setting("PROGRESS_TTL", DEFAULTS["PROGRESS_TTL"]),
+            cleanup_grace_period=get_powercrud_setting(
+                "CLEANUP_GRACE_PERIOD", DEFAULTS["CLEANUP_GRACE_PERIOD"]
+            ),
+            max_task_duration=get_powercrud_setting(
+                "MAX_TASK_DURATION", DEFAULTS["MAX_TASK_DURATION"]
+            ),
+            terminal_result_ttl=get_powercrud_setting(
+                "TERMINAL_RESULT_TTL", DEFAULTS["TERMINAL_RESULT_TTL"]
+            ),
+            terminal_result_max_bytes=get_powercrud_setting(
+                "TERMINAL_RESULT_MAX_BYTES", DEFAULTS["TERMINAL_RESULT_MAX_BYTES"]
+            ),
+        )
+    except ImproperlyConfigured as exc:
+        raise AsyncConfigurationError(str(exc)) from exc
 
 
 class AsyncManager(CoordinatorAsyncManager):
@@ -41,12 +54,15 @@ class AsyncManager(CoordinatorAsyncManager):
 
     def __init__(self, *, coordination_config=None, executor=None):
         """Build a public manager with an explicit or translated configuration."""
-        self.cleanup_schedule_interval = get_powercrud_setting(
-            "CLEANUP_SCHEDULE_INTERVAL", DEFAULTS["CLEANUP_SCHEDULE_INTERVAL"]
-        )
-        self._probe_timeout_ms = get_powercrud_setting(
-            "QCLUSTER_PROBE_TIMEOUT_MS", DEFAULTS["QCLUSTER_PROBE_TIMEOUT_MS"]
-        )
+        try:
+            self.cleanup_schedule_interval = get_powercrud_setting(
+                "CLEANUP_SCHEDULE_INTERVAL", DEFAULTS["CLEANUP_SCHEDULE_INTERVAL"]
+            )
+            self._probe_timeout_ms = get_powercrud_setting(
+                "QCLUSTER_PROBE_TIMEOUT_MS", DEFAULTS["QCLUSTER_PROBE_TIMEOUT_MS"]
+            )
+        except ImproperlyConfigured as exc:
+            raise AsyncConfigurationError(str(exc)) from exc
         binding = current_binding()
         super().__init__(
             coordination_config=(
@@ -69,6 +85,13 @@ class AsyncManager(CoordinatorAsyncManager):
             self._probe_timeout_ms if timeout_ms is None else timeout_ms
         )
 
+    def _async_launch_enabled(self):
+        """Read current PowerCRUD launch permission, not a retained snapshot."""
+        try:
+            return get_powercrud_setting("ASYNC_ENABLED", DEFAULTS["ASYNC_ENABLED"])
+        except ImproperlyConfigured as exc:
+            raise AsyncConfigurationError(str(exc)) from exc
+
     def launch_async_task(
         self,
         func: Callable,
@@ -83,21 +106,83 @@ class AsyncManager(CoordinatorAsyncManager):
         cached=False,
         broker=None,
         q_options=None,
+        ack_failure=None,
         **kwargs,
     ) -> str:
         """Launch using the established PowerCRUD signature and UUID convention."""
         worker_args = list(args)
         key = task_key
+        task_name_alias = kwargs.pop("task_name", None)
+        options = {
+            "hook": "powercrud.async_hooks.task_completion_hook",
+            "group": group,
+            "timeout": timeout,
+            "sync": sync,
+            "cached": cached,
+            "broker": broker,
+            "task_name": key,
+            "q_options": q_options,
+        }
+        if ack_failure is not None:
+            options["ack_failure"] = ack_failure
+        elif not (isinstance(q_options, Mapping) and "ack_failure" in q_options):
+            configured_ack = getattr(self.qcluster_settings, "get", lambda *_: None)("ack_failures")
+            options["ack_failure"] = True if configured_ack is None else configured_ack
+        q_options_task_name = q_options.get("task_name") if isinstance(q_options, Mapping) else None
+        aliases = [value for value in (task_name_alias, q_options_task_name) if value is not None]
+        if key is not None and any(alias != key for alias in aliases):
+            raise AsyncConfigurationError("task_key conflicts with task_name or q_options.task_name.")
+        if key is None and aliases:
+            if any(alias != aliases[0] for alias in aliases):
+                raise AsyncConfigurationError("task_name conflicts with q_options.task_name.")
+            key = aliases[0]
         if key is None and worker_args and isinstance(worker_args[-1], str):
             try:
                 uuid.UUID(worker_args[-1])
                 key = worker_args.pop()
+                warnings.warn(
+                    "Passing task_key as the final positional UUID is deprecated; use task_key=.",
+                    DeprecationWarning,
+                    stacklevel=2,
+                )
             except (ValueError, TypeError):
                 pass
         if key is None:
             key = self.generate_task_name()
+        if not isinstance(key, str) or not key.strip():
+            raise AsyncConfigurationError("task_key must be a non-empty string.")
+        manager_spec = self.get_manager_spec()
+        manager_path = manager_spec.class_path
+        manager_config = manager_spec.config
+        supplied_path = kwargs.pop("manager_class", manager_path)
+        supplied_config = kwargs.pop("manager_config", manager_config)
+        if supplied_path != manager_path or supplied_config != manager_config:
+            raise AsyncConfigurationError("Caller manager metadata conflicts with the selected manager instance.")
+        coordinator_snapshot = self.get_coordination_config().to_snapshot()
+        caller_snapshot = kwargs.pop("_coordinator_config", coordinator_snapshot)
+        if caller_snapshot != coordinator_snapshot:
+            raise AsyncConfigurationError("Caller coordinator metadata conflicts with the selected manager instance.")
         worker_kwargs = dict(kwargs)
-        worker_kwargs.setdefault("task_key", key)
+        worker_kwargs.update({
+            "task_key": key,
+            "manager_class": manager_path,
+            "manager_config": manager_config,
+            "_coordinator_config": coordinator_snapshot,
+        })
+        from .async_write_protection import APP_NAME, validate_write_protection
+
+        if apps.is_installed(APP_NAME):
+            from .tasks import bulk_delete_task, bulk_update_task
+
+            if func in (
+                bulk_delete_task, bulk_update_task,
+                "powercrud.tasks.bulk_delete_task", "powercrud.tasks.bulk_update_task",
+            ):
+                model_path = worker_args[0] if worker_args else worker_kwargs.get("model_path")
+                if model_path:
+                    validate_write_protection(apps.get_model(model_path))
+                worker_kwargs["_require_write_protection"] = True
+        options["task_name"] = key
         return self._launch(
             TaskCall(
                 func=func,
@@ -107,47 +192,39 @@ class AsyncManager(CoordinatorAsyncManager):
                 conflict_ids=conflict_ids,
                 user=user,
                 affected_objects=affected_objects,
+                manager=manager_spec,
+                coordination=coordinator_snapshot,
+                execution_options=options,
             ),
-            options={
-                "hook": "powercrud.async_hooks.task_completion_hook",
-                "group": group,
-                "timeout": timeout,
-                "sync": sync,
-                "cached": cached,
-                "broker": broker,
-                "task_name": key,
-                "q_options": q_options,
-            },
+            options=options,
         )
 
     @classmethod
     def resolve_manager(cls, manager_class_path, config=None):
-        """Resolve a legacy manager with scoped coordination configuration."""
+        """Resolve an explicit manager path without hiding invalid metadata."""
         if not manager_class_path:
             return cls()
-        target_path = manager_class_path
+        binding = current_binding()
         try:
-            module_path, class_name = target_path.rsplit(".", 1)
-            manager_cls = getattr(importlib.import_module(module_path), class_name)
-            if not issubclass(manager_cls, AsyncManager):
-                raise TypeError(f"{target_path} is not an AsyncManager subclass")
             return construct_manager(
-                ManagerSpec(class_path=target_path, config=config, completion_style="legacy"),
-                coordination_config=(current_binding().config if current_binding() else _powercrud_coordination_config()),
+                ManagerSpec(class_path=manager_class_path, config=config, completion_style="legacy"),
+                coordination_config=(binding.config if binding else _powercrud_coordination_config()),
                 executor=(
-                    current_binding().executor
-                    if current_binding() and current_binding().executor is not None
+                    binding.executor
+                    if binding and binding.executor is not None
                     else Q2Adapter(probe_timeout_ms=get_powercrud_setting(
                         "QCLUSTER_PROBE_TIMEOUT_MS", DEFAULTS["QCLUSTER_PROBE_TIMEOUT_MS"]
                     ))
                 ),
-                legacy=True,
-                fallback_class_path=f"{cls.__module__}.{cls.__qualname__}",
+                legacy=False,
                 prepare_config=lambda target, value: cls._coerce_manager_config(target, value),
             )
+        except AsyncConfigurationError:
+            raise
         except Exception as exc:
-            log.warning("Failed to import manager '%s': %s. Falling back to AsyncManager", target_path, exc)
-            return cls()
+            raise AsyncConfigurationError(
+                f"Could not reconstruct explicitly selected manager '{manager_class_path}'."
+            ) from exc
 
     @staticmethod
     def _coerce_manager_config(manager_cls, config):
@@ -158,11 +235,10 @@ class AsyncManager(CoordinatorAsyncManager):
                     AsyncDashboardConfig,
                     ModelTrackingAsyncManager,
                 )
-
-                if issubclass(manager_cls, ModelTrackingAsyncManager):
-                    return AsyncDashboardConfig(**config)
-            except Exception:
+            except ImportError:
                 return config
+            if issubclass(manager_cls, ModelTrackingAsyncManager):
+                return AsyncDashboardConfig(**config)
         return config
 
     @classmethod
@@ -185,4 +261,9 @@ class AsyncManager(CoordinatorAsyncManager):
         return path(prefix, include(("powercrud.urls", "powercrud"), namespace="powercrud"))
 
 
-__all__ = ["AsyncManager", "CoordinatorConfig"]
+__all__ = [
+    "AsyncConfigurationError",
+    "AsyncDisabledError",
+    "AsyncManager",
+    "CoordinatorConfig",
+]

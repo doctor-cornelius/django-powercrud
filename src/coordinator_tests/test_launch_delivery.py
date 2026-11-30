@@ -1,0 +1,247 @@
+"""Exercise launch ordering across an isolated q2 ORM queue and worker process."""
+
+import os
+import subprocess
+import sys
+import uuid
+from datetime import timedelta
+from multiprocessing import get_context
+from pathlib import Path
+from queue import Queue
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep
+
+from django.conf import settings
+from django.test import TransactionTestCase
+from django.utils import timezone
+
+from coordinator_tests.managers import CoordinatorAsyncManager
+from coordinator_tests.workers import run_q2_receipt_worker
+
+
+class TestLaunchDelivery(TransactionTestCase):
+    """Use the real ORM broker and run q2 worker and monitor in a child process."""
+
+    def test_worker_finishes_before_broker_enqueue_returns(self):
+        """Completion and cleanup must hold when the launcher receives its ID late."""
+        from django_q.brokers.orm import ORM
+
+        manager = CoordinatorAsyncManager()
+        task_key = f"fast-worker-{uuid.uuid4()}"
+        before_return = []
+        child_code = (
+            "import sys; import django; django.setup(); "
+            "from django_q.tasks import _sync; _sync(sys.stdin.read())"
+        )
+
+        class FastWorkerBroker(ORM):
+            """Pause q2's enqueue return until a worker processes the signed package."""
+
+            def enqueue(self, package):
+                """Round-trip through the ORM queue and hand the payload to a child."""
+                receipt = super().enqueue(package)
+                if not manager.is_active_task(task_key):
+                    raise AssertionError("Active membership must exist before the broker delivers")
+                deliveries = self.dequeue()
+                if len(deliveries) != 1 or deliveries[0][0] != receipt:
+                    raise AssertionError("The isolated queue should deliver its one submitted task")
+                subprocess.run(
+                    [sys.executable, "-c", child_code],
+                    input=deliveries[0][1],
+                    text=True,
+                    env={**os.environ, "POWERCRUD_COORDINATOR_CACHE_DIR": settings.TEST_CACHE_DIR},
+                    check=True,
+                    timeout=15,
+                    capture_output=True,
+                )
+                self.acknowledge(receipt)
+                before_return.append(manager.get_task_observation(task_key))
+                return receipt
+
+        broker = FastWorkerBroker()
+        broker.list_key = task_key
+        try:
+            returned = manager.launch(
+                "coordinator_tests.workers.signal_context_worker",
+                "delivered",
+                task_key=task_key,
+                execution_options={"broker": broker, "sync": False, "cached": 60},
+            )
+            self.assertEqual(returned, task_key, "The logical key remains the return value")
+            self.assertEqual(len(before_return), 1, "The broker must finish one delivery before returning")
+            self.assertEqual(before_return[0]["status"], "success", "Worker completion must precede the enqueue return")
+            self.assertEqual(
+                manager.get_task_observation(task_key), before_return[0],
+                "Late launch return must preserve the terminal observation and timestamps",
+            )
+            self.assertFalse(manager.is_active_task(task_key), "Launch return must not undo worker cleanup")
+            self.assertIsNone(manager.get_progress(task_key), "Launch return must not recreate pending progress")
+        finally:
+            broker.purge_queue()
+
+    def test_worker_rejects_delivery_past_start_deadline(self):
+        """A separately delivered q2 job reports expiry without running its callable."""
+        from django_q.brokers.orm import ORM
+
+        manager = CoordinatorAsyncManager()
+        task_key = f"expired-{uuid.uuid4()}"
+        broker = ORM()
+        broker.list_key = task_key
+        try:
+            manager.launch(
+                "coordinator_tests.workers.raise_task_exception",
+                "The business callable should not run",
+                task_key=task_key,
+                conflict_ids={"test.Book": {uuid.uuid4()}},
+                execution_options={"broker": broker, "sync": False, "cached": 60},
+            )
+            receipt, package = broker.dequeue()[0]
+            child_code = (
+                "import sys, time, django; from unittest.mock import patch; django.setup(); "
+                "from django_q.tasks import _sync; "
+                "clock = patch('powercrud._coordinator.reservations.time', return_value=time.time() + 7200); "
+                "clock.start(); _sync(sys.stdin.read())"
+            )
+            subprocess.run(
+                [sys.executable, "-c", child_code], input=package, text=True,
+                env={**os.environ, "POWERCRUD_COORDINATOR_CACHE_DIR": settings.TEST_CACHE_DIR},
+                check=True, timeout=15, capture_output=True,
+            )
+            broker.acknowledge(receipt)
+            observation = manager.get_task_observation(task_key)
+            self.assertEqual(observation["status"], "failed", "Queue expiry is a terminal business outcome")
+            self.assertIn("expired before it could start", observation["details"]["message"])
+        finally:
+            broker.purge_queue()
+
+    def test_force_closed_queued_job_is_suppressed_by_real_q2_delivery(self):
+        """A queued receipt delivered after force cleanup cannot enter its callable."""
+        from django_q.brokers.orm import ORM
+
+        manager = CoordinatorAsyncManager()
+        task_key = f"force-closed-{uuid.uuid4()}"
+        marker = Path(settings.TEST_CACHE_DIR) / f"{uuid.uuid4()}.called"
+        broker = ORM()
+        broker.list_key = task_key
+        try:
+            manager.launch(
+                "coordinator_tests.workers.write_marker_worker",
+                str(marker),
+                task_key=task_key,
+                execution_options={"broker": broker, "sync": False, "cached": 60},
+            )
+            forced = manager.force_cleanup_task(task_key, reason="operator confirmed stale queued work")
+            self.assertEqual(forced["status"], "cleaned", "Force cleanup should close the queued reservation")
+            receipt, package = broker.dequeue()[0]
+            child_code = "import sys, django; django.setup(); from django_q.tasks import _sync; _sync(sys.stdin.read())"
+            subprocess.run(
+                [sys.executable, "-c", child_code],
+                input=package,
+                text=True,
+                env={**os.environ, "POWERCRUD_COORDINATOR_CACHE_DIR": settings.TEST_CACHE_DIR},
+                check=True,
+                timeout=15,
+                capture_output=True,
+            )
+            broker.acknowledge(receipt)
+            self.assertFalse(marker.exists(), "A force-closed delivery must not run its business callable")
+            self.assertFalse(manager.is_active_task(task_key), "Force closure must stay inactive after late delivery")
+        finally:
+            broker.purge_queue()
+
+    def test_receipt_redelivery_requires_a_confirmed_stop(self):
+        """Real q2 workers must suppress a duplicate and honor a configured retry."""
+        self._exercise_receipt_redelivery(crash=False)
+
+    def test_crashed_attempt_cannot_replay_after_reservation_expiry(self):
+        """A killed worker leaves an uncertain attempt until its reservation expires."""
+        self._exercise_receipt_redelivery(crash=True)
+
+    def _exercise_receipt_redelivery(self, *, crash):
+        """Control independent workers while exercising actual ORM receipts and q2 results."""
+        from django_q.brokers.orm import ORM
+        from django_q.models import OrmQ, Task
+        from django_q.monitor import monitor
+
+        manager = CoordinatorAsyncManager()
+        task_key = f"retry-{uuid.uuid4()}"
+        resource = uuid.uuid4()
+        conflicts = {"test.Book": {resource}}
+        broker = ORM()
+        broker.list_key = task_key
+        context = get_context("spawn")
+        children = []
+
+        def next_worker(delivery, *, advance_clock=False):
+            """Dispatch the broker package to a fresh worker process."""
+            result = context.Queue()
+            child = context.Process(
+                target=run_q2_receipt_worker,
+                args=(*delivery[::-1], result, settings.TEST_CACHE_DIR, advance_clock),
+            )
+            child.start()
+            children.append(child)
+            return result
+
+        def save_result(task):
+            """Run the real q2 monitor, including broker acknowledgement."""
+            outgoing = Queue()
+            outgoing.put(task)
+            outgoing.put("STOP")
+            monitor(outgoing, broker)
+
+        def redeliver(receipt):
+            """Synchronously advance the ORM receipt to its expiry boundary."""
+            OrmQ.objects.filter(pk=receipt).update(lock=timezone.now() - timedelta(seconds=1))
+            return broker.dequeue()[0]
+
+        try:
+            with TemporaryDirectory() as directory:
+                manager.launch(
+                    "coordinator_tests.workers.receipt_retry_worker", directory, task_key=task_key,
+                    conflict_ids=conflicts,
+                    execution_options={"broker": broker, "sync": False, "ack_failure": False},
+                )
+                delivery = broker.dequeue()[0]
+                first = next_worker(delivery)
+                original_worker = children[-1]
+                deadline = monotonic() + 8
+                started = Path(directory) / "started"
+                while not started.exists() and monotonic() < deadline:
+                    sleep(0.02)
+                self.assertTrue(started.exists(), "The first attempt must enter the callable")
+                receipt, _ = delivery
+                duplicate = next_worker(redeliver(receipt)).get(timeout=12)
+                self.assertNotIn("ack_id", duplicate, "A duplicate must not acknowledge a live attempt")
+                save_result(duplicate)
+                self.assertFalse(Task.objects.filter(name=task_key).exists(), "A duplicate must not create q2 results")
+                self.assertEqual(manager.check_conflict(conflicts), {resource}, "The live attempt must keep its reservation")
+
+                if crash:
+                    original_worker.terminate()
+                    original_worker.join(timeout=5)
+                    expired_delivery = next_worker(redeliver(receipt), advance_clock=True).get(timeout=12)
+                    save_result(expired_delivery)
+                    observed = manager.get_task_observation(task_key)
+                    self.assertEqual(observed["status"], "failed")
+                    self.assertIn("effects could not be confirmed", observed["details"]["message"])
+                    self.assertFalse(OrmQ.objects.filter(pk=receipt).exists(), "Expired work must not be delivered again")
+                    self.assertFalse(manager.check_conflict(conflicts), "A crashed attempt must not hold a live lock after expiry")
+                    return
+
+                (Path(directory) / "release").touch()
+                failed = first.get(timeout=12)
+                self.assertFalse(failed["success"], "The first attempt must stop with a retryable failure")
+                save_result(failed)
+                self.assertTrue(OrmQ.objects.filter(pk=receipt).exists(), "The failed receipt must remain retryable")
+                retry = next_worker(redeliver(receipt)).get(timeout=12)
+                self.assertEqual(retry["result"], "eligible retry", "The confirmed failure must permit the configured retry")
+                save_result(retry)
+                self.assertFalse(OrmQ.objects.filter(pk=receipt).exists(), "The successful retry must acknowledge the receipt")
+                self.assertEqual(manager.get_task_observation(task_key)["status"], "success")
+        finally:
+            for child in children:
+                if child.is_alive():
+                    child.terminate()
+                child.join(timeout=3)
+            broker.purge_queue()

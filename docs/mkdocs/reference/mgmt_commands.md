@@ -543,14 +543,18 @@ python manage.py pcrud_cleanup_async
 
 # Structured output for scripts/monitoring
 python manage.py pcrud_cleanup_async --json
+
+# Force cleanup one unresolved task after reviewing its possible effects
+python manage.py pcrud_cleanup_async --force-task TASK_KEY --reason "worker confirmed stopped"
 ```
 
 ### Behaviour
 
-- Skips execution when `POWERCRUD_SETTINGS["ASYNC_ENABLED"]` is `False`.
-- Inspects the cache of active tasks, checking `django_q.Task` for completion.
-- Removes conflict locks and progress entries when safe, then calls the configured async manager’s `cleanup_dashboard_data`.
-- Returns a summary dictionary (or JSON) detailing cleaned and skipped tasks.
+- Cleanup and reconciliation remain available when `POWERCRUD_SETTINGS["ASYNC_ENABLED"]` is `False`; that setting disables new launches.
+- Inspects active and indexed task identities, using retained terminal and q2 execution evidence before releasing resources. Missing results or lookup failures leave execution uncertain.
+- Removes conflict locks and progress entries when safe, then calls the configured async manager’s `cleanup_dashboard_data`. Interrupted cleanup remains discoverable for retry.
+- Returns successful, resumed, already completed, skipped, uncertain, and failed outcomes in text or JSON.
+- `--force-task` targets one retained task key and requires a nonblank `--reason`. Force cleanup may release protection while the worker is still running, and that worker may already have changed application data. Scheduled cleanup never forces tasks.
 
 ### Example summary
 

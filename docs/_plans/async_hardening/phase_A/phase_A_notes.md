@@ -112,6 +112,8 @@ Reconstruct the original importable manager class/config automatically for direc
 
 #### Questions to settle together
 
+See the [C5 backend scope decision](../phase_C/phase_C_notes.md#c5-protect-shared-registries-and-resource-ownership) for the revision to Q2's original backend list.
+
 Q1–Q10 are **RESOLVED** as recorded below on 2026-11-04. Question numbers and answers are retained for the clause/scenario references. Resolution records agreed direction, not an implemented fix or verified guarantee. There are no remaining A1 decision questions; technical investigation continues in A2.
 
 1. **Q1 — When should an async-opted view fall back to synchronous work? — RESOLVED.** **Answer:** Ordinary/core views and operations below the threshold run synchronously. An operation expected to run in the background must return a clear error for disabled or invalid async setup, rather than unexpectedly running inside the web request. Direct launches require explicit enablement too. `ASYNC_ENABLED=False` prevents new background launches while existing tasks can finish and clean up. This avoids unexpectedly slow requests/timeouts. A stopped worker can leave valid work queued; it does not justify synchronous fallback. **Agreed:** 2026-11-04. **Applies:** C2, S2; issues 2–3.

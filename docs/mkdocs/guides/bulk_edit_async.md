@@ -11,7 +11,7 @@ This is an opt-in production layer, not the next required step after synchronous
 - [Bulk editing (synchronous)](./bulk_edit_sync.md) completed.
 - [Async Manager](./async_manager.md) reviewed so you understand the infrastructure.
 - `django-q2` installed and a worker process ready (`python manage.py qcluster`).
-- Shared cache configured (Redis, DatabaseCache, etc.). LocMem/Dummy caches will not work.
+- Redis or Django `DatabaseCache` configured as the shared cache for async coordination.
 
 If you need a refresher on cache setup, see the checklist in the [async architecture reference](../reference/async.md#cache-design).
 
@@ -186,7 +186,7 @@ The modal polls this endpoint automatically and stops once it receives HTTP 286.
 1. **Launch** – The view reserves locks, creates a progress key, and enqueues `powercrud.tasks.bulk_update_task` or `bulk_delete_task`.
 2. **Worker** – The task runs inside `qcluster`, updates progress (e.g., `updating: 3/20`), and for bulk update resolves the configured persistence backend before performing the write.
 3. **Completion hook** – `powercrud.async_hooks.task_completion_hook` cleans up locks/progress and fires lifecycle events (which the dashboard manager consumes).
-4. **Cleanup command** – If a worker dies midway, `python manage.py pcrud_cleanup_async` removes stale locks and progress entries.
+4. **Cleanup command** – Run `python manage.py pcrud_cleanup_async` to reconcile retained execution evidence. Missing results or a failed lookup leave work uncertain and protected; use `--force-task TASK_KEY --reason "..."` only after reviewing the possible effects of a worker that may still be running.
 
 You can run the cleanup manually or add `powercrud.schedules.cleanup_async_artifacts` to the qcluster schedule.
 
@@ -223,6 +223,14 @@ Full command/reference details live in [configuration reference](../reference/co
 | `bulk_update_persistence_backend_path` | `None` | import path string | Optional: route bulk update persistence through a worker-safe backend. |
 | `bulk_update_persistence_backend_config` | `None` | dict | Optional config payload passed to the backend constructor. |
 | `POWERCRUD_SETTINGS["ASYNC_ENABLED"]` | `False` | bool | Global master switch for async features. |
+
+### Optional write protection
+
+Built-in async bulk updates and deletes check the task lease before writing and again before commit. If a check detects lost ownership, the open transaction rolls back. There is an interval between the last cache check and the database commit.
+
+For a database-enforced handover, add `powercrud.contrib.async_write_protection` to `INSTALLED_APPS` and run Django's migration command on each database where protected bulk writes run. The guard and the write use the same transaction. A replacement worker takes over when it acquires the database guard. An open transaction can delay handover until it commits or rolls back. Once the new attempt takes over, an old attempt cannot commit a protected write.
+
+The optional app covers the built-in bulk persistence path and its declared descendants. Custom code can use `powercrud.async_context.check_task_ownership()` as part of enforcing ownership where it writes. The optional migration applies only to projects that install the app.
 | `CACHE_NAME` | `'default'` | cache alias | Cache used for locks and progress. |
 | `CONFLICT_TTL`, `PROGRESS_TTL` | `3600`, `7200` | seconds | TTLs for lock/progress entries. |
 | `CLEANUP_GRACE_PERIOD` | `86400` | seconds | How long to keep tasks in the active set. |

@@ -3,10 +3,12 @@
 from powercrud._coordinator.context import (
     TaskContext,
     _task_context,
+    check_task_ownership,
     get_current_task,
     skip_nested_async,
     task_context,
 )
+from powercrud._coordinator.exceptions import DescendantConflictError
 
 
 def register_descendant_conflicts(model_path, ids):
@@ -25,7 +27,9 @@ def register_descendant_conflicts(model_path, ids):
 __all__ = [
     "TaskContext",
     "task_context",
+    "check_task_ownership",
     "get_current_task",
     "skip_nested_async",
     "register_descendant_conflicts",
+    "DescendantConflictError",
 ]

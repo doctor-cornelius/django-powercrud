@@ -1,7 +1,10 @@
-from django.test import TestCase, RequestFactory
+from django.db import transaction
+from django.test import TestCase, RequestFactory, TransactionTestCase
 from django.utils import timezone
 from django.urls import reverse
 from datetime import date
+from multiprocessing import Value
+from queue import Queue
 import uuid
 from unittest.mock import Mock, patch
 
@@ -9,6 +12,7 @@ from django.contrib.auth import get_user_model
 
 from powercrud.async_context import task_context
 from powercrud import tasks
+from powercrud.async_outcomes import BusinessOutcome
 from powercrud.bulk_persistence import BulkUpdateExecutionContext
 
 from sample.async_manager import SampleAsyncManager
@@ -169,6 +173,23 @@ class SampleAsyncDashboardTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "task-detail")
 
+    def test_async_task_detail_shows_terminal_failure_and_reason(self):
+        """The task detail should show a saved failure and its useful error text."""
+        record = AsyncTaskRecord.objects.create(
+            task_name="task-detail-failed",
+            status=AsyncTaskRecord.STATUS.FAILED,
+            message="Update failed",
+            result_payload={"errors": [{"message": "Sample validation refused the update"}]},
+        )
+
+        response = self.client.get(
+            reverse("sample:async-dashboard-detail", args=[record.pk])
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Failed")
+        self.assertContains(response, "Sample validation refused the update")
+
 
 class SampleAsyncContextDemoTests(TestCase):
     def setUp(self):
@@ -188,13 +209,14 @@ class SampleAsyncContextDemoTests(TestCase):
         self.book.genres.add(self.genre)
 
     def test_book_save_streams_progress_inside_context(self):
-        with task_context("demo-task", "sample.async_manager.SampleAsyncManager"):
+        manager_instance = Mock()
+        with task_context(
+            "demo-task", "sample.async_manager.SampleAsyncManager", manager=manager_instance
+        ):
             with (
                 patch("sample.models.register_descendant_conflicts") as mock_register,
-                patch("sample.models.AsyncManager") as mock_manager_cls,
                 patch("sample.models.time.sleep", return_value=None),
             ):
-                manager_instance = mock_manager_cls.return_value
                 self.book.save()
 
         mock_register.assert_called_once_with("sample.Genre", [self.genre.id])
@@ -202,6 +224,10 @@ class SampleAsyncContextDemoTests(TestCase):
         args, kwargs = manager_instance.update_progress.call_args
         self.assertEqual(args[0], "demo-task")
         self.assertIn("processed child", args[1])
+        self.assertTrue(
+            all(call.args[0] == "demo-task" for call in manager_instance.update_progress.call_args_list),
+            "Every child progress update should keep the parent task key.",
+        )
 
     def test_book_save_without_context_runs_normally(self):
         with (
@@ -214,6 +240,37 @@ class SampleAsyncContextDemoTests(TestCase):
         mock_register.assert_not_called()
         mock_manager_cls.assert_not_called()
         mock_sleep.assert_called()
+
+    def test_sample_record_conflict_clears_after_task_releases_reservation(self):
+        """Reject the same edit while locked and save it after release."""
+        _login_sample_manager(self.client)
+        manager = SampleAsyncManager()
+        manager.cache.clear()
+        self.addCleanup(manager.cache.clear)
+        task_name = uuid.uuid4().hex
+        self.assertTrue(
+            manager.add_conflict_ids(task_name, {"sample.book": {self.book.pk}}),
+            "The job should acquire the book reservation.",
+        )
+        self.addCleanup(manager.remove_conflict_ids, task_name)
+        url = reverse("sample:bigbook-update", args=[self.book.pk])
+        payload = {
+            "title": "Edited book",
+            "author": self.author.pk,
+            "published_date": self.book.published_date.isoformat(),
+            "pages": self.book.pages,
+            "isbn": self.book.isbn,
+        }
+        blocked = self.client.post(url, payload)
+        self.assertContains(blocked, "bulk operation in progress", status_code=409)
+        self.book.refresh_from_db()
+        self.assertEqual(self.book.title, "Demo Book", "A conflict must leave the book unchanged.")
+
+        manager.remove_conflict_ids(task_name)
+        accepted = self.client.post(url, payload)
+        self.assertEqual(accepted.status_code, 302)
+        self.book.refresh_from_db()
+        self.assertEqual(self.book.title, payload["title"], "The edit should save after release.")
 
 
 class SampleBookFormDependencyTests(TestCase):
@@ -595,9 +652,20 @@ class SamplePersistenceTutorialHelperTests(TestCase):
                 ),
             )
 
-        self.assertFalse(
-            result,
-            "bulk_update_task should report failure when the configured sample async backend returns a handled validation refusal.",
+        self.assertEqual(
+            result.status,
+            "failed",
+            "bulk_update_task should report a failed business outcome when the sample async backend returns a handled validation refusal.",
+        )
+        self.assertIsInstance(result, BusinessOutcome, "The worker must opt into the explicit business outcome contract.")
+        self.assertEqual(result.processed_count, 0, "A rolled back sample batch must report zero committed updates.")
+        self.assertEqual(result.total_count, 1, "The outcome should preserve the submitted batch size.")
+        self.assertTrue(
+            any(
+                "refuses bulk bestseller promotion" in str(error)
+                for error in result.errors
+            ),
+            "The failed business outcome should retain the sample validation reason.",
         )
         manager.update_progress.assert_any_call(
             "sample-bulk-task",
@@ -808,4 +876,156 @@ class SampleBookBulkValidationTests(TestCase):
         self.assertFalse(
             book.bestseller,
             "The sample bulk validation rule should leave the persisted bestseller value unchanged after the handled error.",
+        )
+
+
+class SampleBookBulkLifecycleTests(TransactionTestCase):
+    """Follow sample bulk requests through a committed q2 delivery."""
+
+    def setUp(self):
+        """Isolate the queue and cache used by the sample manager."""
+        from django_q.brokers.orm import ORM
+
+        self.broker = ORM()
+        self.broker.list_key = uuid.uuid4().hex
+        self.addCleanup(self.broker.purge_queue)
+        cache = SampleAsyncManager().cache
+        cache.clear()
+        self.addCleanup(cache.clear)
+        _login_sample_manager(self.client)
+        self.author = Author.objects.create(name="Bulk lifecycle author")
+
+        launch = SampleAsyncManager.launch_async_task
+
+        def launch_on_test_queue(manager, *args, **kwargs):
+            """Use the real launcher with a queue owned by this test."""
+            return launch(manager, *args, broker=self.broker, **kwargs)
+
+        self.enterContext(patch.object(SampleAsyncManager, "launch_async_task", launch_on_test_queue))
+
+    def _book(self, title="Bulk lifecycle book"):
+        """Create a book eligible for the sample bulk operations."""
+        return Book.objects.create(
+            title=title,
+            author=self.author,
+            published_date=date(2024, 1, 7),
+            isbn=str(uuid.uuid4().int)[:13],
+            pages=113,
+        )
+
+    def _submit(self, books, *, delete=False):
+        """Submit the same bulk form as the Books screen."""
+        payload = {"bulk_submit": "1", "selected_ids[]": [book.pk for book in books]}
+        if delete:
+            payload["delete_selected"] = "1"
+        else:
+            payload.update(fields_to_update=["bestseller"], bestseller="true")
+        return self.client.post(
+            reverse("sample:bigbook-bulk-edit"), payload,
+            HTTP_HX_REQUEST="true", HTTP_HX_TARGET="content",
+        )
+
+    def _queue(self, books, *, delete=False):
+        """Verify submission is deferred to a real commit and expose the task key."""
+        with transaction.atomic():
+            response = self._submit(books, delete=delete)
+            self.assertContains(response, "Waiting to submit after the database commits.")
+            self.assertFalse(AsyncTaskRecord.objects.exists(), "History must wait for commit.")
+            self.assertNotIn("bulkEditQueued", response.headers.get("HX-Trigger", ""))
+        record = AsyncTaskRecord.objects.get()
+        self.assertContains(response, record.task_name)
+        self.assertEqual(record.status, AsyncTaskRecord.STATUS.PENDING)
+        poll = self.client.get(reverse("powercrud:async_progress"), {"task_name": record.task_name})
+        self.assertEqual(poll.status_code, 200, poll.content)
+        self.assertEqual(poll.json()["status"], "pending", "Polling should see the committed job.")
+        self.assertFalse(poll.json()["terminal"], "A queued job should keep polling.")
+        return record
+
+    def _deliver(self, record):
+        """Pass the actual queued message through q2's worker and monitor."""
+        from django_q.monitor import monitor
+        from django_q.signing import SignedPackage
+        from django_q.worker import worker
+
+        deliveries = self.broker.dequeue()
+        self.assertEqual(len(deliveries), 1, "The request should submit exactly one job.")
+        receipt, package = deliveries[0]
+        delivery = SignedPackage.loads(package)
+        self.assertEqual(delivery["name"], record.task_name, "Deliver the job from the request.")
+        delivery["ack_id"] = receipt
+        incoming, outgoing = Queue(), Queue()
+        incoming.put(delivery)
+        incoming.put("STOP")
+        worker(incoming, outgoing, Value("d", 0))
+        outgoing.put("STOP")
+        monitor(outgoing, self.broker)
+
+    def _assert_outcome(self, record, status, message):
+        """Check saved history, polling, and the detail view for the same task."""
+        record.refresh_from_db()
+        self.assertEqual(record.status, status, str(record.result_payload))
+        self.assertTrue(record.cleaned_up, "Completion should mark the task's artifacts cleaned.")
+        self.assertIn(message, record.result_payload)
+        poll = self.client.get(reverse("powercrud:async_progress"), {"task_name": record.task_name})
+        self.assertEqual(poll.status_code, 286, poll.content)
+        observation = poll.json()
+        self.assertEqual(observation["task_name"], record.task_name)
+        self.assertEqual(observation["status"], status)
+        self.assertEqual(observation["business_outcome"], status)
+        self.assertTrue(observation["terminal"], "Polling should stop on the saved outcome.")
+        self.assertIn(message, str(observation["outcome"]))
+        detail = self.client.get(reverse("sample:async-dashboard-detail", args=[record.pk]))
+        self.assertContains(detail, record.task_name)
+        self.assertContains(detail, record.get_status_display())
+        self.assertContains(detail, message)
+
+    def test_one_book_updates_synchronously(self):
+        """A selection below the threshold should update without creating a task."""
+        book = self._book()
+        response = self._submit([book])
+        self.assertIn("bulkEditSuccess", response.headers.get("HX-Trigger", ""))
+        book.refresh_from_db()
+        self.assertTrue(book.bestseller, "The request should persist the update synchronously.")
+        self.assertFalse(AsyncTaskRecord.objects.exists(), "No background job should be created.")
+
+    @patch("sample.models.time.sleep", return_value=None)
+    def test_one_book_deletes_synchronously(self, _sleep):
+        """A selection below the threshold should delete without creating a task."""
+        book = self._book()
+        response = self._submit([book], delete=True)
+        self.assertIn("bulkEditSuccess", response.headers.get("HX-Trigger", ""))
+        self.assertFalse(Book.objects.filter(pk=book.pk).exists(), "The request should delete the book.")
+        self.assertFalse(AsyncTaskRecord.objects.exists(), "No background job should be created.")
+
+    def test_queued_update_succeeds_and_shows_its_result(self):
+        """Two selected books should be updated by the submitted worker."""
+        books = [self._book("First update"), self._book("Second update")]
+        selected = Book.objects.filter(pk__in=[book.pk for book in books])
+        record = self._queue(books)
+        self.assertFalse(selected.filter(bestseller=True).exists(), "Changes must wait for delivery.")
+        self._deliver(record)
+        self.assertEqual(selected.filter(bestseller=True).count(), 2, "The worker should update both books.")
+        self._assert_outcome(record, AsyncTaskRecord.STATUS.SUCCESS, "Update completed")
+
+    @patch("sample.models.time.sleep", return_value=None)
+    def test_queued_delete_succeeds_and_shows_its_result(self, _sleep):
+        """Two selected books should be deleted by the submitted worker."""
+        books = [self._book("First deletion"), self._book("Second deletion")]
+        selected = Book.objects.filter(pk__in=[book.pk for book in books])
+        record = self._queue(books, delete=True)
+        self.assertEqual(selected.count(), 2, "Deletions must wait for delivery.")
+        self._deliver(record)
+        self.assertFalse(selected.exists(), "The worker should delete both books.")
+        self._assert_outcome(record, AsyncTaskRecord.STATUS.SUCCESS, "Delete completed")
+
+    def test_queued_validation_failure_keeps_the_reason_and_rolls_back(self):
+        """The rejected batch should preserve both books and explain the failure."""
+        ordinary = self._book()
+        protected = self._book(Book.BULK_VALIDATION_SAMPLE_TITLE)
+        record = self._queue([ordinary, protected])
+        self._deliver(record)
+        selected = Book.objects.filter(pk__in=[ordinary.pk, protected.pk])
+        self.assertEqual(selected.filter(bestseller=False).count(), 2, "Neither change should commit.")
+        self._assert_outcome(
+            record, AsyncTaskRecord.STATUS.FAILED, "refuses bulk bestseller promotion",
         )
