@@ -881,9 +881,11 @@ def test_changing_favourite_populated_filter_applies_immediately(
     expect(page.locator("#filter-form input[name='title']")).to_have_value(target_book.title)
     expect(page.locator("#filtered_results")).to_contain_text(target_book.title)
     expect(page.locator("#filtered_results")).not_to_contain_text(replacement_book.title)
+    wait_for_htmx_idle(page)
     open_filters_panel(page)
 
     title_filter = page.locator("#filter-form input[name='title']")
+    expect(title_filter).to_be_visible()
     title_filter.click()
     page.keyboard.press("Control+A")
     with page.expect_request(
@@ -2167,9 +2169,11 @@ def test_stale_dirty_remembered_favourite_auto_applies_after_shell_return(
     expect(page.locator("#filter-form input[name='title']")).to_have_value(target_book.title)
     expect(page.locator("#filtered_results")).to_contain_text(target_book.title)
     expect(page.locator("#filtered_results")).not_to_contain_text(other_book.title)
+    wait_for_htmx_idle(page)
     open_filters_panel(page)
 
     title_filter = page.locator("#filter-form input[name='title']")
+    expect(title_filter).to_be_visible()
     title_filter.click()
     page.keyboard.press("Control+A")
     page.keyboard.type(other_book.title)

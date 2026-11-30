@@ -1,0 +1,717 @@
+"""Regress repeated descendant locks through the real q2 execution path."""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
+from multiprocessing import Value, get_context
+import os
+from queue import Queue
+from threading import Event, current_thread
+from time import monotonic, sleep
+from types import SimpleNamespace
+from unittest.mock import patch
+from uuid import uuid4
+
+import pytest
+from django.db import connection
+
+
+@pytest.mark.parametrize("backend", ["redis", "database"])
+@pytest.mark.django_db(transaction=True)
+def test_sustained_lease_renewal_failure_prevents_stale_bulk_writes(
+    backend, monkeypatch, settings
+):
+    """A lost lease rolls back its open bulk transaction and preserves a replacement."""
+    from django.db import connections
+    from django.test.utils import override_settings
+
+    from powercrud._coordinator.cache_operations import ConditionalCache
+    from powercrud._coordinator.config import CoordinatorConfig
+    from powercrud._coordinator.lease import WorkerLease
+    from powercrud._coordinator.manager import AsyncManager
+    from powercrud._coordinator.context import get_current_task, task_context
+    from powercrud._coordinator.reservations import ReservationError, Reservations
+    from powercrud.mixins.bulk_mixin.operation_mixin import OperationMixin
+    from sample.models import Genre
+
+    if connection.vendor != "postgresql":
+        pytest.skip("C5.4 acceptance requires PostgreSQL for application data and DatabaseCache")
+
+    if backend == "redis":
+        password = os.environ.get("REDIS_PASSWORD")
+        redis_url = os.environ.get("C5_REDIS_URL")
+        if not password and not redis_url:
+            pytest.skip("Redis settings are unavailable in this test environment")
+        cache_config = {
+            "BACKEND": "django_redis.cache.RedisCache",
+            "LOCATION": redis_url or "redis://redis:6379/15",
+            "OPTIONS": {"PASSWORD": password} if password else {},
+            "KEY_PREFIX": f"c5-lease-{uuid4().hex}",
+        }
+    else:
+        cache_table = f"c5_lease_cache_{uuid4().hex[:16]}"
+        cache_config = {
+            "BACKEND": "django.core.cache.backends.db.DatabaseCache",
+            "LOCATION": cache_table,
+        }
+
+    cache_alias = f"c5_lease_{uuid4().hex[:8]}"
+    namespace = uuid4().hex
+    cache_settings = {**settings.CACHES, cache_alias: cache_config}
+    if backend == "database":
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"CREATE TABLE {connection.ops.quote_name(cache_table)} "
+                "(cache_key varchar(255) PRIMARY KEY, value text NOT NULL, "
+                "expires timestamp with time zone NOT NULL)"
+            )
+
+    old_task, replacement_task = f"old-{uuid4().hex}", f"new-{uuid4().hex}"
+    old_execution, replacement_execution = uuid4().hex, uuid4().hex
+    old_lease = replacement_lease = None
+    continue_old = Event()
+    first_write = Event()
+    renewed = Event()
+    outage = Event()
+    renewal_failures = []
+    old_progress = []
+
+    class BulkUpdateHarness(OperationMixin):
+        """Run the same protected bulk-update method used by PowerCRUD views."""
+
+        bulk_fields = ["name"]
+
+    harness = BulkUpdateHarness()
+    genres = [Genre.objects.create(name=f"Original {index}") for index in range(2)]
+    resource_ids = {"sample.genre": {genre.pk for genre in genres}}
+
+    def perform_update(task, lease, value, progress_callback=None):
+        """Run a protected bulk update inside the supplied async task context."""
+        with task_context(task, manager=manager):
+            get_current_task().lease = lease
+            return harness._perform_bulk_update(
+                Genre.objects.filter(pk__in=[genre.pk for genre in genres]).order_by("pk"),
+                bulk_fields=["name"],
+                fields_to_update=["name"],
+                field_data=[{
+                    "field": "name",
+                    "value": value,
+                    "info": {"type": "CharField", "is_relation": False, "is_m2m": False},
+                }],
+                progress_callback=progress_callback,
+            )
+
+    try:
+        with override_settings(CACHES=cache_settings):
+            manager = AsyncManager(coordination_config=CoordinatorConfig(
+                enabled=True,
+                cache_name=cache_alias,
+                key_namespace=namespace,
+                conflict_ttl=4,
+            ))
+            reservations = Reservations(manager)
+            reservations.prepare(old_task, old_execution)
+            assert manager.add_conflict_ids(old_task, resource_ids), (
+                "The original worker must reserve every bulk-updated row"
+            )
+            old_state, old_attempt = reservations.claim(
+                old_task, old_execution, retry=False, max_attempts=0
+            )
+            assert old_state == "claimed", "The original worker must claim a real lease attempt"
+            old_lease = WorkerLease(manager, old_task, old_attempt, monotonic())
+
+            original_read = ConditionalCache._read
+            original_renew = Reservations.renew
+
+            def fail_cache_reads_during_outage(_store, _key):
+                """Model a cache connection failure at the conditional-read boundary."""
+                if outage.is_set():
+                    raise OSError("Injected coordination-cache connection failure")
+                return original_read(_store, _key)
+
+            def observe_renewal(store, task, attempt):
+                """Record failed renewals and signal a confirmed backend renewal."""
+                try:
+                    result = original_renew(store, task, attempt)
+                except OSError:
+                    if task == old_task and outage.is_set():
+                        renewal_failures.append(monotonic())
+                    raise
+                if task == old_task and result:
+                    renewed.set()
+                return result
+
+            monkeypatch.setattr(ConditionalCache, "_read", fail_cache_reads_during_outage)
+            monkeypatch.setattr(Reservations, "renew", observe_renewal)
+
+            def pause_after_first_write(current, total):
+                """Hold the application transaction open after its first row save."""
+                old_progress.append((current, total))
+                if current == 1:
+                    first_write.set()
+                    if not continue_old.wait(15):
+                        raise AssertionError("The old worker was not released after lease handover")
+
+            def run_old_worker():
+                """Run the old worker and release its thread-local database connection."""
+                try:
+                    return perform_update(
+                        old_task, old_lease, "Stale write", pause_after_first_write
+                    )
+                finally:
+                    connections.close_all()
+
+            def check_old_ownership():
+                """Exercise the worker checkpoint while cache reads are failing."""
+                try:
+                    old_lease.check()
+                except ReservationError:
+                    return True
+                finally:
+                    connections.close_all()
+                return False
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                old_future = pool.submit(run_old_worker)
+                assert first_write.wait(5), "The old bulk update must pause after its first write"
+                assert renewed.wait(8), "The real backend must confirm a renewal before the outage"
+                outage.set()
+                ownership_future = pool.submit(check_old_ownership)
+                old_lease.thread.join(timeout=10)
+                assert not old_lease.thread.is_alive(), "The renewal thread must exit during the outage"
+                assert len(renewal_failures) >= 2, "The renewal thread must retry failed cache reads"
+                assert old_lease.lost.is_set() and monotonic() >= old_lease.cutoff, (
+                    "Sustained cache failures must reach the lease cutoff"
+                )
+                assert ownership_future.result(timeout=2), (
+                    "A worker ownership check must fail when renewal cannot be confirmed"
+                )
+                outage.clear()
+
+                reservations.prepare(replacement_task, replacement_execution)
+                handover_deadline = monotonic() + 8
+                while not manager.add_conflict_ids(replacement_task, resource_ids):
+                    assert monotonic() < handover_deadline, (
+                        "The replacement must acquire the rows after the old reservation expires"
+                    )
+                    sleep(0.1)
+                replacement_state, replacement_attempt = reservations.claim(
+                    replacement_task, replacement_execution, retry=False, max_attempts=0
+                )
+                assert replacement_state == "claimed", "The replacement must claim its own attempt"
+                replacement_lease = WorkerLease(
+                    manager, replacement_task, replacement_attempt, monotonic()
+                )
+                def replacement_owns_both_rows():
+                    """Check that both reservations still belong to the replacement."""
+                    return all(
+                        reservations.owner("sample.genre", genre.pk) == replacement_task
+                        for genre in genres
+                    )
+
+                assert replacement_owns_both_rows(), "The replacement must own both expired resources"
+                assert not reservations.renew(old_task, old_attempt), (
+                    "The expired attempt cannot renew after replacement, even before cleanup"
+                )
+                manager.remove_conflict_ids(old_task)
+                assert replacement_owns_both_rows(), "Closing the old task must preserve both reservations"
+
+                continue_old.set()
+                old_result = old_future.result(timeout=10)
+                assert old_result["success"] is False and old_result["success_records"] == 0, (
+                    "The stale bulk update must report failure after rolling back"
+                )
+                assert old_result["errors"] == [
+                    ("general", ["The background task lost its reservation."]),
+                ], "The old bulk update must fail because it lost its lease"
+                assert old_progress == [(1, 2)], "The old worker must stop after its first save"
+                assert list(
+                    Genre.objects.filter(pk__in=resource_ids["sample.genre"])
+                    .order_by("pk").values_list("name", flat=True)
+                ) == [genre.name for genre in genres], (
+                    "Both original names must remain before the replacement writes"
+                )
+                assert replacement_owns_both_rows(), "The stale worker must leave both reservations intact"
+
+                replacement_result = perform_update(
+                    replacement_task, replacement_lease, "Replacement write"
+                )
+                assert replacement_result["success"] is True, (
+                    "The replacement worker must commit after the old transaction rolls back"
+                )
+                assert list(Genre.objects.order_by("pk").values_list("name", flat=True)) == [
+                    "Replacement write", "Replacement write",
+                ], "Only the replacement's two writes should remain committed"
+    finally:
+        continue_old.set()
+        outage.clear()
+        if "manager" in locals():
+            with override_settings(CACHES=cache_settings):
+                for lease in (old_lease, replacement_lease):
+                    if lease is not None:
+                        lease.close()
+                        lease.thread.join(timeout=5)
+                manager.remove_conflict_ids(old_task)
+                manager.remove_conflict_ids(replacement_task)
+                if backend == "redis" and "reservations" in locals():
+                    logical_keys = [
+                        reservations.registry,
+                        reservations._task_key(old_task),
+                        reservations._task_key(replacement_task),
+                        *(
+                            reservations.resource_key(model, pk)
+                            for model, ids in resource_ids.items()
+                            for pk in ids
+                        ),
+                    ]
+                    for logical_key in logical_keys:
+                        client, redis_key = reservations.store._redis(logical_key)
+                        client.delete(redis_key)
+        connections.close_all()
+        if backend == "database":
+            with connection.cursor() as cursor:
+                cursor.execute(f"DROP TABLE IF EXISTS {connection.ops.quote_name(cache_table)}")
+
+
+@pytest.mark.parametrize("backend", ["redis", "database"])
+@pytest.mark.django_db(transaction=True)
+def test_force_close_and_terminal_admission_are_ordered_on_supported_backends(
+    backend, settings
+):
+    """Recover a result admitted between public force cleanup's read and close."""
+    from django.test.utils import override_settings
+
+    from powercrud._coordinator.config import CoordinatorConfig
+    from powercrud._coordinator.manager import AsyncManager
+    from powercrud._coordinator.reservations import Reservations
+    from powercrud._coordinator.state import get_terminal_record
+    from powercrud._coordinator.types import Completion, ExecutionRef, ResultLookup, TaskIdentity
+
+    if connection.vendor != "postgresql":
+        pytest.skip("C6 backend race acceptance requires PostgreSQL for DatabaseCache")
+    if backend == "redis":
+        password = os.environ.get("REDIS_PASSWORD")
+        redis_url = os.environ.get("C5_REDIS_URL")
+        if not password and not redis_url:
+            pytest.skip("Redis settings are unavailable in this test environment")
+        cache_config = {
+            "BACKEND": "django_redis.cache.RedisCache",
+            "LOCATION": redis_url or "redis://redis:6379/15",
+            "OPTIONS": {"PASSWORD": password} if password else {},
+            "KEY_PREFIX": f"c6-race-{uuid4().hex}",
+        }
+    else:
+        cache_table = f"c6_race_cache_{uuid4().hex[:16]}"
+        cache_config = {
+            "BACKEND": "django.core.cache.backends.db.DatabaseCache",
+            "LOCATION": cache_table,
+        }
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"CREATE TABLE {connection.ops.quote_name(cache_table)} "
+                "(cache_key varchar(255) PRIMARY KEY, value text NOT NULL, "
+                "expires timestamp with time zone NOT NULL)"
+            )
+
+    cache_alias = f"c6_race_{uuid4().hex[:8]}"
+    namespace = uuid4().hex
+    cache_settings = {**settings.CACHES, cache_alias: cache_config}
+    try:
+        with override_settings(CACHES=cache_settings):
+            manager = AsyncManager(coordination_config=CoordinatorConfig(
+                enabled=True, cache_name=cache_alias, key_namespace=namespace, conflict_ttl=30,
+            ))
+            reservations = Reservations(manager)
+
+            lease_task, lease_execution = f"lease-race-{uuid4().hex}", uuid4().hex
+            reservations.prepare(lease_task, lease_execution)
+            assert manager.add_conflict_ids(lease_task, {"app.Book": {"lease-resource"}}), (
+                "The running lease must own its resource before the expiry race"
+            )
+            claimed, attempt = reservations.claim(lease_task, lease_execution, retry=False, max_attempts=0)
+            assert claimed == "claimed", "The expiry race must start from a claimed running attempt"
+            lease_key = reservations._task_key(lease_task)
+            reservations.store.change(lease_key, lambda job: ({**job, "deadline": 0}, None))
+            lease_job = reservations.store.get(lease_key)
+            resource_key = reservations.resource_key("app.Book", "lease-resource")
+            owner = (lease_task, lease_job["owner"], lease_job["resources"][resource_key])
+            stale_expiry_read, renewed = Event(), Event()
+            original_live = Reservations._live
+
+            def pause_expiry_transform(job):
+                """Let renewal commit after an expiry read but before its conditional write."""
+                if current_thread().name.endswith("_0") and job and job.get("deadline", 0) <= 0:
+                    stale_expiry_read.set()
+                    assert renewed.wait(5), "Renewal must commit before the expiry compare-and-set"
+                    return False
+                if current_thread().name.endswith("_1"):
+                    return bool(job and job.get("state") == "running")
+                return original_live(job)
+
+            with patch.object(Reservations, "_live", staticmethod(pause_expiry_transform)):
+                def expire_observed_owner():
+                    """Attempt to expire the stale snapshot after the renewal commits."""
+                    from django.db import connections
+
+                    try:
+                        return reservations._owner_live(owner)
+                    finally:
+                        connections.close_all()
+
+                def renew_before_expiry_write():
+                    """Commit the real reservation renewal before expiry retries its write."""
+                    from django.db import connections
+
+                    assert stale_expiry_read.wait(5), "Expiry must first observe the old deadline"
+                    try:
+                        return reservations.renew(lease_task, attempt)
+                    finally:
+                        renewed.set()
+                        connections.close_all()
+
+                with ThreadPoolExecutor(max_workers=2, thread_name_prefix="c6") as pool:
+                    expiry_future = pool.submit(expire_observed_owner)
+                    renewal_future = pool.submit(renew_before_expiry_write)
+                    assert renewal_future.result(timeout=8), "The live attempt's renewal must commit"
+                    assert expiry_future.result(timeout=8), "The conditional expiry write must preserve the renewed owner"
+            renewed_job = reservations.store.get(lease_key)
+            assert renewed_job["state"] == "running" and renewed_job["deadline"] > 0, (
+                "A renewal committed before expiration must leave the reservation running"
+            )
+
+            task = f"race-{uuid4().hex}"
+            execution = uuid4().hex
+            resource = uuid4().hex
+            identity = TaskIdentity(
+                task,
+                manager.get_manager_spec(),
+                manager.get_coordination_config().to_snapshot(),
+                ExecutionRef("q2", execution, {"lease_managed": True}),
+            )
+            manager.put_task_identity(identity)
+            reservations.prepare(task, execution)
+            assert manager.add_conflict_ids(task, {"app.Book": {resource}}), (
+                "The race task must own the resource before force cleanup starts"
+            )
+            completion = Completion(
+                task, identity.execution, success=True, result={"winner": "result"},
+                finished_at=manager._current_timestamp(), finality=True,
+            )
+            force_has_read, result_admitted = Event(), Event()
+            begin_close = Reservations.begin_close
+
+            def pause_before_close(instance, task_key, **kwargs):
+                """Pause the public force path after its first reservation read."""
+                force_has_read.set()
+                assert result_admitted.wait(5), "Result admission must commit before force closes"
+                return begin_close(instance, task_key, **kwargs)
+
+            def admit_without_publishing():
+                """Simulate a publisher stopping immediately after admission."""
+                from django.db import connections
+
+                try:
+                    assert force_has_read.wait(5), "Force must first read the reservation without a result"
+                    return reservations.accept_terminal(task, execution, completion)
+                finally:
+                    result_admitted.set()
+                    connections.close_all()
+
+            with patch.object(Reservations, "begin_close", autospec=True, side_effect=pause_before_close):
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    admission = pool.submit(admit_without_publishing)
+                    outcome = manager.force_cleanup_task(task, reason="controlled race")
+                    assert admission.result(timeout=8) == completion, "The result must win admission"
+
+            assert outcome["status"] == "cleaned" and not outcome["execution_unknown"], (
+                "Public force cleanup must report the admitted result even when its initial read missed it"
+            )
+            assert outcome["conflict_lock_keys"] == 1, "Force cleanup must count its actual deletion"
+            retained = get_terminal_record(manager.get_coordination_config(), identity)
+            assert retained is not None and retained["details"]["value"] == {"winner": "result"}, (
+                "Public force cleanup must publish the result admitted before close"
+            )
+            assert not manager.check_conflict({"app.Book": [resource]}), "The closed owner must release its resource"
+
+            for sweep in (False, True):
+                late_task = f"late-result-{uuid4().hex}"
+                late_identity = TaskIdentity(
+                    late_task, manager.get_manager_spec(), manager.get_coordination_config().to_snapshot(),
+                    ExecutionRef("q2", uuid4().hex, {"lease_managed": True}),
+                )
+                manager.put_task_identity(late_identity)
+                reservations.prepare(late_task, late_identity.execution.id)
+                assert manager.add_conflict_ids(late_task, {"app.Book": {resource}}), (
+                    "The lookup race task must acquire the resource before force cleanup"
+                )
+                late_completion = Completion(late_task, late_identity.execution, success=True, finality=True)
+                new_task = f"new-owner-{uuid4().hex}"
+                new_execution = uuid4().hex
+
+                def lookup(ref, *, wait_ms):
+                    """Force-close after result lookup and before its admission."""
+                    if ref.id != late_identity.execution.id:
+                        return ResultLookup(kind="missing")
+                    forced = manager.force_cleanup_task(late_task, reason="operator won lookup race")
+                    assert forced["conflict_lock_keys"] == 1, "Force closure must release exactly one owned resource"
+                    reservations.prepare(new_task, new_execution)
+                    assert manager.add_conflict_ids(new_task, {"app.Book": {resource}}), (
+                        "A replacement must be able to acquire the released resource"
+                    )
+                    return ResultLookup(kind="found", completion=late_completion)
+
+                with patch.object(manager._q2_adapter, "lookup", side_effect=lookup):
+                    if sweep:
+                        result = manager.cleanup_completed_tasks()
+                        assert late_task in result["uncertain"], "The losing sweep must report uncertainty"
+                    else:
+                        result = manager.get_task_observation(late_task, cache_only=False)
+                        assert not result["terminal"], "The losing poll must report no terminal result"
+                assert get_terminal_record(manager.get_coordination_config(), late_identity) is None, (
+                    "A fetched result must not publish once force closure wins"
+                )
+                assert reservations.owner("app.Book", resource) == new_task, (
+                    "The losing path must preserve the replacement owner's lock"
+                )
+                assert reservations.close(new_task, execution=new_execution), "Release the replacement before the next case"
+
+            old, old_execution = f"expired-{uuid4().hex}", uuid4().hex
+            replacement, replacement_execution = f"replacement-{uuid4().hex}", uuid4().hex
+            resource = uuid4().hex
+            reservations.prepare(old, old_execution)
+            assert manager.add_conflict_ids(old, {"app.Book": {resource}}), (
+                "The expired reservation must initially own the replacement resource"
+            )
+            reservations.store.change(
+                reservations._task_key(old),
+                lambda job: ({**job, "deadline": 0}, None),
+            )
+            assert reservations.invalidate_expired_queued(old, old_execution), (
+                "Conditional expiry must invalidate the queued owner"
+            )
+            assert reservations.release_closed(old, execution=old_execution)["released"] == 1, (
+                "Expiry cleanup should count the resource deletion it performs"
+            )
+            reservations.prepare(replacement, replacement_execution)
+            assert manager.add_conflict_ids(replacement, {"app.Book": {resource}}), (
+                "A replacement should acquire after queued invalidation"
+            )
+            reservations.release_closed(old, execution=old_execution)
+            assert reservations.owner("app.Book", resource) == replacement, (
+                "Retrying the old release must preserve the replacement owner's lock"
+            )
+    finally:
+        if backend == "database":
+            with connection.cursor() as cursor:
+                cursor.execute(f"DROP TABLE IF EXISTS {connection.ops.quote_name(cache_table)}")
+
+def _exercise_routed_write(path, app_name, results):
+    """Exercise the optional app on a separate configured Django database."""
+    import django
+    from django.conf import settings
+    from django.db import connections
+    from django.test import override_settings
+
+    django.setup()
+    from powercrud._coordinator.context import get_current_task, task_context
+    from powercrud.async_write_protection import bulk_write_transaction, validate_write_protection
+    from sample.models import Genre
+
+    class RoutedWrites:
+        """Send this application's writes to the isolated test database."""
+
+        def db_for_write(self, model, **hints):
+            """Select the non-default alias regardless of the default database."""
+            return "protected_writes"
+
+    connections.databases["protected_writes"] = {
+        **connections.databases["default"],
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": path,
+        "OPTIONS": {},
+    }
+    alias = "protected_writes"
+    with override_settings(
+        INSTALLED_APPS=[*settings.INSTALLED_APPS, app_name], DATABASE_ROUTERS=[RoutedWrites()],
+    ):
+        from powercrud.contrib.async_write_protection.models import WriteGuard
+
+        with connections[alias].schema_editor() as editor:
+            editor.create_model(Genre)
+            editor.create_model(WriteGuard)
+        genre = Genre.objects.using(alias).create(name="Before")
+        validate_write_protection(Genre)
+        attempt = uuid4().hex
+        with task_context("routed"):
+            get_current_task().lease = SimpleNamespace(attempt=attempt, check=lambda **kwargs: None)
+            with bulk_write_transaction(Genre, [genre.pk], using=alias):
+                Genre.objects.using(alias).filter(pk=genre.pk).update(name="After")
+        genre.refresh_from_db(using=alias)
+        results.put((genre.name, WriteGuard.objects.using(alias).get().attempt == attempt))
+        connections[alias].close()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("blocked", [False, True])
+def test_two_books_share_a_genre_in_one_q2_job(blocked):
+    """A shared genre is reentrant for its owner and remains exclusive to other jobs."""
+    from django_q.brokers.orm import ORM
+    from django_q.monitor import monitor
+    from django_q.signing import SignedPackage
+    from django_q.worker import worker
+
+    from powercrud.async_manager import AsyncManager
+    from sample.models import Author, Book, Genre
+
+    manager = AsyncManager()
+    broker = ORM()
+    broker.list_key = uuid4().hex
+    author = Author.objects.create(name="Shared genre author")
+    genre = Genre.objects.create(name="Shared genre")
+    original = Genre.objects.create(name="Original genre")
+    books = [
+        Book.objects.create(
+            title=f"Book {index}", isbn=str(uuid4().int)[:13], author=author,
+            pages=100, published_date=date(2020, 1, 1),
+        )
+        for index in range(2)
+    ]
+    for book in books:
+        book.genres.add(original)
+    blocker = uuid4().hex
+    if blocked:
+        assert manager.add_conflict_ids(blocker, {"sample.genre": {genre.pk}}), "Set up an independent genre owner"
+    try:
+        task_key = manager.launch_async_task(
+            "powercrud.tasks.bulk_update_task",
+            "sample.Book", [book.pk for book in books], None, ["genres"], ["genres"],
+            [{
+                "field": "genres", "value": None, "m2m_action": "replace", "m2m_values": [genre.pk],
+                "info": {"is_m2m": True, "verbose_name": "genres"},
+            }],
+            conflict_ids={"sample.book": {book.pk for book in books}}, broker=broker, sync=False,
+        )
+        receipt, package = broker.dequeue()[0]
+        delivery = SignedPackage.loads(package)
+        delivery["ack_id"] = receipt
+        incoming, outgoing = Queue(), Queue()
+        incoming.put(delivery)
+        incoming.put("STOP")
+        worker(incoming, outgoing, Value("d", 0))
+        outgoing.put("STOP")
+        monitor(outgoing, broker)
+        observed = manager.get_task_observation(task_key)
+        assert observed["status"] == ("failed" if blocked else "success"), "Report the persisted batch outcome"
+        expected = original.pk if blocked else genre.pk
+        assert all(list(book.genres.values_list("pk", flat=True)) == [expected] for book in books), (
+            "Both genre changes must commit or both must be rolled back"
+        )
+        assert bool(manager.check_conflict({"sample.genre": [genre.pk]})) == blocked, (
+            "Completion must release its own shared lock and preserve another owner's lock"
+        )
+    finally:
+        broker.purge_queue()
+        if blocked:
+            manager.remove_conflict_ids(blocker)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_optional_guard_and_bulk_write_share_transaction(settings):
+    """A late ownership failure rolls back the guard and the application's write together."""
+    from powercrud._coordinator.context import get_current_task, task_context
+    from powercrud._coordinator.reservations import ReservationError
+    from powercrud.async_write_protection import APP_NAME, bulk_write_transaction, validate_write_protection
+    from sample.models import Genre
+
+    settings.INSTALLED_APPS = [*settings.INSTALLED_APPS, APP_NAME]
+    from powercrud.contrib.async_write_protection.models import WriteGuard
+
+    with pytest.raises(Exception, match="Run the async_write_protection migration"):
+        validate_write_protection(Genre)
+    with connection.schema_editor() as editor:
+        editor.create_model(WriteGuard)
+    genre = Genre.objects.create(name="Original")
+    try:
+        validate_write_protection(Genre)
+
+        def check(*, all_resources=False):
+            """Model a lease lost exactly at the last checkpoint."""
+            if all_resources:
+                raise ReservationError("Lost before commit")
+
+        with task_context("guarded"):
+            get_current_task().lease = SimpleNamespace(attempt=uuid4().hex, check=check)
+            with pytest.raises(ReservationError, match="Lost before commit"):
+                with bulk_write_transaction(Genre, [genre.pk], using=connection.alias):
+                    Genre.objects.filter(pk=genre.pk).update(name="Stale")
+            assert not WriteGuard.objects.exists(), "The guard change must share the rollback"
+            genre.refresh_from_db()
+            assert genre.name == "Original", "The protected write must share the rollback"
+
+        if connection.vendor != "sqlite":
+            _check_guarded_handover(genre, WriteGuard)
+    finally:
+        with connection.schema_editor() as editor:
+            editor.delete_model(WriteGuard)
+
+
+def _check_guarded_handover(genre, guard_model):
+    """Force another connection to seek the permit during the old commit window."""
+    from django.db import connections
+
+    from powercrud._coordinator.context import get_current_task, task_context
+    from powercrud.async_write_protection import bulk_write_transaction
+
+    old, new = uuid4().hex, uuid4().hex
+    entering, replaced = Event(), Event()
+
+    def replacement():
+        """Try to claim the guard from a second database connection."""
+        db = connections[connection.alias]
+
+        def observe(execute, sql, params, many, context):
+            """Signal when the new worker first reaches its guard mutation."""
+            if guard_model._meta.db_table in sql and sql.lstrip().upper().startswith(("UPDATE", "INSERT")):
+                entering.set()
+            return execute(sql, params, many, context)
+
+        try:
+            with task_context("replacement"), db.execute_wrapper(observe):
+                get_current_task().lease = SimpleNamespace(attempt=new, check=lambda **kwargs: None)
+                with bulk_write_transaction(type(genre), [genre.pk], using=db.alias):
+                    replaced.set()
+                    type(genre).objects.using(db.alias).filter(pk=genre.pk).update(name="Replacement")
+        finally:
+            db.close()
+
+    with ThreadPoolExecutor(max_workers=1) as pool, task_context("original"):
+        get_current_task().lease = SimpleNamespace(attempt=old, check=lambda **kwargs: None)
+        with bulk_write_transaction(type(genre), [genre.pk], using=connection.alias):
+            type(genre).objects.filter(pk=genre.pk).update(name="Original worker")
+            future = pool.submit(replacement)
+            assert entering.wait(5), "The replacement must reach the guard while the original is open"
+            assert not replaced.is_set(), "The replacement cannot pass the guard before the original commits"
+        future.result(timeout=5)
+    genre.refresh_from_db()
+    assert replaced.is_set() and genre.name == "Replacement", "The replacement commits after database handover"
+    assert guard_model.objects.get().attempt == new, "The guard records the replacement as the new writer"
+
+
+def test_optional_guard_uses_the_non_default_write_database(tmp_path):
+    """The guard and the application write must use the same routed alias."""
+    from powercrud.async_write_protection import APP_NAME
+
+    context = get_context("spawn")
+    results = context.Queue()
+    child = context.Process(
+        target=_exercise_routed_write,
+        args=(str(tmp_path / "protected.sqlite3"), APP_NAME, results),
+    )
+    child.start()
+    try:
+        assert results.get(timeout=12) == ("After", True), "Commit both records on the configured write database"
+    finally:
+        if child.is_alive():
+            child.join(timeout=2)
+        if child.is_alive():
+            child.terminate()
+            child.join(timeout=2)

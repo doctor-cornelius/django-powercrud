@@ -1,11 +1,17 @@
 import json
 
+from django.db import router, transaction
+from django.core.exceptions import ImproperlyConfigured
 from django.http import HttpResponse, HttpResponseForbidden, HttpResponseServerError
 from typing import List, Tuple
 from django.shortcuts import render
 from django.urls import reverse
 
 from ..async_manager import AsyncManager
+from ..async_manager import AsyncConfigurationError
+from ..async_manager import AsyncDisabledError
+from .._coordinator.exceptions import SubmissionRejected, SubmissionUncertain
+from powercrud.conf import DEFAULTS, get_powercrud_setting
 from .._coordinator.q2 import Q2Adapter
 from powercrud.logging import get_logger
 from .config_mixin import get_template_candidates, get_template_name, resolve_config
@@ -21,14 +27,14 @@ class AsyncMixin:
     # bulk async methods
     def get_bulk_async_enabled(self) -> bool:
         """
-        Determine if async bulk processing should be enabled.
+        Determine whether this view opts into async bulk processing.
 
         Returns:
-            bool: True if async processing is enabled and backend is available
+            bool: True when this view opts into async bulk processing
         """
 
         cfg = resolve_config(self)
-        return bool(cfg.bulk_async and self.is_async_backend_available())
+        return bool(cfg.bulk_async)
 
     def get_bulk_min_async_records(self) -> int:
         """
@@ -67,12 +73,9 @@ class AsyncMixin:
         Returns:
             bool: True if operation should be async, False for sync processing
         """
-        # log.debug("running should_process_async")
         if not self.get_bulk_async_enabled():
-            log.warning("async not enabled")
             return False
         result = record_count >= self.get_bulk_min_async_records()
-        # log.debug(f"should_process_async: {result} for {record_count} records")
         return result
 
     def is_async_backend_available(self) -> bool:
@@ -92,10 +95,36 @@ class AsyncMixin:
 
     def validate_async_configuration(self) -> Tuple[bool, List[str]]:
         """
-        Placeholder for validating async config.
+        Return a quiet diagnostic result for the selected view manager.
         """
+        try:
+            self._validate_async_manager(self.get_async_manager())
+        except AsyncConfigurationError as exc:
+            return False, [str(exc)]
+        return True, []
 
-        return (False, [])
+    def _validate_async_manager(self, async_manager):
+        """Run explicit-use checks and retain an actionable backend boundary."""
+        try:
+            enabled = get_powercrud_setting("ASYNC_ENABLED", DEFAULTS["ASYNC_ENABLED"])
+        except ImproperlyConfigured as exc:
+            raise AsyncConfigurationError(str(exc)) from exc
+        if not isinstance(enabled, bool):
+            raise AsyncConfigurationError("ASYNC_ENABLED must be a boolean value.")
+        if not enabled:
+            raise AsyncDisabledError(
+                "Async task launches are disabled; set POWERCRUD_SETTINGS['ASYNC_ENABLED'] = True."
+            )
+        if self.get_bulk_async_backend() != "q2":
+            raise AsyncConfigurationError(
+                f"Unsupported async backend '{self.get_bulk_async_backend()}'; configure the supported 'q2' backend."
+            )
+        validator = getattr(async_manager, "validate_async_configuration", None)
+        if not callable(validator):
+            raise AsyncConfigurationError(
+                "The configured async manager must implement validate_async_configuration()."
+            )
+        validator()
 
     def get_conflict_checking_enabled(self):
         """Check if conflict checking is enabled using new AsyncManager system."""
@@ -137,33 +166,18 @@ class AsyncMixin:
     def _import_manager(self, dotted_path: str):
         from importlib import import_module
 
-        module_path, class_name = dotted_path.rsplit(".", 1)
-        module = import_module(module_path)
-        return getattr(module, class_name)
+        try:
+            module_path, class_name = dotted_path.rsplit(".", 1)
+            module = import_module(module_path)
+            return getattr(module, class_name)
+        except Exception as exc:
+            raise AsyncConfigurationError(
+                f"Could not import explicitly selected async manager '{dotted_path}'."
+            ) from exc
 
     def get_async_manager_class_path(self) -> str:
-        cfg = resolve_config(self)
-        path = getattr(self, "async_manager_class_path", None) or getattr(
-            cfg, "async_manager_class_path", None
-        )
-        if path:
-            return path
-
-        manager_class = getattr(self, "async_manager_class", None) or getattr(
-            cfg, "async_manager_class", None
-        )
-        if manager_class:
-            return f"{manager_class.__module__}.{manager_class.__name__}"
-
-        from powercrud.conf import get_powercrud_setting
-
-        default_cfg = get_powercrud_setting("ASYNC_MANAGER_DEFAULT", {}) or {}
-        default_path = default_cfg.get("manager_class")
-        if default_path:
-            return default_path
-
         manager_class = self.get_async_manager_class()
-        return f"{manager_class.__module__}.{manager_class.__name__}"
+        return f"{manager_class.__module__}.{manager_class.__qualname__}"
 
     def get_async_manager_config(self):
         cfg = resolve_config(self)
@@ -185,10 +199,22 @@ class AsyncMixin:
             coerced_config = self._coerce_manager_config(manager_class, config)
             if coerced_config is None:
                 return manager_class()
-            return manager_class(config=coerced_config)
-        except TypeError:
-            # Some manager classes may not accept config kwarg
-            return manager_class()
+            manager = manager_class(config=coerced_config)
+            # The mixin is the factory that selected and supplied this config.
+            # Preserve it for the base export hook; custom hooks still own their
+            # own export behavior and are not inferred from arbitrary attributes.
+            if (
+                hasattr(manager, "_factory_manager_config")
+                and type(manager).export_manager_config
+                is AsyncManager.export_manager_config
+            ):
+                manager._factory_manager_config = coerced_config
+            return manager
+        except TypeError as exc:
+            raise AsyncConfigurationError(
+                f"Selected async manager {manager_class.__module__}.{manager_class.__qualname__} "
+                "cannot accept its configured application manager settings."
+            ) from exc
 
     def _prepare_async_bulk_field_data(self, field_data):
         """Reduce display-oriented bulk metadata to q2-safe worker values."""
@@ -229,11 +255,10 @@ class AsyncMixin:
                     AsyncDashboardConfig,
                     ModelTrackingAsyncManager,
                 )
-
-                if issubclass(manager_class, ModelTrackingAsyncManager):
-                    return AsyncDashboardConfig(**config)
-            except Exception:
+            except ImportError:
                 return config
+            if issubclass(manager_class, ModelTrackingAsyncManager):
+                return AsyncDashboardConfig(**config)
 
         return config
 
@@ -401,7 +426,18 @@ class AsyncMixin:
                 )
             user = None  # Handle anonymous user
 
-        # ✅ Check for conflicts using new system
+        # Initialize AsyncManager
+        try:
+            async_manager = self.get_async_manager()
+            self._validate_async_manager(async_manager)
+        except AsyncConfigurationError as e:
+            log.error("Async bulk operation is unavailable: %s", e)
+            return self.async_queue_failure(request, e, selected_ids)
+        except Exception as e:
+            log.error(f"Failed to initialize AsyncManager: {e}")
+            return HttpResponseServerError("Async system unavailable")
+
+        # Check for conflicts only after explicit async setup has been validated.
         if self.get_conflict_checking_enabled() and self._check_for_conflicts(
             selected_ids
         ):
@@ -409,113 +445,109 @@ class AsyncMixin:
                 request, selected_ids, delete_selected
             )
 
-        # Initialize AsyncManager
-        try:
-            async_manager = self.get_async_manager()
-        except Exception as e:
-            log.error(f"Failed to initialize AsyncManager: {e}")
-            return HttpResponseServerError("Async system unavailable")
-
         # Prepare conflict_ids for new system
         model_name = f"{self.model._meta.app_label}.{self.model._meta.model_name}"
         conflict_ids = {model_name: set(map(int, selected_ids))}
 
-        # Prepare task arguments
-        model_path = f"{self.model._meta.app_label}.{self.model.__name__}"
-        user_id = user.id if user else None
-        worker_field_data = (
-            []
-            if delete_selected
-            else self._prepare_async_bulk_field_data(field_data)
-        )
-
-        # Generate task_name BEFORE calling launch_async_task
         task_name = async_manager.generate_task_name()
+        selected_ids = list(selected_ids)
 
         try:
+            model_path = f"{self.model._meta.app_label}.{self.model.__name__}"
+            user_id = user.id if user else None
+            task_args = (model_path, selected_ids, user_id)
+            task_kwargs = {
+                "task_key": task_name,
+                "conflict_ids": conflict_ids,
+                "user": user,
+                "affected_objects": f"{len(selected_ids)} {self.model._meta.verbose_name_plural}",
+                "manager_class": f"{type(async_manager).__module__}.{type(async_manager).__qualname__}",
+                "manager_config": async_manager.export_manager_config(),
+            }
             if delete_selected:
-                log.info(
-                    f"Launching async bulk delete task for {len(selected_ids)} records"
-                )
-                # Launch delete task using new AsyncManager
-                async_manager.launch_async_task(
-                    "powercrud.tasks.bulk_delete_task",  # positional arg 1
-                    model_path,  # positional arg 2
-                    selected_ids,  # positional arg 3
-                    user_id,  # positional arg 4
-                    task_name,  # positional arg 5 - THIS IS THE KEY!
-                    # django-q2 specific params as kwargs
-                    conflict_ids=conflict_ids,
-                    user=user,
-                    affected_objects=f"{len(selected_ids)} {self.model._meta.verbose_name_plural}",
-                    manager_class=self.get_async_manager_class_path(),
-                    manager_config=self.get_async_manager_config(),
-                )
+                worker = "powercrud.tasks.bulk_delete_task"
             else:
-                log.info(
-                    f"Launching async bulk update task for {len(selected_ids)} records"
+                worker = "powercrud.tasks.bulk_update_task"
+                task_args += (
+                    list(bulk_fields),
+                    list(fields_to_update),
+                    self._prepare_async_bulk_field_data(field_data),
                 )
-                # Launch update task using new AsyncManager
-                async_manager.launch_async_task(
-                    "powercrud.tasks.bulk_update_task",  # positional arg 1
-                    model_path,  # positional arg 2
-                    selected_ids,  # positional arg 3
-                    user_id,  # positional arg 4
-                    bulk_fields,  # positional arg 5
-                    fields_to_update,  # positional arg 6
-                    worker_field_data,  # positional arg 7
-                    task_name,  # positional arg 8 - THIS IS THE KEY!
-                    # django-q2 specific params as kwargs
-                    conflict_ids=conflict_ids,
-                    user=user,
-                    affected_objects=f"{len(selected_ids)} {self.model._meta.verbose_name_plural}",
-                    manager_class=self.get_async_manager_class_path(),
-                    manager_config=self.get_async_manager_config(),
-                    bulk_update_persistence_backend_path=(
-                        self.get_bulk_update_persistence_backend_path()
-                        if hasattr(self, "get_bulk_update_persistence_backend_path")
-                        else getattr(self, "bulk_update_persistence_backend_path", None)
-                    ),
-                    bulk_update_persistence_backend_config=(
-                        self.get_bulk_update_persistence_backend_config()
-                        if hasattr(self, "get_bulk_update_persistence_backend_config")
-                        else getattr(
-                            self,
-                            "bulk_update_persistence_backend_config",
-                            None,
-                        )
-                    ),
-                )
-            # Success - return response with task_key for progress polling
-            return self.async_queue_success(request, task_name, selected_ids)
+                for option in (
+                    "bulk_update_persistence_backend_path",
+                    "bulk_update_persistence_backend_config",
+                ):
+                    getter = getattr(self, f"get_{option}", None)
+                    task_kwargs[option] = getter() if getter else getattr(self, option, None)
 
-        except Exception as e:
-            log.error(f"Failed to launch async task: {e}")
-            return self.async_queue_failure(request, error=e, selected_ids=selected_ids)
+            def submit_bulk_operation():
+                """Launch the prepared call on the original request thread."""
+                async_manager.launch_async_task(worker, *task_args, **task_kwargs)
 
-    def async_queue_success(
-        self, request, task_name: str, selected_ids: List[int]
-    ):  # pragma: no cover
-        """
-        Processes successful async task queueing using new AsyncManager system.
-        Clears selection and returns success response with task_name for progress polling.
+            def submit_after_commit():
+                """Report a callback failure through progress once the response exists."""
+                try:
+                    submit_bulk_operation()
+                except (SubmissionRejected, AsyncConfigurationError):
+                    log.exception("Deferred launch rejected for task %s", task_name)
+                    async_manager._record_submission_issue(task_name, "rejected")
+                except Exception:
+                    log.exception("Deferred launch could not be confirmed for task %s", task_name)
+                    async_manager._record_submission_issue(task_name, "uncertain")
 
-        Can be overridden to customize or extend success handling.
-        """
+            from powercrud.async_write_protection import validate_write_protection
+
+            validate_write_protection(self.model)
+            database_alias = router.db_for_read(self.model)
+            connection = transaction.get_connection(using=database_alias)
+            if connection.in_atomic_block:
+                response = self.async_queue_waiting_for_commit(request, task_name, selected_ids)
+                transaction.on_commit(submit_after_commit, using=database_alias)
+                return response
+            submit_bulk_operation()
+        except SubmissionUncertain:
+            async_manager._record_submission_issue(task_name, "uncertain")
+            return self._render_async_queue_progress(
+                request,
+                task_name,
+                selected_ids,
+                submission_message="Submission could not be confirmed. Check this task’s status before trying again.",
+            )
+        except Exception as exc:
+            return self.async_queue_failure(request, error=exc, selected_ids=selected_ids)
+
+        return self.async_queue_success(request, task_name, selected_ids)
+
+    def async_queue_success(self, request, task_name: str, selected_ids: List[int]):
+        """Clear selection and render progress for a confirmed submission."""
         self.clear_selection_from_session(request)
+        response = self._render_async_queue_progress(request, task_name, selected_ids)
+        response["HX-Trigger"] = json.dumps(
+            {
+                "bulkEditQueued": True,
+                "taskName": task_name,
+                "message": f"Processing {len(selected_ids)} records in background.",
+            }
+        )
+        return response
 
-        # Return async success response with task_name for progress polling
+    def async_queue_waiting_for_commit(self, request, task_name, selected_ids):
+        """Render progress before deferred submission."""
+        return self._render_async_queue_progress(
+            request,
+            task_name,
+            selected_ids,
+            submission_message="Waiting to submit after the database commits.",
+        )
+
+    def _render_async_queue_progress(self, request, task_name, selected_ids, *, submission_message=None):
+        """Render the existing progress component with the current submission message."""
         template = get_template_name(
             resolve_config(self), "bulk_edit_form.html#async_queue_success"
         )
-        progress_url = reverse("powercrud:async_progress")
         modal_context_getter = getattr(self, "get_modal_context", None)
-        modal_context = (
-            modal_context_getter() if callable(modal_context_getter) else {}
-        )
-        component_context_getter = getattr(
-            self, "get_bulk_form_component_context", None
-        )
+        modal_context = modal_context_getter() if callable(modal_context_getter) else {}
+        component_context_getter = getattr(self, "get_bulk_form_component_context", None)
         component_context = (
             component_context_getter() if callable(component_context_getter) else {}
         )
@@ -526,19 +558,13 @@ class AsyncMixin:
                 "task_name": task_name,
                 "selected_count": len(selected_ids),
                 "model_name_plural": self.model._meta.verbose_name_plural,
-                "progress_url": progress_url,
+                "progress_url": reverse("powercrud:async_progress"),
                 **component_context,
                 **modal_context,
+                "submission_message": submission_message,
             },
         )
         response["HX-ReTarget"] = self.get_modal_target()
-        response["HX-Trigger"] = json.dumps(
-            {
-                "bulkEditQueued": True,
-                "taskName": task_name,
-                "message": f"Processing {len(selected_ids)} records in background.",
-            }
-        )
         return response
 
     def async_queue_failure(

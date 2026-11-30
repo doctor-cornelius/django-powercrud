@@ -1,6 +1,11 @@
+from threading import Event
+from time import monotonic, time
 from unittest.mock import patch
 
 from django.test import TestCase
+
+from powercrud._coordinator.lease import WorkerLease
+from powercrud._coordinator.reservations import Reservations
 
 from coordinator_tests.managers import CoordinatorAsyncManager as AsyncManager
 
@@ -36,7 +41,7 @@ class TestActiveTasks(AsyncManagerTestMixin, TestCase):
         self.assertNotIn(task_id, active_tasks, "Task should not be in active tasks after removal")
 
     def test_cleanup_active_tasks(self):
-        """Test cleanup of active tasks using patched django-q2 Task queryset."""
+        """Missing retained identity cannot authorize cleanup of active tasks."""
         task_id_1 = "test_task_1"
         task_id_2 = "test_task_2"
         self.async_manager.add_active_task(task_id_1, {"myapp.TestModel": {1, 2}})
@@ -47,11 +52,11 @@ class TestActiveTasks(AsyncManagerTestMixin, TestCase):
         self.assertIn(task_id_2, active_tasks)
 
         with patch("powercrud._coordinator.q2.task_model") as mock_task:
-            mock_task.objects.filter.return_value.values_list.return_value = [task_id_1, task_id_2]
             self.async_manager.cleanup_active_tasks()
+            mock_task.assert_not_called()
 
         active_tasks = self.async_manager.get_active_tasks()
-        self.assertEqual(len(active_tasks), 0, "All active tasks should be cleaned up")
+        self.assertEqual(active_tasks, {task_id_1, task_id_2}, "Tasks without identity evidence must remain active")
 
 
 class TestConflictDetection(AsyncManagerTestMixin, TestCase):
@@ -65,21 +70,21 @@ class TestConflictDetection(AsyncManagerTestMixin, TestCase):
         )
         self.assertTrue(result, "Should successfully acquire all conflict locks")
         self.assertEqual(
-            self.async_manager.cache.get("powercrud:conflict:model:myapp.Book:1"),
+            Reservations(self.async_manager).owner("myapp.Book", 1),
             task_id,
             "Per-object lock should contain task ID",
         )
         self.assertEqual(
-            self.async_manager.cache.get("powercrud:conflict:model:myapp.Book:2"),
+            Reservations(self.async_manager).owner("myapp.Book", 2),
             task_id,
             "Per-object lock should contain task ID",
         )
         self.assertEqual(
-            self.async_manager.cache.get("powercrud:conflict:model:myapp.Author:10"),
+            Reservations(self.async_manager).owner("myapp.Author", 10),
             task_id,
             "Per-object lock should contain task ID",
         )
-        tracking_set = self.async_manager.cache.get(f"powercrud:async:conflict:{task_id}")
+        tracking_set = set(Reservations(self.async_manager).resources(task_id))
         self.assertIsInstance(tracking_set, set, "Tracking set should exist")
         self.assertGreater(len(tracking_set), 0, "Tracking set should contain lock keys")
 
@@ -96,12 +101,12 @@ class TestConflictDetection(AsyncManagerTestMixin, TestCase):
             "Second task should fail due to conflicts",
         )
         self.assertEqual(
-            self.async_manager.cache.get("powercrud:conflict:model:myapp.Book:2"),
+            Reservations(self.async_manager).owner("myapp.Book", 2),
             task_1,
             "Original task should retain its locks",
         )
         self.assertIsNone(
-            self.async_manager.cache.get("powercrud:conflict:model:myapp.Book:4"),
+            Reservations(self.async_manager).owner("myapp.Book", 4),
             "Failed task should have no locks due to rollback",
         )
 
@@ -127,21 +132,21 @@ class TestConflictDetection(AsyncManagerTestMixin, TestCase):
             task_id, {"myapp.Book": {1, 2}, "myapp.Author": {10}}
         )
         self.assertEqual(
-            self.async_manager.cache.get("powercrud:conflict:model:myapp.Book:1"),
+            Reservations(self.async_manager).owner("myapp.Book", 1),
             task_id,
             "Lock should exist before cleanup",
         )
         self.async_manager.remove_conflict_ids(task_id)
         self.assertIsNone(
-            self.async_manager.cache.get("powercrud:conflict:model:myapp.Book:1"),
+            Reservations(self.async_manager).owner("myapp.Book", 1),
             "Per-object lock should be removed",
         )
         self.assertIsNone(
-            self.async_manager.cache.get("powercrud:conflict:model:myapp.Author:10"),
+            Reservations(self.async_manager).owner("myapp.Author", 10),
             "Per-object lock should be removed",
         )
-        self.assertIsNone(
-            self.async_manager.cache.get(f"powercrud:async:conflict:{task_id}"),
+        self.assertFalse(
+            Reservations(self.async_manager).resources(task_id),
             "Tracking set should be removed",
         )
 
@@ -157,15 +162,15 @@ class TestAtomicReservation(AsyncManagerTestMixin, TestCase):
         result = self.async_manager.add_conflict_ids(task_2, {"myapp.Book": {1, 2, 3}})
         self.assertFalse(result, "Should fail due to conflict on Book:2")
         self.assertIsNone(
-            self.async_manager.cache.get("powercrud:conflict:model:myapp.Book:1"),
+            Reservations(self.async_manager).owner("myapp.Book", 1),
             "Book:1 should not be locked (rollback)",
         )
         self.assertIsNone(
-            self.async_manager.cache.get("powercrud:conflict:model:myapp.Book:3"),
+            Reservations(self.async_manager).owner("myapp.Book", 3),
             "Book:3 should not be locked (rollback)",
         )
         self.assertEqual(
-            self.async_manager.cache.get("powercrud:conflict:model:myapp.Book:2"),
+            Reservations(self.async_manager).owner("myapp.Book", 2),
             task_1,
             "Original lock should be unchanged",
         )
@@ -175,21 +180,21 @@ class TestAtomicReservation(AsyncManagerTestMixin, TestCase):
         task_id = "dual_key_test"
         self.async_manager.add_conflict_ids(task_id, {"myapp.Book": {100, 200}})
         self.assertEqual(
-            self.async_manager.cache.get("powercrud:conflict:model:myapp.Book:100"),
+            Reservations(self.async_manager).owner("myapp.Book", 100),
             task_id,
             "Per-object lock should store task ID",
         )
         self.assertEqual(
-            self.async_manager.cache.get("powercrud:conflict:model:myapp.Book:200"),
+            Reservations(self.async_manager).owner("myapp.Book", 200),
             task_id,
             "Per-object lock should store task ID",
         )
         expected_lock_keys = {
-            "powercrud:conflict:model:myapp.Book:100",
-            "powercrud:conflict:model:myapp.Book:200",
+            Reservations(self.async_manager).resource_key("myapp.Book", 100),
+            Reservations(self.async_manager).resource_key("myapp.Book", 200),
         }
         self.assertEqual(
-            self.async_manager.cache.get(f"powercrud:async:conflict:{task_id}"),
+            set(Reservations(self.async_manager).resources(task_id)),
             expected_lock_keys,
             "Tracking set should contain lock keys",
         )
@@ -222,7 +227,7 @@ class TestConcurrentAccess(AsyncManagerTestMixin, TestCase):
             "Second concurrent task should fail atomically",
         )
         self.assertEqual(
-            self.async_manager.cache.get("powercrud:conflict:model:myapp.Book:42"),
+            Reservations(self.async_manager).owner("myapp.Book", 42),
             "concurrent_1",
             "Only first task should hold the lock",
         )
@@ -247,12 +252,106 @@ class TestActiveTaskIntegration(AsyncManagerTestMixin, TestCase):
         active_tasks = self.async_manager.get_active_tasks()
         self.assertIn(task_key, active_tasks, "Task should be registered as active")
         self.assertEqual(
-            self.async_manager.cache.get("powercrud:conflict:model:myapp.Book:50"),
+            Reservations(self.async_manager).owner("myapp.Book", 50),
             task_key,
             "Original lock should remain unchanged",
         )
         self.assertEqual(
-            self.async_manager.cache.get("powercrud:conflict:model:myapp.Book:51"),
+            Reservations(self.async_manager).owner("myapp.Book", 51),
             task_key,
             "Original lock should remain unchanged",
         )
+
+
+class TestAttemptLeases(AsyncManagerTestMixin, TestCase):
+    """Exercise delivery and renewal decisions against retained ownership."""
+
+    def test_retry_waits_for_the_previous_outcome(self):
+        """A duplicate cannot run until q2 observes a confirmed stopped attempt."""
+        reservations = Reservations(self.async_manager)
+        reservations.prepare("task", "execution")
+        self.assertTrue(
+            self.async_manager.add_conflict_ids("task", {"test.Book": {1}}),
+            "The first attempt needs an initial reservation",
+        )
+        status, first = reservations.claim("task", "execution", retry=True, max_attempts=2)
+        self.assertEqual(status, "claimed", "The initial delivery must acquire an attempt")
+        self.assertEqual(
+            reservations.claim("task", "execution", retry=True, max_attempts=2)[0],
+            "suppressed", "A live attempt must block receipt redelivery",
+        )
+        self.assertEqual(
+            reservations.stop("task", first, retryable=True, max_attempts=2),
+            (True, True), "A confirmed stop can be eligible for one retry",
+        )
+        self.assertEqual(
+            reservations.claim("task", "execution", retry=True, max_attempts=2)[0],
+            "suppressed", "A retry waits for the previous result to be observed",
+        )
+        reservations.allow_retry("task", first)
+        status, second = reservations.claim("task", "execution", retry=True, max_attempts=2)
+        self.assertEqual(status, "claimed", "An explicitly allowed retry may now run")
+        self.assertNotEqual(second, first, "Every attempt needs a distinct token")
+        self.assertFalse(reservations.renew("task", first), "A replaced attempt cannot renew")
+        self.assertEqual(
+            reservations.stop("task", second, retryable=True, max_attempts=2),
+            (True, False), "The configured attempt limit must be respected",
+        )
+
+    def test_expiry_ends_a_previously_renewed_reservation(self):
+        """Renewal extends the running lease and expiration still allows a new owner."""
+        reservations = Reservations(self.async_manager)
+        reservations.prepare("task", "execution")
+        self.assertTrue(
+            self.async_manager.add_conflict_ids("task", {"test.Book": {1}}),
+            "The running job must own one resource",
+        )
+        _, first = reservations.claim("task", "execution", retry=False, max_attempts=0)
+        now, ttl = time(), self.async_manager.conflict_ttl
+        with patch("powercrud._coordinator.reservations.time", return_value=now + ttl / 2):
+            self.assertTrue(reservations.renew("task", first), "A current running attempt can renew")
+        with patch("powercrud._coordinator.reservations.time", return_value=now + ttl + 1):
+            self.assertFalse(
+                self.async_manager.add_conflict_ids("challenger", {"test.Book": {1}}),
+                "The running lease must survive the original queue deadline",
+            )
+        with patch("powercrud._coordinator.reservations.time", return_value=now + ttl * 2):
+            self.assertTrue(
+                self.async_manager.add_conflict_ids("challenger", {"test.Book": {1}}),
+                "A new submission can claim after running lease expiry",
+            )
+            self.assertFalse(reservations.renew("task", first), "A stale attempt cannot revive the reservation")
+            self.assertEqual(
+                reservations.claim("task", "execution", retry=True, max_attempts=0)[0],
+                "expired_running", "A crashed or stale attempt cannot replay its old submission",
+            )
+
+    def test_transient_renewal_failure_recovers_the_same_attempt(self):
+        """Retry an interrupted renewal inside the last confirmed lease."""
+        self.async_manager.conflict_ttl = 6
+        reservations = Reservations(self.async_manager)
+        reservations.prepare("task", "execution")
+        _, attempt = reservations.claim("task", "execution", retry=False, max_attempts=0)
+        original_renew = Reservations.renew
+        fault, recovered = Event(), Event()
+
+        def renew(current, task, token):
+            """Inject one backend failure into the actual renewal thread."""
+            if not fault.is_set():
+                fault.set()
+                raise OSError("cache temporarily unavailable")
+            result = original_renew(current, task, token)
+            if result:
+                recovered.set()
+            return result
+
+        with patch.object(Reservations, "renew", renew):
+            lease = WorkerLease(self.async_manager, "task", attempt, monotonic())
+            try:
+                self.assertTrue(fault.wait(4), "The renewal thread must encounter the injected failure")
+                self.assertTrue(recovered.wait(2), "The renewal thread must recover before its deadline")
+                lease.check()
+                self.assertFalse(lease.lost.is_set(), "A timely renewal may resume the same attempt")
+            finally:
+                lease.close()
+                lease.thread.join(timeout=2)

@@ -1,8 +1,9 @@
 import json
+from django.core.exceptions import ImproperlyConfigured
+from django.core.management import CommandError
 from django.core.management.base import BaseCommand
 
-from powercrud.async_manager import AsyncManager
-from powercrud.conf import get_powercrud_setting
+from powercrud.async_manager import AsyncConfigurationError, AsyncManager
 
 
 class Command(BaseCommand):
@@ -14,19 +15,36 @@ class Command(BaseCommand):
             action="store_true",
             help="Output cleanup summary as JSON instead of human-readable text.",
         )
+        parser.add_argument("--force-task", help="Force cleanup one task by its task key.")
+        parser.add_argument("--reason", help="Required explanation for force cleanup.")
 
     def handle(self, *args, **options):
-        if not get_powercrud_setting("ASYNC_ENABLED", False):
-            self.stdout.write(
-                self.style.WARNING(
-                    "PowerCRUD async features are disabled; nothing to clean. "
-                    "Set POWERCRUD_SETTINGS['ASYNC_ENABLED'] = True to enable."
-                )
-            )
-            return
-
-        manager = AsyncManager()
-        summary = manager.cleanup_completed_tasks()
+        try:
+            manager = AsyncManager()
+        except (AsyncConfigurationError, ImproperlyConfigured) as exc:
+            raise CommandError(f"Async cleanup is unavailable: {exc}") from exc
+        task_key = options.get("force_task")
+        reason = options.get("reason")
+        if task_key is not None and (not isinstance(task_key, str) or not task_key.strip()):
+            raise CommandError("--force-task requires a nonblank task key.")
+        if task_key and (not isinstance(reason, str) or not reason.strip()):
+            raise CommandError("--reason is required with --force-task.")
+        if reason and not task_key:
+            raise CommandError("--reason can only be used with --force-task.")
+        if task_key:
+            try:
+                result = manager.force_cleanup_task(task_key, reason=reason)
+            except Exception as exc:
+                result = {"status": "failed", "reason": str(exc)}
+            summary = {
+                "active_tasks": 1,
+                "cleaned": {task_key: result} if result.get("status") in {"cleaned", "resumed", "already_cleaned"} else {},
+                "skipped": {},
+                "uncertain": {task_key: result.get("reason")} if result.get("status") == "uncertain" else {},
+                "failed": {task_key: result.get("reason")} if result.get("status") == "failed" else {},
+            }
+        else:
+            summary = manager.cleanup_completed_tasks()
 
         if options.get("json"):
             self.stdout.write(json.dumps(summary, indent=2, sort_keys=True))
@@ -34,24 +52,29 @@ class Command(BaseCommand):
 
         cleaned = summary.get("cleaned", {})
         skipped = summary.get("skipped", {})
+        uncertain = summary.get("uncertain", {})
+        failed = summary.get("failed", {})
 
         self.stdout.write(self.style.MIGRATE_HEADING("PowerCRUD Async Cleanup Summary"))
         self.stdout.write(f"Active tasks inspected: {summary.get('active_tasks', 0)}")
         self.stdout.write("")
 
         if not cleaned:
-            self.stdout.write(self.style.SUCCESS("No stale tasks were found."))
+            self.stdout.write(self.style.SUCCESS("No tasks were cleaned."))
         else:
             self.stdout.write(self.style.SUCCESS(f"Cleaned {len(cleaned)} task(s):"))
             for task_name, details in cleaned.items():
                 reason = details.get("reason", "unknown")
+                outcome = details.get("status", "cleaned")
                 conflicts = details.get("conflict_lock_keys", 0)
                 progress = details.get("progress_entries", 0)
                 dashboard = details.get("dashboard_records", 0)
                 self.stdout.write(
-                    f"  - {task_name} ({reason}) "
+                    f"  - {task_name} [{outcome}] ({reason}) "
                     f"[locks={conflicts}, progress={progress}, dashboard={dashboard}]"
                 )
+                if details.get("execution_unknown"):
+                    self.stdout.write("    Execution may still be running; review possible application effects.")
 
         if skipped:
             self.stdout.write("")
@@ -60,3 +83,9 @@ class Command(BaseCommand):
             )
             for task_name, reason in skipped.items():
                 self.stdout.write(f"  - {task_name}: {reason}")
+        for label, entries in (("Uncertain", uncertain), ("Failed", failed)):
+            if entries:
+                self.stdout.write("")
+                self.stdout.write(self.style.WARNING(f"{label} tasks: {len(entries)}"))
+                for task_name, detail in entries.items():
+                    self.stdout.write(f"  - {task_name}: {detail}")

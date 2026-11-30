@@ -13,10 +13,26 @@ from powercrud.bulk_persistence import (
 from .mixins.bulk_mixin import BulkMixin
 from .async_manager import AsyncManager
 from powercrud._coordinator.config import CoordinatorConfig
+from powercrud._coordinator.exceptions import AsyncConfigurationError
 from powercrud._coordinator.reconstruction import construction_scope
 from powercrud._coordinator.q2 import Q2Adapter
+from powercrud.async_outcomes import BusinessOutcome
+from powercrud.async_write_protection import validate_write_protection
+from powercrud._coordinator.context import (
+    bind_task_context,
+    get_current_task,
+    reset_task_context,
+)
 
 log = get_logger(__name__)
+
+
+def _require_guarded_attempt(model, kwargs):
+    """Reject a guarded payload when the worker cannot enforce its write permit."""
+    if validate_write_protection(model, required=kwargs.pop("_require_write_protection", False)):
+        task = get_current_task()
+        if task is None or task.lease is None:
+            raise AsyncConfigurationError("Write protection requires a coordinator-managed worker attempt.")
 
 
 def bulk_delete_task(model_path, selected_ids, user_id, **kwargs):
@@ -46,18 +62,34 @@ def bulk_delete_task(model_path, selected_ids, user_id, **kwargs):
     log.debug(f"[WORKER] selected_ids={selected_ids}")
     log.debug(f"[WORKER] kwargs keys={list(kwargs.keys())}")
 
+    context_token = None
+    manager = None
     try:
         if coordinator_snapshot is not None:
             with construction_scope(
                 CoordinatorConfig.from_snapshot(coordinator_snapshot), Q2Adapter()
             ):
-                manager = AsyncManager.resolve_manager(manager_class_path, config=manager_config)
+                current = get_current_task()
+                manager = current.manager if current else None
+                if manager is None:
+                    manager = AsyncManager.resolve_manager(manager_class_path, config=manager_config)
         else:
-            manager = AsyncManager.resolve_manager(manager_class_path, config=manager_config)
+            current = get_current_task()
+            manager = current.manager if current else None
+            if manager is None:
+                manager = AsyncManager.resolve_manager(manager_class_path, config=manager_config)
+        if task_name and get_current_task() is None:
+            get_config = getattr(manager, "get_coordination_config", None)
+            coordination_config = get_config() if callable(get_config) else None
+            context_token = bind_task_context(
+                task_name, manager_class_path, manager=manager,
+                coordination_config=coordination_config,
+            )
         if task_name:
             manager.update_progress(task_name, "starting delete")
 
         model_class = apps.get_model(model_path)
+        _require_guarded_attempt(model_class, kwargs)
         queryset = model_class.objects.filter(pk__in=selected_ids)
 
         # Use the shared business logic with progress callback
@@ -82,7 +114,21 @@ def bulk_delete_task(model_path, selected_ids, user_id, **kwargs):
                     task_name, f"failed delete: {result.get('errors')}"
                 )
 
-        return success
+        errors = result.get("errors") or []
+        if success:
+            outcome_status = "success"
+        elif processed:
+            outcome_status = "partial"
+        else:
+            outcome_status = "failed"
+        return BusinessOutcome(
+            status=outcome_status,
+            processed_count=processed,
+            total_count=len(selected_ids),
+            message=("Delete completed" if success else "Delete failed"),
+            errors=errors,
+            value={"operation": "delete"},
+        )
 
     except Exception as e:
         log.error(f"Bulk delete task failed: {e}", exc_info=True)
@@ -91,7 +137,17 @@ def bulk_delete_task(model_path, selected_ids, user_id, **kwargs):
                 manager.update_progress(task_name, f"failed delete: {e}")
         except Exception:
             pass
-        return False
+        return BusinessOutcome(
+            status="failed",
+            processed_count=None,
+            total_count=len(selected_ids),
+            message=f"Delete failed: {e}",
+            errors=[{"type": type(e).__name__, "message": str(e)}],
+            value={"operation": "delete"},
+        )
+    finally:
+        if context_token is not None:
+            reset_task_context(context_token)
 
 
 def bulk_update_task(
@@ -129,18 +185,34 @@ def bulk_update_task(
     log.debug(f"[WORKER] selected_ids={selected_ids}")
     log.debug(f"[WORKER] kwargs keys={list(kwargs.keys())}")
 
+    context_token = None
+    manager = None
     try:
         if coordinator_snapshot is not None:
             with construction_scope(
                 CoordinatorConfig.from_snapshot(coordinator_snapshot), Q2Adapter()
             ):
-                manager = AsyncManager.resolve_manager(manager_class_path, config=manager_config)
+                current = get_current_task()
+                manager = current.manager if current else None
+                if manager is None:
+                    manager = AsyncManager.resolve_manager(manager_class_path, config=manager_config)
         else:
-            manager = AsyncManager.resolve_manager(manager_class_path, config=manager_config)
+            current = get_current_task()
+            manager = current.manager if current else None
+            if manager is None:
+                manager = AsyncManager.resolve_manager(manager_class_path, config=manager_config)
+        if task_name and get_current_task() is None:
+            get_config = getattr(manager, "get_coordination_config", None)
+            coordination_config = get_config() if callable(get_config) else None
+            context_token = bind_task_context(
+                task_name, manager_class_path, manager=manager,
+                coordination_config=coordination_config,
+            )
         if task_name:
             manager.update_progress(task_name, "starting update")
 
         model_class = apps.get_model(model_path)
+        _require_guarded_attempt(model_class, kwargs)
         queryset = model_class.objects.filter(pk__in=selected_ids)
 
         def progress_cb(current, total):
@@ -180,7 +252,21 @@ def bulk_update_task(
                     task_name, f"failed update: {result.get('errors')}"
                 )
 
-        return success
+        errors = result.get("errors") or []
+        if success:
+            outcome_status = "success"
+        elif processed:
+            outcome_status = "partial"
+        else:
+            outcome_status = "failed"
+        return BusinessOutcome(
+            status=outcome_status,
+            processed_count=processed,
+            total_count=len(selected_ids),
+            message=("Update completed" if success else "Update failed"),
+            errors=errors,
+            value={"operation": "update"},
+        )
 
     except Exception as e:
         log.error(f"Bulk update task failed: {e}", exc_info=True)
@@ -189,7 +275,17 @@ def bulk_update_task(
                 manager.update_progress(task_name, f"failed update: {e}")
         except Exception:
             pass
-        return False
+        return BusinessOutcome(
+            status="failed",
+            processed_count=None,
+            total_count=len(selected_ids),
+            message=f"Update failed: {e}",
+            errors=[{"type": type(e).__name__, "message": str(e)}],
+            value={"operation": "update"},
+        )
+    finally:
+        if context_token is not None:
+            reset_task_context(context_token)
 
 
 # # Future: Celery wrappers
