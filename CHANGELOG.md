@@ -6,6 +6,10 @@ During the `0.x` series, breaking changes can occur, although we try to minimise
 
 Version numbers below correspond to published git tags. The more important releases include a little extra narrative and upgrade context; smaller patch releases remain deliberately brief. For full detail between any two versions, use the GitHub compare view for the matching tags.
 
+## 0.9.18 (2026-12-01)
+
+
+Maintenance release with internal-only or tooling-only changes; no curated user-facing changelog entries.
 ## 0.9.17 (2026-11-03)
 
 - **Fix (templates)**: try all override candidates when rendering (fix for Issue #256)
