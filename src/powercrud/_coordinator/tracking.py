@@ -233,6 +233,10 @@ class ModelTrackingMixin:
             metadata[kwargs_field] = self._prepare_field_value(kwargs_field, self.format_payload(kwargs["task_kwargs"]))
         if args_field and kwargs.get("task_args") is not None:
             metadata[args_field] = self._prepare_field_value(args_field, self.format_payload(kwargs["task_args"]))
+        if event == "create" and kwargs.get("display_title") is not None:
+            title_field = self._field("display_title", "display_title")
+            if any(field.name == title_field for field in self._record_model._meta.concrete_fields):
+                metadata[title_field] = self._prepare_field_value(title_field, kwargs["display_title"])
         defaults.update(metadata)
 
         with transaction.atomic(using=using):

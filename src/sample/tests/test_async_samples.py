@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.db import transaction
 from django.test import TestCase, RequestFactory, TransactionTestCase
 from django.utils import timezone
@@ -36,6 +37,7 @@ class SampleAsyncDashboardTests(TestCase):
         self.manager.async_task_lifecycle(
             event="create",
             task_name="task-create",
+            display_title="Bulk edit pages on 2 books",
             user="alice",
             affected_objects=["Book:1", "Book:2"],
             task_kwargs={"foo": "bar"},
@@ -47,6 +49,19 @@ class SampleAsyncDashboardTests(TestCase):
         self.assertEqual(record.user_label, "alice")
         self.assertIn("Book:1", record.affected_objects)
         self.assertEqual(record.task_kwargs, {"foo": "bar"})
+        self.assertEqual(record.job_title, "Bulk edit pages on 2 books")
+
+    def test_create_event_maps_display_title(self):
+        from powercrud.async_dashboard import AsyncDashboardConfig
+
+        manager = SampleAsyncManager(config=AsyncDashboardConfig(
+            record_model_path="sample.AsyncTaskRecord",
+            field_map={"display_title": "message"},
+        ))
+        manager.async_task_lifecycle("create", "mapped-title", display_title="Rebuild catalogue")
+        record = AsyncTaskRecord.objects.get(task_name="mapped-title")
+        self.assertEqual(record.message, "Rebuild catalogue", "Tracking should use the mapped title column.")
+        self.assertEqual(record.job_title, f"Job #{record.pk}", "Blank titles should use the row reference.")
 
     def test_create_event_stores_django_user(self):
         user = get_user_model().objects.create_user(
@@ -934,6 +949,9 @@ class SampleBookBulkLifecycleTests(TransactionTestCase):
             self.assertNotIn("bulkEditQueued", response.headers.get("HX-Trigger", ""))
         record = AsyncTaskRecord.objects.get()
         self.assertContains(response, record.task_name)
+        title = "Delete 2 books" if delete else "Bulk edit Bestseller on 2 books"
+        self.assertEqual(record.display_title, title)
+        self.assertContains(response, title)
         self.assertEqual(record.status, AsyncTaskRecord.STATUS.PENDING)
         poll = self.client.get(reverse("powercrud:async_progress"), {"task_name": record.task_name})
         self.assertEqual(poll.status_code, 200, poll.content)
@@ -1006,6 +1024,39 @@ class SampleBookBulkLifecycleTests(TransactionTestCase):
         self._deliver(record)
         self.assertEqual(selected.filter(bestseller=True).count(), 2, "The worker should update both books.")
         self._assert_outcome(record, AsyncTaskRecord.STATUS.SUCCESS, "Update completed")
+
+    def test_disabled_launch_shows_queue_error_without_writing_books(self):
+        """A bulk request at the async threshold must report disabled launches."""
+        books = [self._book("First disabled update"), self._book("Second disabled update")]
+        with self.settings(POWERCRUD_SETTINGS={**settings.POWERCRUD_SETTINGS, "ASYNC_ENABLED": False}):
+            response = self._submit(books)
+
+        self.assertContains(response, "Failed to queue background task for 2 books")
+        self.assertContains(response, "Async task launches are disabled")
+        self.assertFalse(AsyncTaskRecord.objects.exists(), "No job should be tracked.")
+        self.assertFalse(self.broker.dequeue(), "No job should be sent to the worker.")
+        self.assertFalse(
+            Book.objects.filter(pk__in=[book.pk for book in books], bestseller=True).exists(),
+            "Disabled queueing must leave both books unchanged.",
+        )
+
+    def test_accepted_update_finishes_and_releases_locks_after_launches_are_disabled(self):
+        """Disabling new launches must leave existing jobs observable and executable."""
+        books = [self._book("First accepted update"), self._book("Second accepted update")]
+        ids = {book.pk for book in books}
+        conflicts = {Book._meta.label: ids}
+        record = self._queue(books)
+        with self.settings(POWERCRUD_SETTINGS={**settings.POWERCRUD_SETTINGS, "ASYNC_ENABLED": False}):
+            manager = SampleAsyncManager()
+            self.assertEqual(manager.check_conflict(conflicts), ids, "The accepted job still owns its locks")
+            poll = self.client.get(reverse("powercrud:async_progress"), {"task_name": record.task_name})
+            self.assertEqual(poll.status_code, 200, poll.content)
+            self.assertEqual(poll.json()["status"], "pending", "An accepted job remains visible after disablement")
+            self._deliver(record)
+            self.assertEqual(Book.objects.filter(pk__in=ids, bestseller=True).count(), 2)
+            self._assert_outcome(record, AsyncTaskRecord.STATUS.SUCCESS, "Update completed")
+            self.assertFalse(manager.is_active_task(record.task_name), "Completion must remove the active job")
+            self.assertFalse(manager.check_conflict(conflicts), "Completion must release both book reservations")
 
     @patch("sample.models.time.sleep", return_value=None)
     def test_queued_delete_succeeds_and_shows_its_result(self, _sleep):

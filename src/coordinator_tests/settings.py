@@ -29,6 +29,8 @@ DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.sqlite3",
         "NAME": os.path.join(TEST_CACHE_DIR, "coordinator.sqlite3"),
+        # Spawned q2 workers must be able to open the parent's pytest database.
+        "TEST": {"NAME": f"{TEST_CACHE_DIR}.sqlite3"},
     }
 }
 

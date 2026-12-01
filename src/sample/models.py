@@ -208,6 +208,7 @@ class AsyncTaskRecord(models.Model):
         UNKNOWN = "unknown", "Unknown"
 
     task_name = models.CharField(max_length=64, unique=True)
+    display_title = models.TextField(blank=True)
     status = models.CharField(
         max_length=32, choices=STATUS.choices, default=STATUS.PENDING
     )
@@ -233,6 +234,16 @@ class AsyncTaskRecord(models.Model):
 
     def __str__(self):
         return f"{self.task_name} ({self.status})"
+
+    @property
+    def job_title(self):
+        """Return the title or a short reference for an older task."""
+        return self.display_title or f"Job #{self.pk}"
+
+    @property
+    def finished_at(self):
+        """Return the finish time for success or failure."""
+        return self.completed_at or self.failed_at
 
     def mark_completed(self, timestamp=None):
         self.status = self.STATUS.SUCCESS

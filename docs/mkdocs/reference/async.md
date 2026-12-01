@@ -9,7 +9,7 @@ This page collects the deeper details behind PowerCRUD’s async infrastructure 
     PowerCRUD does **not** enable async automatically. Async behaviour is only active when:
 
     - You have installed and configured `django-q2` (`django_q` in `INSTALLED_APPS`, `Q_CLUSTER`, shared cache).
-    - Async is enabled in `POWERCRUD_SETTINGS["ASYNC_ENABLED"]` (or you deliberately call the async helpers).
+    - Async is enabled in `POWERCRUD_SETTINGS["ASYNC_ENABLED"]` by setting it to `True`.
     - Your views or launch sites opt in via `AsyncMixin`, `PowerCRUDAsyncMixin`, or direct use of `AsyncManager`.
 
 ## Overview
@@ -161,47 +161,15 @@ If you need to integrate the progress API elsewhere, import the view and mount i
 
 - **Manual command**: `python manage.py pcrud_cleanup_async` (pass `--json` for structured output).
 - **Programmatic**: `AsyncManager().cleanup_completed_tasks()` returns a summary dict you can log or inspect.
-- **Scheduled cleanup**: add `powercrud.schedules.cleanup_async_artifacts` to `Q_CLUSTER["schedule"]` using `CLEANUP_SCHEDULE_INTERVAL` as a guideline.
+- **Scheduled cleanup**: register `powercrud.schedules.cleanup_async_artifacts` as a recurring django-q2 schedule using `CLEANUP_SCHEDULE_INTERVAL` as a guideline.
 
-Cleanup works even if a worker died mid-task—it cross-references the cache and `django_q.Task` to reclaim locks and progress safely.
+Normal cleanup reconciles retained execution evidence. Missing results or failed lookups can leave execution uncertain and resources protected. For explicit force cleanup and its reporting, see the [management command reference](./mgmt_commands.md#pcrud_cleanup_async-cleanup-async-artifacts).
 
 ---
 
 ## Reusing async helpers outside PowerCRUD
 
-To launch tasks from admin actions, management commands, signals, or custom views:
-
-```python
-from powercrud.async_manager import AsyncManager
-
-def launch_custom_task(user, affected_objects):
-    manager = AsyncManager()
-    conflict_ids = {"myapp.Project": {obj.pk for obj in affected_objects}}
-
-    if not manager.add_conflict_ids("custom-task", conflict_ids):
-        raise RuntimeError("Another task already processes these projects")
-
-    manager.launch_async_task(
-        func="myapp.tasks.rebuild_project",
-        conflict_ids=conflict_ids,
-        user=user,
-        affected_objects=[str(obj) for obj in affected_objects],
-        task_kwargs={"extra": "info"},
-    )
-```
-
-Workers should accept `task_key` and call `update_progress`:
-
-```python
-def rebuild_project(project_id, *, task_key=None, manager_class=None, **kwargs):
-    from powercrud.async_manager import AsyncManager
-    manager = AsyncManager.resolve_manager(manager_class)
-    # do work…
-    manager.update_progress(task_key, "Step 2/3")
-    return {"project": project_id}
-```
-
-All launch sites (PowerCRUD views, custom code) end up sharing the same lifecycle behaviour because the manager class is resolved each time.
+The [runnable Async Manager example](../guides/async_manager.md#1-run-a-custom-job-in-the-sample-project) shows how to launch a custom worker from ordinary Django code, pass its required argument, reserve records through the launch call, and observe the result by job key.
 
 ---
 
@@ -220,7 +188,7 @@ See also the [Hooks reference](./hooks.md) for the summary contract of `async_ta
 
 | Symptom | Checks / Fixes |
 |---------|----------------|
-| Modal keeps polling forever | Inspect qcluster logs; if the worker crashed, run `pcrud_cleanup_async`. |
+| Status unavailable | Check qcluster and the shared cache. Polling pauses after 30 seconds of unavailable status. Refresh to start another observation window. |
 | “Conflict detected” | Another task holds locks on those objects; inspect the dashboard or cleanup if stale. |
 | Cache errors | Ensure `CACHE_NAME` points to a shared backend (not LocMem/Dummy). |
 | Manager import errors | Verify `async_manager_class_path` or `ASYNC_MANAGER_DEFAULT` is importable and subclasses `AsyncManager`. |
@@ -237,3 +205,7 @@ When in doubt, rerun the health checks (`validate_async_system`) to make sure bo
 - [Async dashboard add-on](../guides/async_dashboard.md) – persisting lifecycle data.
 - [Management commands](../reference/mgmt_commands.md) – cleanup and template utilities.
 - [Configuration options](../reference/config_options.md) – full list of async-related settings and defaults.
+
+## Display title
+
+Pass `display_title="Rebuild catalogue"` to the coordinator's `launch()` or PowerCRUD's `launch_async_task()` to supply a title for a custom job. The title is optional create-event metadata. The worker continues to receive its callable arguments separately. The [tracking manager](../guides/async_dashboard.md) can save the title to the application model.

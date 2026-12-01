@@ -520,6 +520,7 @@ class AsyncManager:
         conflict_ids=None,
         user=None,
         affected_objects=None,
+        display_title=None,
         execution_options=None,
     ) -> str:
         """Launch a job through the reusable coordinator API."""
@@ -555,6 +556,7 @@ class AsyncManager:
                 conflict_ids=conflict_ids,
                 user=user,
                 affected_objects=affected_objects,
+                display_title=display_title,
                 manager=spec,
                 coordination=metadata["_coordinator_config"],
                 execution_options=options,
@@ -604,6 +606,7 @@ class AsyncManager:
                 user=call.user,
                 affected_objects=call.affected_objects,
                 django_q2_task_id=identity.execution.id,
+                **({"display_title": call.display_title} if call.display_title is not None else {}),
                 task_kwargs=lifecycle_kwargs,
                 task_args=list(call.args),
             )

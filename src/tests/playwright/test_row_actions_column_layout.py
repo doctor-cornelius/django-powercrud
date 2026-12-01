@@ -380,7 +380,7 @@ def test_async_extras_only_dropdown_uses_its_custom_icon_gutter(
     page.wait_for_load_state("networkidle")
 
     row = page.locator(
-        "tbody tr[data-inline-row='true']", has_text=sample_async_task_record.task_name
+        "tbody tr[data-inline-row='true']", has_text=sample_async_task_record.job_title
     )
     row.get_by_role("button", name="Actions", exact=True).click()
     panel = page.locator("[data-powercrud-row-actions-floating-panel='true']")

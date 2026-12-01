@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import uuid
+from contextlib import closing
 from datetime import timedelta
 from multiprocessing import get_context
 from pathlib import Path
@@ -12,15 +13,93 @@ from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
 from django.conf import settings
+from django.db import connection
 from django.test import TransactionTestCase
+from django.urls import reverse
 from django.utils import timezone
 
-from coordinator_tests.managers import CoordinatorAsyncManager
+from coordinator_tests.managers import CoordinatorAsyncManager, CoordinatorTrackingManager
+from coordinator_tests.testapp.models import AsyncTaskRecord, Book
 from coordinator_tests.workers import run_q2_receipt_worker
+from powercrud._coordinator.tracking import AsyncDashboardConfig
 
 
 class TestLaunchDelivery(TransactionTestCase):
     """Use the real ORM broker and run q2 worker and monitor in a child process."""
+
+    def test_independent_tracked_job_through_delivery_and_cleanup(self):
+        """Follow one coordinator job from reservation through persisted completion."""
+        from django_q.brokers.orm import ORM
+        from django_q.monitor import monitor
+
+        manager = CoordinatorTrackingManager(
+            config=AsyncDashboardConfig(record_model_path="coordinator_testapp.AsyncTaskRecord"),
+        )
+        book = Book.objects.create(title="Coordinator resource")
+        conflicts = {Book._meta.label: {book.pk}}
+        task_key = uuid.uuid4().hex
+        broker = ORM()
+        broker.list_key = task_key
+        self.addCleanup(broker.purge_queue)
+        poll_url = reverse("async_progress")
+        context = get_context("spawn")
+
+        with TemporaryDirectory() as directory, closing(context.Queue()) as results:
+            manager.launch(
+                "coordinator_tests.workers.tracked_progress_worker", directory,
+                task_key=task_key, conflict_ids=conflicts,
+                display_title="Update coordinator resource",
+                execution_options={"broker": broker, "sync": False},
+            )
+            pending = self.client.get(poll_url, {"task_name": task_key}).json()
+            self.assertEqual(pending["status"], "pending", "The job must be queued before delivery")
+            self.assertEqual(manager.check_conflict(conflicts), {book.pk}, "The queued job must reserve its book")
+            history = AsyncTaskRecord.objects.get(task_name=task_key)
+            self.assertEqual(history.status, AsyncTaskRecord.STATUS.PENDING)
+            self.assertNotIn("display_title", history.task_kwargs)
+            [(receipt, package)] = broker.dequeue()
+            child = context.Process(
+                target=run_q2_receipt_worker,
+                args=(package, receipt, results, settings.TEST_CACHE_DIR),
+                kwargs={"database_name": connection.settings_dict["NAME"]},
+            )
+            child.start()
+            try:
+                started = Path(directory) / "started"
+                deadline = monotonic() + 10
+                while not started.exists() and child.is_alive() and monotonic() < deadline:
+                    sleep(0.02)
+                self.assertTrue(started.exists(), "The q2 worker must publish progress before waiting")
+                running = self.client.get(poll_url, {"task_name": task_key}).json()
+                self.assertEqual(running["status"], "in_progress")
+                self.assertIn("Worker reached checkpoint", str(running["progress"]))
+                (Path(directory) / "release").touch()
+                delivery = results.get(timeout=10)
+                self.assertTrue(delivery["success"], delivery["result"])
+                outgoing = Queue()
+                outgoing.put(delivery)
+                outgoing.put("STOP")
+                monitor(outgoing, broker)
+            finally:
+                (Path(directory) / "release").touch()
+                child.join(timeout=5)
+                if child.is_alive():
+                    child.terminate()
+                    child.join(timeout=5)
+            self.assertEqual(child.exitcode, 0, "The worker must exit cleanly without consumer imports")
+
+        terminal = self.client.get(poll_url, {"task_name": task_key}).json()
+        self.assertEqual(terminal["status"], "success")
+        self.assertTrue(terminal["terminal"], "The result must end polling")
+        self.assertIn("Coordinator job finished", str(terminal["outcome"]))
+        self.assertFalse(manager.is_active_task(task_key), "Completion must clear active membership")
+        replacement = uuid.uuid4().hex
+        self.assertTrue(manager.add_conflict_ids(replacement, conflicts), "The book must be reservable again")
+        self.addCleanup(manager.remove_conflict_ids, replacement)
+        history.refresh_from_db()
+        self.assertEqual(history.status, AsyncTaskRecord.STATUS.SUCCESS)
+        self.assertTrue(history.cleaned_up, "Tracking must preserve the cleanup mark")
+        self.assertIn("Coordinator job finished", history.result_payload)
 
     def test_worker_finishes_before_broker_enqueue_returns(self):
         """Completion and cleanup must hold when the launcher receives its ID late."""

@@ -213,6 +213,14 @@ If you configured `ModelTrackingAsyncManager`, you already have basic dashboard 
 
 Full command/reference details live in [configuration reference](../reference/config_options.md) and [management commands](../reference/mgmt_commands.md).
 
+### Try the sample Books workflow
+
+Use the configured sample app as **sample-manager** with a running worker. Select two or more disposable books, open **Bulk Edit**, and apply a new **Pages** value. Watch the queued acknowledgement and progress. The completion result stays open until you click **Close**. Confirm the refreshed rows and reopen the same result from **Async**.
+
+To see a validation failure, select **Bulk Validation Sample Book** and another book and set **Bestseller** to true. If the validation book is absent, create one with that exact title and **Bestseller** cleared. The job reports the validation reason and zero changes. Check that neither book's value changed and that the failed outcome is saved in **Async**.
+
+The sample queues selections of two or more books. Async-enabled views at their configured threshold report a queueing error if global enablement or required setup is missing. Below the threshold, the view runs synchronously. Setting `ASYNC_ENABLED = False` stops new launches while jobs already accepted can still be observed, finish, and release their reservations. Keep the worker and shared cache available while those jobs finish.
+
 ## Key options
 
 | Setting | Default | Typical values | Purpose |
@@ -251,3 +259,7 @@ _Details for each option live in the [configuration reference](../reference/conf
 ### Request checks and worker input
 
 The web request checks the selection, row permissions, workflow rules, and relation values before queueing. Access is decided at submission. A record that leaves the request user's scope while the job waits can still be processed. If the worker cannot load every selected record when the job starts, it fails before calling persistence.
+
+## Job titles
+
+PowerCRUD describes new bulk jobs with the operation, field labels and selected count, for example “Bulk edit genres and pages on 1,000 books.” Override `get_bulk_task_title(*, operation, selected_count, field_labels)` on the view to supply application wording. The same title is available in the queue acknowledgement and optional [task history](async_dashboard.md).
