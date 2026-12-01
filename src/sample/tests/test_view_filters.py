@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from django.test import Client
@@ -213,6 +214,120 @@ def test_async_task_sample_view_exposes_native_datetime_filter_by_default(client
     assert response_text.count('step="60"') == 2, (
         "Both rendered completion-range controls should use minute precision."
     )
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("htmx", [False, True], ids=["direct", "htmx"])
+def test_async_task_list_recovers_last_matching_page(client, htmx):
+    """Recover a stale page using the filtered count and preserve navigation state."""
+    AsyncTaskRecord.objects.bulk_create(
+        [
+            AsyncTaskRecord(
+                task_name=f"pagination-matching-{number}",
+                display_title=f"Matching task {number}",
+                status=AsyncTaskRecord.STATUS.SUCCESS,
+            )
+            for number in range(1, 7)
+        ]
+        + [
+            AsyncTaskRecord(task_name=f"pagination-unfiltered-{number}")
+            for number in range(5)
+        ]
+    )
+    url = reverse("sample:asynctaskrecord-list")
+    query = {
+        "page": "3",
+        "page_size": "5",
+        "sort": "job_label",
+        "status": AsyncTaskRecord.STATUS.SUCCESS,
+        "visible_filters": ["status", "task_name"],
+    }
+    headers = (
+        {"HTTP_HX_REQUEST": "true", "HTTP_X_FILTER_SORT_REQUEST": "true"}
+        if htmx
+        else {}
+    )
+
+    response = client.get(url, query, **headers)
+
+    if htmx:
+        assert response.status_code == 200, (
+            "The stale HTMX request should return a usable fragment."
+        )
+        assert "HX-Push-Url" not in response, (
+            "The history correction should replace the stale URL."
+        )
+        corrected_url = response["HX-Replace-Url"]
+        assert b"<html" not in response.content.lower(), (
+            "The refresh should render only a fragment."
+        )
+    else:
+        assert response.status_code == 302, (
+            "The stale direct request should redirect temporarily."
+        )
+        corrected_url = response["Location"]
+        response = client.get(corrected_url)
+        assert response.status_code == 200, "The corrected URL should load directly."
+
+    corrected = urlsplit(corrected_url)
+    expected_query = {
+        name: [value] for name, value in query.items() if name != "visible_filters"
+    }
+    expected_query.update(page=["2"], visible_filters=query["visible_filters"])
+    assert corrected.path == url and parse_qs(corrected.query) == expected_query, (
+        "Recovery should change only the page, preserving repeated query values."
+    )
+    assert response.context["page_obj"].number == 2, "Page 2 should be the last matching page."
+    assert (
+        b"Matching task 6" in response.content and b"Matching task 1" not in response.content
+    ), (
+        "The corrected response should contain the sorted results for page 2."
+    )
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("requested_page", ["2", "last"])
+def test_async_task_list_keeps_valid_page(client, requested_page):
+    """Keep a valid later page and honor the existing last-page alias."""
+    AsyncTaskRecord.objects.bulk_create(
+        [AsyncTaskRecord(task_name=f"pagination-{number}") for number in range(6)]
+    )
+
+    response = client.get(
+        reverse("sample:asynctaskrecord-list"),
+        {"page": requested_page, "page_size": "5"},
+        HTTP_HX_REQUEST="true",
+    )
+
+    assert response.status_code == 200, "A valid page should render normally."
+    assert response.context["page_obj"].number == 2, "The requested page should remain page 2."
+    assert "HX-Replace-Url" not in response, "An available page needs no URL correction."
+
+
+@pytest.mark.django_db
+def test_async_task_list_recovers_empty_first_page(client):
+    """Render an empty first page when the list allows empty results."""
+    response = client.get(
+        reverse("sample:asynctaskrecord-list"),
+        {"page": "2", "page_size": "5"},
+        follow=True,
+    )
+
+    assert len(response.redirect_chain) == 1, "An empty list should redirect to page 1 once."
+    assert response.status_code == 200, "The empty first page should render normally."
+    assert response.context["page_obj"].number == 1, "The empty list should resolve to page 1."
+    assert not response.context["object_list"], "The recovered list should be empty."
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("requested_page", ["invalid", "0", "-1"])
+def test_async_task_list_rejects_invalid_page(client, requested_page):
+    """Retain the 404 for unsupported page parameters."""
+    response = client.get(
+        reverse("sample:asynctaskrecord-list"), {"page": requested_page}
+    )
+
+    assert response.status_code == 404, "Recovery should apply only to positive stale pages."
 
 
 @pytest.mark.django_db
