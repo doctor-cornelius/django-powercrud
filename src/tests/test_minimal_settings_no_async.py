@@ -1,15 +1,108 @@
 import importlib
 import json
+import os
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from django.contrib.sessions.middleware import SessionMiddleware
 from django.http import HttpResponse
 from django.test import RequestFactory
-from neapolitan.views import Role
+from django.urls import include, path, reverse
+from neapolitan.views import CRUDView, Role
 
 from sample.models import Author, Book
+
+
+def _assert_q2_absent():
+    """Prove both the package and its installed distribution are unavailable."""
+    from importlib.metadata import PackageNotFoundError, distribution
+    from importlib.util import find_spec
+
+    assert find_spec("django_q") is None, "The isolated interpreter must not see django_q."
+    with pytest.raises(PackageNotFoundError):
+        distribution("django-q2")
+
+
+@pytest.fixture
+def synchronous_edit_urls(settings):
+    """Mount a plain PowerCRUD view with the test project's own base template."""
+    from powercrud.mixins import PowerCRUDMixin
+
+    class AuthorEditView(PowerCRUDMixin, CRUDView):
+        """Edit one field through the ordinary synchronous PowerCRUD form."""
+
+        model = Author
+        fields = ["name"]
+        form_fields = ["name"]
+        base_template_path = "minimal_base.html"
+        namespace = "minimal"
+        url_base = "author"
+        use_htmx = False
+        use_modal = False
+        use_crispy = False
+
+    urlconf = ModuleType("minimal_powercrud_urls")
+    urlconf.urlpatterns = [path("", include((AuthorEditView.get_urls(), "minimal")))]
+    settings.ROOT_URLCONF = urlconf
+    settings.MIDDLEWARE = [*settings.MIDDLEWARE, "django_htmx.middleware.HtmxMiddleware"]
+    templates = {**settings.TEMPLATES[0], "APP_DIRS": False}
+    templates["OPTIONS"] = {
+        **templates["OPTIONS"],
+        "loaders": [
+            ("django.template.loaders.locmem.Loader", {"minimal_base.html": "{% block content %}{% endblock %}"}),
+            "django.template.loaders.app_directories.Loader",
+        ],
+    }
+    settings.TEMPLATES = [templates]
+
+
+@pytest.mark.django_db
+def test_routed_synchronous_edit_persists(client, synchronous_edit_urls):
+    """Render, submit, and persist an edit with the minimal project settings."""
+    if os.environ.get("POWERCRUD_TEST_REQUIRE_Q2_ABSENT") == "1":
+        _assert_q2_absent()
+
+    author = Author.objects.create(name="Original author")
+    url = reverse("minimal:author-update", args=[author.pk])
+    form = client.get(url)
+    assert form.status_code == 200, "The normal edit form must render."
+    assert b"Original author" in form.content, "The form must display the saved field value."
+
+    response = client.post(url, {"name": "Renamed author"})
+    assert response.status_code == 302, "The valid form should save and redirect."
+    author.refresh_from_db()
+    assert author.name == "Renamed author", "The synchronous POST must persist its update."
+
+
+def test_explicit_launch_reports_missing_q2_without_task_state(settings, tmp_path):
+    """Explicit launch in the isolated environment fails before retaining work."""
+    if os.environ.get("POWERCRUD_TEST_REQUIRE_Q2_ABSENT") != "1":
+        pytest.skip("This case requires the isolated environment without django-q2.")
+    _assert_q2_absent()
+
+    from powercrud._coordinator.q2 import Q2Adapter
+    from powercrud.async_manager import AsyncConfigurationError, AsyncManager
+
+    settings.POWERCRUD_SETTINGS = {"ASYNC_ENABLED": True}
+    settings.CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.filebased.FileBasedCache",
+            "LOCATION": tmp_path / "async-cache",
+        },
+    }
+    manager = AsyncManager()
+    task_key = "missing-django-q2"
+    conflicts = {Author._meta.label: {1}}
+    with patch.object(Q2Adapter, "submit") as submit:
+        with pytest.raises(AsyncConfigurationError, match="django-q2 is not installed"):
+            manager.launch_async_task(str, task_key=task_key, conflict_ids=conflicts)
+        submit.assert_not_called()
+    assert manager.get_task_identity(task_key) is None, "Failed validation must not retain an identity."
+    assert manager.get_progress(task_key) is None, "Failed validation must not create progress."
+    assert not manager.is_active_task(task_key), "Failed validation must not register active work."
+    assert not manager.check_conflict(conflicts), "Failed validation must leave the resource unreserved."
 
 
 def _reload_powercrud_mixins():

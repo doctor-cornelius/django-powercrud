@@ -55,6 +55,7 @@ Reuse the sample model or tailor fields to your needs. If your field names diffe
 ```python
 class AsyncTaskRecord(models.Model):
     task_name = models.CharField(max_length=64, unique=True)
+    display_title = models.TextField(blank=True)
     status = models.CharField(max_length=20, choices=STATUS.choices, default=STATUS.PENDING)
     message = models.TextField(blank=True)
     progress_payload = models.TextField(blank=True)
@@ -72,9 +73,13 @@ Adjust types (e.g., JSON vs TextField) to suit the data you store.
 
 ---
 
+## Job titles
+
+Add an optional blank-allowed `display_title` text field to the application-owned task model and create a schema migration. The tracking manager saves supplied titles on the create event. Use `field_map={"display_title": "your_field"}` for a differently named column. Existing models can track jobs without the field, and existing rows can use a short fallback without a backfill.
+
 ## 3. Surfacing the dashboard
 
-The sample app includes a CRUD view and detail page at `/sample/async-dashboard/`. You can copy that approach:
+The sample app's **Async** list opens the outcome and progress modal from the job title or **View Progress**. Finished jobs show the saved result immediately. Technical details contain the task key and diagnostic payloads. You can configure a similar list:
 
 ```python
 class AsyncTaskRecordView(PowerCRUDMixin, CRUDView):

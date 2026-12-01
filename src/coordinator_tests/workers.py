@@ -89,7 +89,41 @@ def receipt_retry_worker(directory, **kwargs):
     raise RuntimeError("first attempt failed")
 
 
-def run_q2_receipt_worker(package, receipt, result, cache_directory, advance_clock=False):
+def assert_no_consumer_imports():
+    """Check the coordinator suite's import boundary in the current process."""
+    import sys
+
+    forbidden_prefixes = (
+        "sample", "powercrud.mixins", "powercrud.views", "powercrud.conf",
+        "powercrud.logging", "powercrud.async_manager", "powercrud.async_hooks",
+        "powercrud.async_context", "powercrud.async_dashboard",
+    )
+    forbidden = sorted(
+        name for name in sys.modules
+        if any(name == prefix or name.startswith(f"{prefix}.") for prefix in forbidden_prefixes)
+    )
+    assert not forbidden, f"Coordinator suite imported consumer modules: {forbidden}"
+
+
+def tracked_progress_worker(directory, **kwargs):
+    """Publish progress and wait for the parent to observe it before returning."""
+    from pathlib import Path
+    from time import monotonic, sleep
+
+    from powercrud._coordinator.context import get_current_task
+
+    context = get_current_task()
+    context.manager.update_progress(context.task_name, "Worker reached checkpoint")
+    (Path(directory) / "started").touch()
+    deadline = monotonic() + 15
+    while not (Path(directory) / "release").exists():
+        if monotonic() >= deadline:
+            raise TimeoutError("The parent did not release the progress checkpoint")
+        sleep(0.02)
+    return "Coordinator job finished"
+
+
+def run_q2_receipt_worker(package, receipt, result, cache_directory, advance_clock=False, *, database_name=None):
     """Process one real broker delivery with q2's asynchronous worker."""
     import os
     from contextlib import nullcontext
@@ -101,6 +135,10 @@ def run_q2_receipt_worker(package, receipt, result, cache_directory, advance_clo
     os.environ["POWERCRUD_COORDINATOR_CACHE_DIR"] = cache_directory
     import django
 
+    if database_name is not None:
+        from django.conf import settings
+
+        settings.DATABASES["default"]["NAME"] = database_name
     django.setup()
     from django_q.signing import SignedPackage
     from django_q.worker import worker
@@ -116,6 +154,7 @@ def run_q2_receipt_worker(package, receipt, result, cache_directory, advance_clo
     )
     with clock:
         worker(incoming, completed, Value("d", 0))
+    assert_no_consumer_imports()
     result.put(completed.get(timeout=1))
 
 

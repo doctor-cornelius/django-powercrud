@@ -30,6 +30,7 @@ class TaskCall:
     manager: ManagerSpec | None = None
     coordination: dict[str, Any] = field(default_factory=dict)
     execution_options: dict[str, Any] = field(default_factory=dict)
+    display_title: str | None = None
 
 
 @dataclass(frozen=True)

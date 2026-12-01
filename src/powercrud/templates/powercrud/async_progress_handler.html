@@ -51,18 +51,28 @@
     function detailText(data) {
         const details = data.outcome || {};
         const parts = [];
+        if (details.business_status === 'partial') parts.push('Partially completed');
         if (details.message) parts.push(details.message);
         if (details.processed_count !== null && details.processed_count !== undefined) {
             const total = details.total_count === null || details.total_count === undefined ? '' : ` of ${details.total_count}`;
             parts.push(`${details.processed_count}${total} records processed`);
         }
-        if (details.errors) parts.push(JSON.stringify(details.errors));
-        if (details.value !== null && details.value !== undefined) parts.push(JSON.stringify(details.value));
+        if (Array.isArray(details.errors)) {
+            for (const error of details.errors) {
+                if (typeof error === 'string') parts.push(error);
+                if (Array.isArray(error) && Array.isArray(error[1])) {
+                    for (const message of error[1]) {
+                        if (typeof message === 'string') parts.push(error[0] ? `${error[0]}: ${message}` : message);
+                    }
+                }
+            }
+        }
         return parts.join(' — ') || data.progress || data.message || (data.status === 'success' ? 'Completed successfully.' : 'Task failed.');
     }
 
     function consume(element, data) {
         const state = stateFor(element);
+        if (state.terminal) return;
         if (data.reason === 'submission_rejected') {
             state.stopped = true;
             if (state.timer) window.clearTimeout(state.timer);
@@ -85,10 +95,20 @@
             write(element, detailText(data), 'alert alert-success mb-0');
             const container = element.closest('[data-powercrud-bulk-outcome="queued"]');
             if (container) {
+                container.querySelectorAll('[data-powercrud-queued-note]').forEach(note => note.hidden = true);
                 const heading = container.querySelector('#async-status-heading');
                 if (heading) heading.textContent = 'Bulk Operation Completed';
-                window.htmx.trigger(document.body, 'bulkEditSuccess', { taskName: data.task_name });
-                window.htmx.trigger(document.body, 'refreshTable', { taskName: data.task_name });
+                const finish = () => {
+                    window.htmx.trigger(document.body, 'bulkEditSuccess', { taskName: data.task_name });
+                    window.htmx.trigger(document.body, 'refreshTable', { taskName: data.task_name });
+                };
+                const modal = container.closest('[data-powercrud-modal]');
+                if (modal) {
+                    const closed = element.dataset.powercrudPack === 'bootstrap5' ? 'hidden.bs.modal' : 'close';
+                    modal.addEventListener(closed, finish, { once: true });
+                } else {
+                    finish();
+                }
             }
             return;
         }

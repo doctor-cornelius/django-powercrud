@@ -1,5 +1,8 @@
+import json
+
 from django.contrib.auth import get_user_model, login, logout
-from django.db.models import BooleanField, Case, Value, When
+from django.db.models import BooleanField, Case, CharField, Value, When
+from django.db.models.functions import Cast, Coalesce, Concat, NullIf
 from django.http import HttpResponseBadRequest, HttpResponseForbidden
 from django.shortcuts import render, get_object_or_404, redirect
 from django.urls import reverse
@@ -1212,6 +1215,14 @@ class AuthorCRUDView(SampleCRUDMixin):
 
 class AsyncTaskRecordCRUDView(SampleCRUDMixin):
     model = models.AsyncTaskRecord
+    queryset = models.AsyncTaskRecord.objects.annotate(
+        job_label=Coalesce(
+            NullIf("display_title", Value("")),
+            Concat(Value("Job #"), Cast("pk", CharField())),
+            output_field=CharField(),
+        ),
+        job_finished=Coalesce("completed_at", "failed_at"),
+    )
     namespace = "sample"
     base_template_path = "sample/base.html"
     use_htmx = True
@@ -1227,38 +1238,33 @@ class AsyncTaskRecordCRUDView(SampleCRUDMixin):
             "Bulk Edit. Then return here or refresh this page to see the task record and "
             "its current status."
             "\n\n"
-            "The time columns intentionally use different formats: Updated at shows only "
-            "the time, Completed at shows both date and time, and Created at and Failed at "
-            "use the default date-only format."
-            "\n\n"
-            "The default filters include an inclusive Completed from/to range so the "
-            "sample also demonstrates the selected template pack's native "
-            "datetime-local controls at minute precision without relying on exact "
-            "timestamp matches."
-            "\n\n"
-            "This list does not use PowerCRUD's normal View page. Open the three-dot menu "
-            "at the right of a task and choose View Progress to inspect its status in a "
-            "modal window."
+            "Select a job title to see the outcome and any validation messages. "
+            "The Actions menu also offers View Progress."
         ),
         "color": "info",
     }
     bulk_delete = True
-    column_value_formats = {
-        "updated_at": "time",
-        "completed_at": "datetime",
+    field_labels = {
+        "id": "Job number",
+        "job_label": "Job",
+        "user_label": "Requested by",
+        "created_at": "Submitted",
+        "job_finished": "Finished",
+    }
+    column_value_formats = {"created_at": "datetime", "job_finished": "datetime"}
+    link_fields = {
+        "job_label": {"view_name": "sample:async-dashboard-detail", "open_in": "modal"},
     }
 
-    fields = [
-        "id",
-        "task_name",
-        "user_label",
+    list_options_enabled = True
+    default_list_fields = [
+        "job_label",
         "status",
-        "cleaned_up",
+        "user_label",
         "created_at",
-        "updated_at",
-        "completed_at",
-        "failed_at",
+        "job_finished",
     ]
+    fields = [*default_list_fields, "id", "cleaned_up"]
     filterset_class = filters.AsyncTaskRecordFilterSet
     default_filterset_fields = [
         "task_name",
@@ -1291,9 +1297,41 @@ def async_task_detail(request, pk):
     if request.htmx:
         template += "#pcrud_content"
     progress_url = reverse("powercrud:async_progress")
+    try:
+        outcome = json.loads(record.result_payload)
+    except ValueError:
+        outcome = {}
+    if not isinstance(outcome, dict):
+        outcome = {}
+    errors = []
+    outcome_errors = outcome.get("errors")
+    for error in outcome_errors if isinstance(outcome_errors, list) else []:
+        if isinstance(error, (list, tuple)) and len(error) == 2:
+            field, messages = error
+            if isinstance(messages, (list, tuple)):
+                for message in messages:
+                    if not isinstance(message, str):
+                        continue
+                    if field == "bestseller" and message == (
+                        "Bulk Validation Sample Book refuses bulk bestseller "
+                        "promotion to demonstrate handled validation errors."
+                    ):
+                        errors.append(
+                            "Bulk Validation Sample Book cannot be marked as a bestseller in a bulk edit."
+                        )
+                    else:
+                        errors.append(f"{str(field).capitalize()}: {message}" if field else message)
+        elif isinstance(error, str):
+            errors.append(error)
     context = {
         "record": record,
         "progress_url": progress_url,
+        "active": record.status in {record.STATUS.PENDING, record.STATUS.IN_PROGRESS},
+        "outcome": outcome,
+        "errors": errors,
+        "no_changes": (
+            record.status == record.STATUS.FAILED and outcome.get("processed_count") == 0
+        ),
     }
     return render(request, template, context)
 

@@ -216,6 +216,20 @@ class AsyncMixin:
                 "cannot accept its configured application manager settings."
             ) from exc
 
+    def get_bulk_task_title(self, *, operation, selected_count, field_labels):
+        """Describe the submitted operation using its field and model labels."""
+        options = self.model._meta
+        label = options.verbose_name if selected_count == 1 else options.verbose_name_plural
+        target = f"{selected_count:,} {label}"
+        if operation == "delete":
+            return f"Delete {target}"
+        if not field_labels:
+            return f"Bulk edit {target}"
+        labels = field_labels[0]
+        if len(field_labels) > 1:
+            labels = f"{', '.join(field_labels[:-1])} and {field_labels[-1]}"
+        return f"Bulk edit {labels} on {target}"
+
     def _prepare_async_bulk_field_data(self, field_data):
         """Reduce display-oriented bulk metadata to q2-safe worker values."""
         prepared = []
@@ -480,6 +494,16 @@ class AsyncMixin:
                     getter = getattr(self, f"get_{option}", None)
                     task_kwargs[option] = getter() if getter else getattr(self, option, None)
 
+            labels = ()
+            if not delete_selected:
+                labels = tuple(item["info"]["verbose_name"] for item in task_args[-1])
+            self._bulk_task_display_title = self.get_bulk_task_title(
+                operation="delete" if delete_selected else "update",
+                selected_count=len(selected_ids),
+                field_labels=labels,
+            )
+            task_kwargs["display_title"] = self._bulk_task_display_title
+
             def submit_bulk_operation():
                 """Launch the prepared call on the original request thread."""
                 async_manager.launch_async_task(worker, *task_args, **task_kwargs)
@@ -562,6 +586,7 @@ class AsyncMixin:
                 **component_context,
                 **modal_context,
                 "submission_message": submission_message,
+                "display_title": getattr(self, "_bulk_task_display_title", None),
             },
         )
         response["HX-ReTarget"] = self.get_modal_target()

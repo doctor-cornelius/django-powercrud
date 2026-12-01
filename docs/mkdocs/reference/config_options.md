@@ -120,7 +120,7 @@ All of the following keys live inside the optional `POWERCRUD_SETTINGS` dict in 
 
 | Setting | Accepted values | Default | When unset | Description | Reference |
 |---------|-----------------|---------|------------|-------------|-----------|
-| `ASYNC_ENABLED` (`bool`) | `True`, `False` | `False` | Async helpers remain inactive | Master toggle for async features. | [Async Manager](../guides/async_manager.md) |
+| `ASYNC_ENABLED` (`bool`) | `True`, `False` | `False` | New launches are disabled | Enables direct manager launches and opted-in bulk queueing. Accepted jobs can still be observed, finish, and clean up while this setting is false. | [Async Manager](../guides/async_manager.md) |
 | `BULK_MAX_SELECTED_RECORDS` (`int`) | positive `int` | `1000` | Bulk selections can grow to 1000 rows before PowerCRUD stops adding more matching records | Global cap for the synchronous bulk-selection pipeline, including queryset-wide `Select all ...` and capped `Add ... more from ...` metadata actions. Usually keep this at or below Django's `DATA_UPLOAD_MAX_NUMBER_FIELDS`. | [Bulk editing (synchronous)](../guides/bulk_edit_sync.md) |
 | `CACHE_NAME` (`str`) | `str` | `'default'` | Uses Django’s default cache backend | Cache alias used for conflict locks and progress entries. | [Async Manager](../guides/async_manager.md) |
 | `CONFLICT_TTL` (`int`) | `int` | `3600` | Locks expire after one hour | Cache TTL (seconds) for conflict lock entries. | [Async Manager](../guides/async_manager.md) |

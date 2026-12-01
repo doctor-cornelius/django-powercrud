@@ -114,6 +114,7 @@ def test_handle_async_bulk_operation_enqueues(monkeypatch):
 
     view = DummyAsyncView()
     view.async_manager_class = Manager
+    monkeypatch.setattr(view, "get_bulk_task_title", lambda **kwargs: "Remove catalogue books")
     monkeypatch.setattr(view, "_check_for_conflicts", lambda ids: False)
     monkeypatch.setattr(
         view, "clear_selection_from_session", lambda request: None, raising=False
@@ -131,6 +132,7 @@ def test_handle_async_bulk_operation_enqueues(monkeypatch):
         field_data=[],
     )
     assert result == "queued"
+    assert captured["kwargs"]["display_title"] == "Remove catalogue books", "The view title override should reach launch."
     assert "conflict_ids" in captured["kwargs"], (
         "Async bulk queueing should still include conflict_ids when launching through AsyncManager."
     )

@@ -125,7 +125,7 @@ class ProjectAsyncCRUDView(PowerCRUDAsyncMixin, CRUDView):
     async_manager_class_path = "myapp.async_manager.AppAsyncManager"
 ```
 
-Here async queueing is explicit: you opt in by using `PowerCRUDAsyncMixin`, enabling `bulk_async`, and configuring django-q2 (`django_q` in `INSTALLED_APPS`, `Q_CLUSTER`, and any `POWERCRUD_SETTINGS` overrides you need).
+Here async queueing is explicit: you opt in by using `PowerCRUDAsyncMixin`, enabling `bulk_async`, setting `POWERCRUD_SETTINGS["ASYNC_ENABLED"] = True`, and configuring django-q2 (`django_q` in `INSTALLED_APPS`, `Q_CLUSTER`, a running worker, and a shared cache). Selections below the configured threshold run synchronously. Direct manager launches also require global enablement.
 
 ## Getting Started
 

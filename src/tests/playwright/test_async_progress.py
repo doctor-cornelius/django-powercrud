@@ -6,8 +6,10 @@ import pytest
 pytest.importorskip("playwright.sync_api")
 from playwright.sync_api import expect
 
+from django.template.loader import render_to_string
 from django.urls import reverse
 
+from powercrud.template_packs import get_configured_template_pack
 from sample.models import AsyncTaskRecord
 
 
@@ -34,6 +36,9 @@ def _observation(status="unknown", *, terminal=False, reason="cache unavailable"
 def test_unknown_status_stops_after_budget_and_manual_refresh_recovers(
     page, live_server, sample_async_task_record
 ):
+    AsyncTaskRecord.objects.filter(pk=sample_async_task_record.pk).update(
+        status=AsyncTaskRecord.STATUS.PENDING,
+    )
     page.clock.install()
     task_url = reverse(
         "sample:async-dashboard-detail", kwargs={"pk": sample_async_task_record.pk}
@@ -89,6 +94,9 @@ def test_unknown_status_stops_after_budget_and_manual_refresh_recovers(
 def test_partial_bulk_result_refreshes_without_success_event(
     page, live_server, sample_async_task_record
 ):
+    AsyncTaskRecord.objects.filter(pk=sample_async_task_record.pk).update(
+        status=AsyncTaskRecord.STATUS.PENDING,
+    )
     page.clock.install()
     task_url = reverse(
         "sample:async-dashboard-detail", kwargs={"pk": sample_async_task_record.pk}
@@ -136,3 +144,73 @@ def test_partial_bulk_result_refreshes_without_success_event(
     )
     assert page.evaluate("window.__bulkSuccesses") == 0
     assert page.evaluate("window.__tableRefreshes") == 1
+
+@pytest.mark.playwright_smoke
+def test_job_title_opens_saved_failure_without_polling(page, async_task_records_url, sample_async_task_record):
+    """A finished job can be identified and understood from history."""
+    title = "Bulk edit bestseller on 2 books"
+    AsyncTaskRecord.objects.filter(pk=sample_async_task_record.pk).update(
+        display_title=title,
+        status=AsyncTaskRecord.STATUS.FAILED,
+        result_payload=json.dumps({
+            "processed_count": 0,
+            "total_count": 2,
+            "value": {"operation": "update"},
+            "errors": [["bestseller", [
+                "Bulk Validation Sample Book refuses bulk bestseller promotion "
+                "to demonstrate handled validation errors.",
+            ]]],
+        }),
+    )
+    page.goto(async_task_records_url)
+    expect(page.locator("[data-powercrud-list-columns-trigger]")).to_be_visible()
+    expect(page.get_by_role("columnheader", name="Requested by")).to_be_visible()
+    page.get_by_role("link", name=title).click()
+    expect(page.get_by_role("heading", name=title)).to_be_visible()
+    expect(page.get_by_text(
+        "No books changed. Bulk Validation Sample Book cannot be marked as a bestseller in a bulk edit.",
+        exact=True,
+    )).to_be_visible()
+    expect(page.get_by_text("Task keyword arguments", exact=True)).to_be_hidden()
+    expect(page.locator("[data-powercrud-async-progress]")).to_have_count(0)
+
+
+def test_bulk_success_stays_visible_until_dismissed(page, books_url, sample_books):
+    """Keep the result readable and refresh the list when the dialog closes."""
+    endpoint = reverse("powercrud:async_progress")
+    pack = get_configured_template_pack()
+    queued = render_to_string(
+        f"{pack.template_namespace}/partial/bulk_outcomes.html",
+        {"bulk_outcome": "queued", "task_name": "browser-task", "progress_url": endpoint},
+    )
+
+    def bulk_form(route):
+        """Use the real form and return the queued fragment on submit."""
+        if route.request.method == "POST":
+            route.fulfill(body=queued, content_type="text/html")
+        else:
+            route.continue_()
+
+    page.route("**/bulk-edit/", bulk_form)
+    page.route(
+        f"**{endpoint}**",
+        lambda route: route.fulfill(
+            status=286,
+            json=_observation("success", terminal=True, outcome={"message": "Update completed"}),
+        ),
+    )
+    page.goto(books_url)
+    page.locator("input.row-select-checkbox").first.click()
+    expect(page.locator("#selected-items-counter")).to_have_text("1")
+    page.get_by_role("link", name="Bulk Edit", exact=False).click()
+    modal = page.locator("#powercrudBaseModal")
+    modal.locator("input.field-toggle[value='bestseller']").check()
+    modal.locator("select[name='bestseller']").select_option("true")
+    modal.get_by_role("button", name="Apply Changes").click()
+
+    expect(modal.get_by_text("Update completed", exact=True)).to_be_visible()
+    expect(modal.get_by_text("Your bulk operation is being processed in the background.")).to_be_hidden()
+    close = modal.locator('[data-powercrud-bulk-outcome="queued"]').get_by_role("button", name="Close")
+    with page.expect_request(lambda request: request.headers.get("x-filter-sort-request") == "true"):
+        close.click()
+    expect(modal).to_be_hidden()

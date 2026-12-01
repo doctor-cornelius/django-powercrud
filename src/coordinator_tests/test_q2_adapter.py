@@ -41,6 +41,17 @@ class TestQ2Adapter(TestCase):
             "assert 'django_q.tasks' not in sys.modules; "
             "assert 'django_q.models' not in sys.modules"
         )
+        source += """
+from powercrud._coordinator.exceptions import AsyncConfigurationError
+from coordinator_tests.managers import CoordinatorAsyncManager
+
+try:
+    CoordinatorAsyncManager().validate_async_configuration()
+except AsyncConfigurationError as exc:
+    assert "Django settings are not configured" in str(exc), str(exc)
+else:
+    raise AssertionError("Explicit validation must report unconfigured Django settings")
+"""
         env = os.environ.copy()
         env.pop("DJANGO_SETTINGS_MODULE", None)
         result = subprocess.run(
@@ -148,6 +159,23 @@ assert not Q2Adapter.is_available()
         with self.settings(INSTALLED_APPS=installed_apps):
             with self.assertRaisesRegex(AsyncConfigurationError, "missing from INSTALLED_APPS"):
                 Q2Adapter().validate_configuration()
+
+    def test_q2_missing_required_signal_is_rejected_before_submission(self):
+        """Reject an installed q2 whose runtime lacks the required signals."""
+        from django_q import signals
+
+        from coordinator_tests.managers import CoordinatorAsyncManager
+        from powercrud._coordinator.exceptions import AsyncConfigurationError
+
+        manager = CoordinatorAsyncManager()
+        task_key = "missing-required-q2-signal"
+        with patch.object(signals, "post_execute_in_worker"):
+            del signals.post_execute_in_worker
+            with patch.object(Q2Adapter, "submit") as submit:
+                with self.assertRaisesRegex(AsyncConfigurationError, "post_execute_in_worker signals is required"):
+                    manager.launch("coordinator_tests.workers.simple_test_worker", "test", task_key=task_key)
+                submit.assert_not_called()
+        self.assertIsNone(manager.get_task_identity(task_key), "Validation must precede retention")
 
     def test_snapshot_completion_reconstructs_core_manager(self):
         """Snapshot submissions complete through the selected internal manager."""

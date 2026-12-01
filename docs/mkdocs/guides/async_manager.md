@@ -11,8 +11,8 @@ If you only need ordinary bulk edit and delete, stay with [Bulk editing (synchro
     Core PowerCRUD views are synchronous by default. To use the async stack you must:
 
     - Install and configure `django-q2` (`django_q` in `INSTALLED_APPS`, `Q_CLUSTER`, shared cache).
-    - Enable async in `POWERCRUD_SETTINGS["ASYNC_ENABLED"]` (optional but recommended for clarity).
-    - Opt into async at the view/composition level (for example, using `AsyncMixin` or `PowerCRUDAsyncMixin` for bulk views).
+    - Enable async in `POWERCRUD_SETTINGS["ASYNC_ENABLED"]` by setting it to `True`.
+    - For bulk views, opt in at the view level and configure the selection threshold. Direct manager calls require the same global enablement.
 
 ## Why reuse the manager?
 
@@ -23,98 +23,59 @@ If you only need ordinary bulk edit and delete, stay with [Bulk editing (synchro
 
 ---
 
-## 1. Basic pattern
+## 1. Run a custom job in the sample project
+
+Use a disposable sample database with the [async settings and shared cache](bulk_edit_async.md), a running q2 worker, and an existing Books row. Save this worker as `src/sample/async_example.py` and make the file available to both Django and the q2 worker.
 
 ```python
 from powercrud.async_manager import AsyncManager
+from sample.models import Book
 
-def launch_custom_task(*, user, affected_objects):
-    manager = AsyncManager()
 
-    # Optional: prevent overlapping work
-    conflict_ids = {"myapp.Project": {obj.pk for obj in affected_objects}}
-    if not manager.add_conflict_ids("custom-task", conflict_ids):
-        raise RuntimeError("Another task already processes these projects")
+def inspect_book(book_id, *, task_key, manager_class, manager_config, **kwargs):
+    """Read a book's pages and report the result through its job."""
+    manager = AsyncManager.resolve_manager(manager_class, manager_config)
+    book = Book.objects.get(pk=book_id)
+    manager.update_progress(task_key, f"Read {book.title}")
+    return {"book_id": book.pk, "pages": book.pages}
 
-    manager.launch_async_task(
-        func="myapp.tasks.rebuild_project",
-        conflict_ids=conflict_ids,
+
+def launch_book_inspection(book, *, user=None):
+    """Queue one inspection and reserve the book until the job ends."""
+    return AsyncManager().launch_async_task(
+        "sample.async_example.inspect_book",
+        book.pk,
+        conflict_ids={Book._meta.label: {book.pk}},
         user=user,
-        affected_objects=[str(obj) for obj in affected_objects],
-        task_kwargs={"extra": "info"},
+        affected_objects=[str(book)],
     )
 ```
 
-Key points:
-
-- `launch_async_task` accepts any callable path (string or callable) plus args/kwargs for the worker.
-- `conflict_ids` is a dict of `{ "app_label.Model": {pk, …} }`. Skip it if you do not need locking.
-- `user` / `affected_objects` travel through lifecycle events—useful for dashboards or notifications.
-
----
-
-## 2. Worker functions
-
-Workers mirror the PowerCRUD ones: accept `task_key` in kwargs and call `update_progress`.
+From the sample Django shell, use a saved row and retain the returned job key.
 
 ```python
-# myapp/tasks.py
-def rebuild_project(project_id, *, task_key=None, manager_class=None, **kwargs):
-    from powercrud.async_manager import AsyncManager
+from powercrud.async_manager import AsyncManager
+from sample.async_example import launch_book_inspection
+from sample.models import Book
 
-    manager = AsyncManager.resolve_manager(manager_class)
-    project = Project.objects.get(pk=project_id)
+book = Book.objects.order_by("pk").first()
+task_key = launch_book_inspection(book)
+manager = AsyncManager()
 
-    steps = [...]
-    for idx, step in enumerate(steps, start=1):
-        step.run(project)
-        manager.update_progress(task_key, f"Step {idx}/{len(steps)}: {step.label}")
-
-    return {"project": project_id, "steps": len(steps)}
+# Repeat from the same shell until the status is terminal.
+print(manager.get_task_observation(task_key, cache_only=False))
+print(manager.check_conflict({Book._meta.label: {book.pk}}))
 ```
 
-- Workers can be regular functions or dotted-path strings.
-- Always return a result payload (serialisable) so completion hooks can persist it.
-- Ordinary `False`, `None`, and dictionary returns count as successful function returns. To report business failure or partial completion, return `BusinessOutcome` from `powercrud.async_outcomes`; see the [async reference](../reference/async.md#progress--htmx-endpoint).
-- Unknown task status means the available evidence is insufficient. The built-in views explain why and stop polling after 30 seconds; refresh starts a new observation window.
+On success, the observation has `status="success"` and `details["value"]` contains the book ID and page count. After completion the conflict check returns an empty set and the same book can be queued again. The launch API takes the reservation itself. Launch from committed data or defer submission until the transaction commits.
 
----
+Workers can return any serialisable payload. Ordinary `False`, `None`, and dictionaries are successful function returns. To report business failure or partial completion, return `BusinessOutcome` from `powercrud.async_outcomes`.
 
-## 3. Launch sites (examples)
+## 2. Call the helper from your own code
 
-The same helper can be triggered from almost anywhere in your project—admin actions, management commands, regular views—without touching PowerCRUD views directly. Below are a few common entry points to illustrate how little glue code is needed.
+An admin action can iterate over its selection and call `launch_book_inspection(book, user=request.user)` once per book. A management command can iterate over its queryset and call `launch_book_inspection(book)`. A view can look up the authorised book, call the same helper with the requesting user, and then redirect to the page that observes the returned job key. Each call creates a separate job and reserves only the book it reads.
 
-### Example integration points
-
-Import the helper wherever you need it (for example `from .async_helpers import launch_custom_task`). You can then call it from multiple entry points.
-
-```python
-@admin.action(description="Rebuild projects in background")
-def rebuild_projects(modeladmin, request, queryset):
-    launch_custom_task(user=request.user, affected_objects=queryset)
-```
-
-### Management command
-
-```python
-class Command(BaseCommand):
-    def handle(self, *args, **options):
-        projects = Project.objects.filter(needs_refresh=True)
-        launch_custom_task(user=None, affected_objects=projects)
-```
-
-### Regular view
-
-```python
-def start_rebuild(request, pk):
-    project = get_object_or_404(Project, pk=pk)
-    launch_custom_task(user=request.user, affected_objects=[project])
-    return redirect("project-dashboard")
-```
-
----
-
-## 4. Progress API
+## 3. Progress API
 
 Even when the work is not tied to a PowerCRUD view, you can reuse the HTMX polling endpoint:
 
@@ -128,7 +89,7 @@ In your custom template, poll the endpoint with the `task_name` returned from `l
 
 ---
 
-## 5. Lifecycle hooks
+## 4. Lifecycle hooks
 
 If you need custom behaviour when tasks are created, progress, complete, or fail:
 
@@ -157,7 +118,7 @@ If you send outbound webhooks here, treat the handler as your integration point 
 
 ---
 
-## 6. Cleanup and maintenance
+## 5. Cleanup and maintenance
 
 All the same tooling applies:
 

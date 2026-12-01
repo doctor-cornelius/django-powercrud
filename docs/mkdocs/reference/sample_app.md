@@ -803,3 +803,7 @@ The sample app is designed to be:
 - **Extensible**: Easy to add new models or features for testing
 
 When developing new powercrud features, add corresponding examples to the sample app to ensure comprehensive testing coverage.
+
+## Background job history
+
+As **sample-manager**, submit a bulk edit for at least two Books rows and open **Async**. Select the job title to see its progress or saved outcome. To demonstrate validation, include `Bulk Validation Sample Book` in a batch that attempts to set **Bestseller** to true. The failure detail explains why the change was refused. Existing rows without titles appear as “Job #…” using their row ID.

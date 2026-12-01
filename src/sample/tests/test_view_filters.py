@@ -147,28 +147,19 @@ def test_profile_sample_view_exposes_centered_alignment_overrides():
 
 
 @pytest.mark.django_db
-def test_async_task_sample_view_demonstrates_temporal_list_formats():
-    """The async task sample should expose the documented temporal column example."""
+def test_async_task_sample_view_shows_job_and_full_timestamps():
+    """The dashboard should show recognisable jobs with comparable timestamps."""
     view = sample_views.AsyncTaskRecordCRUDView()
-
-    assert view.default_datetime_value_format == "date", (
-        "The async task sample should make unoverridden datetime columns date-only."
-    )
     assert view.column_value_formats == {
-        "updated_at": "time",
-        "completed_at": "datetime",
-    }, "The sample should override one datetime column to time-only and one to date-and-time."
-    assert view.fields == [
-        "id",
-        "task_name",
-        "user_label",
-        "status",
-        "cleaned_up",
-        "created_at",
-        "updated_at",
-        "completed_at",
-        "failed_at",
-    ], "The sample list should include all datetime columns needed to inspect defaults and overrides."
+        "created_at": "datetime",
+        "job_finished": "datetime",
+    }, "Both submitted and finished columns should show date and time."
+    assert view.default_list_fields == ["job_label", "status", "user_label", "created_at", "job_finished"], (
+        "The list should lead with the job and outcome metadata."
+    )
+    assert view.list_options_enabled and {"id", "cleaned_up"} <= set(view.fields), (
+        "The column selector should offer the job number and cleanup flag."
+    )
 
 
 @pytest.mark.django_db

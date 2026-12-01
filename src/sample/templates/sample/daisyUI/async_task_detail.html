@@ -6,50 +6,10 @@
 {% endblock %}
 
 {% partialdef pcrud_content %}
-    <div class="card bg-base-100 shadow-xl">
-        <div class="card-body space-y-4">
-            <h2 class="card-title">Task {{ record.task_name }}</h2>
-
-            <div id="task-progress" hx-get="{{ progress_url }}" hx-vals='{"task_name": "{{ record.task_name }}"}'
-                hx-trigger="load, every 1s" hx-target="this" hx-swap="none" hx-request='{"timeout": 5000}' data-powercrud-async-progress="dashboard" data-powercrud-pack="daisyui" class="p-4 bg-base-200 rounded-lg">
-                <div class="loading loading-spinner loading-lg mx-auto"></div>
-                <p class="mt-2">{{ record.message|default:'Waiting for progress…' }}</p>
-            </div>
-
-
-            <dl class="grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
-                <dt class="font-semibold">Task Name</dt>
-                <dd class="font-mono">{{ record.task_name }}</dd>
-                <dt class="font-semibold">Status</dt>
-                <dd>{{ record.get_status_display }}</dd>
-                <dt class="font-semibold">Message</dt>
-                <dd>{{ record.message|default:'—' }}</dd>
-                <dt class="font-semibold">Progress Payload</dt>
-                <dd><pre class="whitespace-pre-wrap text-xs">{{ record.progress_payload|default:'—' }}</pre></dd>
-                <dt class="font-semibold">User</dt>
-                <dd>{{ record.user_label|default:'—' }}</dd>
-                <dt class="font-semibold">Affected Objects</dt>
-                <dd><pre class="whitespace-pre-wrap text-xs">{{ record.affected_objects|default:'—' }}</pre></dd>
-                <dt class="font-semibold">Task kwargs</dt>
-                <dd><pre class="whitespace-pre-wrap text-xs">{{ record.task_kwargs|default:'—' }}</pre></dd>
-                <dt class="font-semibold">Task args</dt>
-                <dd><pre class="whitespace-pre-wrap text-xs">{{ record.task_args|default:'—' }}</pre></dd>
-                <dt class="font-semibold">Result payload</dt>
-                <dd><pre class="whitespace-pre-wrap text-xs">{{ record.result_payload|default:'—' }}</pre></dd>
-                <dt class="font-semibold">Cleaned up</dt>
-                <dd>{{ record.cleaned_up|yesno:"Yes,No" }}</dd>
-                <dt class="font-semibold">Created</dt>
-                <dd>{{ record.created_at|date:'Y-m-d H:i' }}</dd>
-                <dt class="font-semibold">Updated</dt>
-                <dd>{{ record.updated_at|date:'Y-m-d H:i' }}</dd>
-                <dt class="font-semibold">Completed</dt>
-                <dd>{{ record.completed_at|date:'Y-m-d H:i'|default:'—' }}</dd>
-                <dt class="font-semibold">Failed</dt>
-                <dd>{{ record.failed_at|date:'Y-m-d H:i'|default:'—' }}</dd>
-            </dl>
-
+    <section class="card">
+        <div class="card-body">
+            {% include "sample/async_task_summary.html" with pack="daisyui" %}
         </div>
-    </div>
-
+    </section>
     {% include "powercrud/async_progress_handler.html" %}
 {% endpartialdef %}

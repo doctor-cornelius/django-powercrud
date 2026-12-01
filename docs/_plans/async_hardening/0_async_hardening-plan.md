@@ -48,14 +48,14 @@ Detailed work: [Phase C plan](phase_C/phase_C_plan.md) and [notes](phase_C/phase
 6. ✅ Reconcile queued, running, unknown, and abandoned work without inferring abandonment from a missing result row or success from missing progress; see [C6 evidence](phase_C/phase_C_notes.md#c6-reconcile-conservatively-and-expose-force-cleanup) ([issues 6 and 11](0_async_hardening-notes.md#key-async-hardening-issues)).
 7. ✅ Keep sample demonstrations aligned with the corrected launch, progress, failure, and cleanup contracts ([D1–D6 evidence](phase_C/phase_C_notes.md#c7-consumer-alignment-and-handoff-evidence--2026-11-30)).
 
-## Phase D: Verify separation and document the contract
+## ✅ Phase D: Verify separation and document the contract
 
-1. 🔳 Demonstrate coordinator launch, progress, completion, tracking, and cleanup without CRUD components, and synchronous PowerCRUD use without the background-task stack ([issues 1–4 and 13](0_async_hardening-notes.md#key-async-hardening-issues)).
-2. 🔳 Verify PowerCRUD bulk workers, failure reporting, conflict presentation, and both maintained template packs against the coordinator contract ([issues 6–8 and 10–12](0_async_hardening-notes.md#key-async-hardening-issues)).
-3. 🔳 Pass focused regressions and appropriate integration checks in the full Compose environment; record results and update the hardening register only for verified outcomes ([issues 1–13](0_async_hardening-notes.md#key-async-hardening-issues)).
-4. 🔳 Correct reusable examples, document enablement and minimal-settings tests, update README, async guides/reference and release notes, and record extraction readiness ([issue 5](0_async_hardening-notes.md#key-async-hardening-issues)).
-5. 🔳 Verify async sample presentation and observed outcomes under DaisyUI and Bootstrap; keep settings/dependency permutations in automated tests ([D1–D7](0_async_hardening-notes.md#sample-demonstration-coverage-matrix)).
-6. 🔳 Review the sample dashboard approach with the user; decide whether its task list or progress detail needs usability improvements, and record the decision and any agreed follow-up before closing D5.
+1. ✅ Demonstrate coordinator launch, progress, completion, tracking, and cleanup without CRUD components, and synchronous PowerCRUD use without the background-task stack ([D1 evidence](phase_D/phase_D_notes.md#d1-implementation-and-verification), [issues 1–4 and 13](0_async_hardening-notes.md#key-async-hardening-issues)).
+2. ✅ Verify PowerCRUD bulk workers, failure reporting, conflict presentation, and both maintained template packs against the coordinator contract ([D2 walkthrough](phase_D/phase_D_notes.md#d21-live-browser-walkthrough), [issues 6–8 and 10–12](0_async_hardening-notes.md#key-async-hardening-issues)).
+3. ✅ Pass focused regressions and appropriate integration checks in the full Compose environment; record results and update the hardening register only for verified outcomes ([issues 1–13](0_async_hardening-notes.md#key-async-hardening-issues)).
+4. ✅ Correct reusable examples, document enablement and minimal-settings tests, update README, async guides/reference and release notes, and record extraction readiness ([issue 5](0_async_hardening-notes.md#key-async-hardening-issues)).
+5. ✅ Verify async sample presentation and observed outcomes under DaisyUI and Bootstrap; keep settings/dependency permutations in automated tests ([D2 walkthrough](phase_D/phase_D_notes.md#d21-live-browser-walkthrough), [D1–D7](0_async_hardening-notes.md#sample-demonstration-coverage-matrix)).
+6. ✅ Review the sample dashboard with the user and record the accepted list and progress detail refinements ([D2 review evidence](phase_D/phase_D_notes.md#d2-implementation-and-verification)).
 
 ## Phase E: Extract the standalone package
 
