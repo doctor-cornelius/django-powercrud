@@ -214,3 +214,81 @@ def test_bulk_success_stays_visible_until_dismissed(page, books_url, sample_book
     with page.expect_request(lambda request: request.headers.get("x-filter-sort-request") == "true"):
         close.click()
     expect(modal).to_be_hidden()
+
+
+def test_bulk_delete_recovers_disappearing_dashboard_page(page, async_task_records_url):
+    """Refresh the dashboard after a cross-page deletion removes the current page."""
+    records = AsyncTaskRecord.objects.bulk_create(
+        [
+            AsyncTaskRecord(
+                task_name=f"pagination-task-{number}",
+                display_title=f"Pagination task {number}",
+                status=AsyncTaskRecord.STATUS.SUCCESS,
+            )
+            for number in range(1, 7)
+        ]
+    )
+    page.goto(f"{async_task_records_url}?page_size=5&sort=job_label")
+    results = page.locator("#filtered_results")
+    counter = page.locator("#selected-items-counter")
+
+    for count, record in enumerate(records[:2], start=1):
+        with page.expect_response(
+            f"{async_task_records_url}toggle-selection/{record.pk}/"
+        ) as selection:
+            row = results.get_by_role("row").filter(has_text=record.display_title)
+            row.get_by_role("checkbox").check()
+        assert selection.value.ok, "The row selection should be saved to the session."
+        expect(counter).to_have_text(str(count))
+
+    expect(page.locator(".htmx-request, .htmx-swapping, .htmx-settling")).to_have_count(0)
+    with page.expect_response(
+        lambda response: response.request.headers.get("x-filter-sort-request") == "true"
+        and response.url.startswith(async_task_records_url)
+        and parse_qs(urlparse(response.url).query).get("page") == ["2"]
+    ) as pagination:
+        results.get_by_role("link", name="Next", exact=True).click()
+    assert pagination.value.ok, "The dashboard should successfully request page 2."
+    expect(results.get_by_role("link", name=records[-1].display_title)).to_be_visible()
+    expect(page.locator(".htmx-request, .htmx-swapping, .htmx-settling")).to_have_count(0)
+    expect(counter).to_have_text("2")
+
+    page.get_by_role("link", name="Bulk Edit 2").click()
+    modal = page.locator("#powercrudBaseModal")
+    modal.get_by_role("button", name="Delete All Selected Items").click()
+    modal.get_by_role(
+        "checkbox", name="I understand this will permanently delete these items"
+    ).check()
+    assert parse_qs(urlparse(page.url).query).get("page") == ["2"], (
+        "The browser should be on page 2 before deleting the selection from page 1."
+    )
+    with page.expect_response(
+        lambda response: response.request.headers.get("x-filter-sort-request") == "true"
+        and response.url.startswith(async_task_records_url)
+        and parse_qs(urlparse(response.url).query).get("page") == ["2"]
+    ) as refresh:
+        modal.get_by_role("button", name="Delete Items", exact=True).click()
+
+    assert refresh.value.ok, "The automatic refresh of the stale page should succeed."
+    expect(modal).to_be_hidden()
+    expect(results.locator("[data-powercrud-row-select]")).to_have_count(4)
+    for record in records[2:]:
+        expect(
+            results.get_by_role("link", name=record.display_title, exact=True)
+        ).to_be_visible()
+    remaining = set(
+        AsyncTaskRecord.objects.filter(task_name__startswith="pagination-task-")
+        .values_list("pk", flat=True)
+    )
+    assert remaining == {record.pk for record in records[2:]}, (
+        "Only the two selected page-1 records should have been deleted."
+    )
+    assert parse_qs(urlparse(page.url).query) == {
+        "page": ["1"],
+        "page_size": ["5"],
+        "sort": ["job_label"],
+    }, "The browser should show the corrected page and retain page size and sorting."
+
+    reloaded = page.reload()
+    assert reloaded is not None and reloaded.ok, "The corrected URL should reload successfully."
+    expect(results.locator("[data-powercrud-row-select]")).to_have_count(4)
