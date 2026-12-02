@@ -19,6 +19,8 @@ F1 precedes implementation. F2 and F3 establish the worker rules used by F5. F4 
 
 ### Phase F1 — Agree the lifecycle contract
 
+The [F1 lifecycle contract](phase_F_lifecycle_contract.md) is ready for review. It records the cache-era baseline, proposed transitions, state diagram and worked acceptance cases. F1 remains open until the contract is agreed.
+
 - Inventory current states, flags, journals and coupling by file before changing them. Capture the paths for claim, release, publication and cleanup, plus relevant code size for the later simplification comparison.
 - Define the task key, execution identity and attempt identity. Use monotonic start evidence, such as the successful claim count, to determine whether the execution ever reached a worker. A claimed attempt can still fail before the callable runs. Record outcome and publication evidence separately.
 - Define what queue-wait expiry, running-lease expiry and a publication delay mean. A deadline can affect admission and reconciliation. It cannot establish whether application writes committed. A successful claim and a never-started expiry closure must be mutually exclusive.
