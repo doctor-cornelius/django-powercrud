@@ -1,0 +1,20 @@
+[project]
+name = "django-task-coordinator"
+version = "0.1.0"
+description = "Task coordination and guarded writes for Django and django-q2."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "django>=5.2,<7",
+    "django-q2>=1.11.1,<2",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/task_coordinator"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/task_coordinator", "/README.md", "/examples/standalone_q2.py"]

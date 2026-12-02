@@ -82,7 +82,7 @@ def test_explicit_launch_reports_missing_q2_without_task_state(settings, tmp_pat
         pytest.skip("This case requires the isolated environment without django-q2.")
     _assert_q2_absent()
 
-    from powercrud._coordinator.q2 import Q2Adapter
+    from task_coordinator.q2 import Q2Adapter
     from powercrud.async_manager import AsyncConfigurationError, AsyncManager
 
     settings.POWERCRUD_SETTINGS = {"ASYNC_ENABLED": True}
@@ -103,6 +103,19 @@ def test_explicit_launch_reports_missing_q2_without_task_state(settings, tmp_pat
     assert manager.get_progress(task_key) is None, "Failed validation must not create progress."
     assert not manager.is_active_task(task_key), "Failed validation must not register active work."
     assert not manager.check_conflict(conflicts), "Failed validation must leave the resource unreserved."
+
+
+def test_explicit_async_use_reports_missing_coordinator():
+    """Fail before constructing a manager or accessing any task state."""
+    if os.environ.get("POWERCRUD_TEST_BLOCK_ASYNC_IMPORTS") != "1":
+        pytest.skip("This case requires blocked imports for the optional distributions.")
+
+    from powercrud.async_manager import AsyncConfigurationError, AsyncManager
+
+    with pytest.raises(AsyncConfigurationError, match=r"install django-powercrud\[async\]"):
+        AsyncManager().launch_async_task(str)
+    assert "task_coordinator" not in sys.modules, "Sync startup must work without the coordinator."
+    assert "django_q" not in sys.modules, "Sync startup must work without django-q2."
 
 
 def _reload_powercrud_mixins():

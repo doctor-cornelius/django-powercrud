@@ -10,7 +10,7 @@ If you only need ordinary bulk edit and delete, stay with [Bulk editing (synchro
 
     Core PowerCRUD views are synchronous by default. To use the async stack you must:
 
-    - Install and configure `django-q2` (`django_q` in `INSTALLED_APPS`, `Q_CLUSTER`, shared cache).
+    - Install `django-powercrud[async]` and configure django-q2 (`django_q` in `INSTALLED_APPS`, `Q_CLUSTER`, shared cache).
     - Enable async in `POWERCRUD_SETTINGS["ASYNC_ENABLED"]` by setting it to `True`.
     - For bulk views, opt in at the view level and configure the selection threshold. Direct manager calls require the same global enablement.
 

@@ -14,6 +14,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+async = ["django-task-coordinator>=0.1.0,<0.2"]
 tests-core = [
     "pytest>=8.4.2,<9",
     "coverage>=7.13.4,<8",
@@ -50,10 +51,17 @@ docs = [
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.uv.workspace]
+# A standalone PowerCRUD sdist has no workspace members.
+members = ["packages/*"]
+
+[tool.uv.sources]
+django-task-coordinator = { workspace = true }
+
 [tool.hatch.build.targets.sdist]
 include = [
     "src/powercrud/**",
-    "README.md"
+    "/README.md"
 ]
 
 [tool.hatch.build.targets.wheel]

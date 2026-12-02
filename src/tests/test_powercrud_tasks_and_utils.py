@@ -10,8 +10,8 @@ from django.test import override_settings
 from powercrud.bulk_persistence import BulkUpdatePersistenceBackend
 from powercrud import schedules, tasks, urls
 from powercrud.async_outcomes import BusinessOutcome
-from powercrud._coordinator.config import CoordinatorConfig
-from powercrud._coordinator.reconstruction import current_binding
+from task_coordinator.config import CoordinatorConfig
+from task_coordinator.reconstruction import current_binding
 
 
 class DummyAsyncManager:

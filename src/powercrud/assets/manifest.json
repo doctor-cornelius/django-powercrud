@@ -34,7 +34,7 @@
     ]
   },
   "config/static/js/main.js": {
-    "file": "django_assets/powercrud-7RJGABRs.js",
+    "file": "django_assets/powercrud-BI5C0c_v.js",
     "name": "powercrud",
     "src": "config/static/js/main.js",
     "isEntry": true,
@@ -46,7 +46,7 @@
       "powercrud/static/powercrud/js/powercrud.js"
     ],
     "css": [
-      "django_assets/powercrud-DZj9oDAo.css"
+      "django_assets/powercrud-mvmSicWH.css"
     ]
   },
   "powercrud/static/powercrud/js/powercrud.js": {

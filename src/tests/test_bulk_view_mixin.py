@@ -15,8 +15,8 @@ from django.test import RequestFactory, TestCase
 
 from powercrud.mixins.async_mixin import AsyncMixin
 from powercrud.async_manager import AsyncManager
-from powercrud._coordinator.exceptions import SubmissionRejected, SubmissionUncertain
-from powercrud._coordinator.views import progress_view
+from task_coordinator.exceptions import SubmissionRejected, SubmissionUncertain
+from powercrud.async_progress import progress_view
 from powercrud.mixins.bulk_mixin.metadata_mixin import MetadataMixin
 from powercrud.mixins.bulk_mixin.operation_mixin import OperationMixin
 from powercrud.mixins.bulk_mixin.selection_mixin import SelectionMixin

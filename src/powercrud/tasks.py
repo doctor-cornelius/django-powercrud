@@ -12,13 +12,13 @@ from powercrud.bulk_persistence import (
 
 from .mixins.bulk_mixin import BulkMixin
 from .async_manager import AsyncManager
-from powercrud._coordinator.config import CoordinatorConfig
-from powercrud._coordinator.exceptions import AsyncConfigurationError
-from powercrud._coordinator.reconstruction import construction_scope
-from powercrud._coordinator.q2 import Q2Adapter
+from task_coordinator.config import CoordinatorConfig
+from task_coordinator.exceptions import AsyncConfigurationError
+from task_coordinator.reconstruction import construction_scope
+from task_coordinator.q2 import Q2Adapter
 from powercrud.async_outcomes import BusinessOutcome
 from powercrud.async_write_protection import validate_write_protection
-from powercrud._coordinator.context import (
+from task_coordinator.context import (
     bind_task_context,
     get_current_task,
     reset_task_context,

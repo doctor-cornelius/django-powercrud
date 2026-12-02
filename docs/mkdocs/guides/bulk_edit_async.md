@@ -10,7 +10,7 @@ This is an opt-in production layer, not the next required step after synchronous
 
 - [Bulk editing (synchronous)](./bulk_edit_sync.md) completed.
 - [Async Manager](./async_manager.md) reviewed so you understand the infrastructure.
-- `django-q2` installed and a worker process ready (`python manage.py qcluster`).
+- The PowerCRUD `async` extra installed and a django-q2 worker process ready (`python manage.py qcluster`).
 - Redis or Django `DatabaseCache` configured as the shared cache for async coordination.
 
 If you need a refresher on cache setup, see the checklist in the [async architecture reference](../reference/async.md#cache-design).
@@ -20,7 +20,7 @@ If you need a refresher on cache setup, see the checklist in the [async architec
 ## 1. Ensure django-q2 is running
 
 ```bash
-pip install django-q2
+pip install 'django-powercrud[async]'
 python manage.py migrate django_q
 python manage.py qcluster   # run this in a separate process
 ```
@@ -236,7 +236,7 @@ The sample queues selections of two or more books. Async-enabled views at their 
 
 Built-in async bulk updates and deletes check the task lease before writing and again before commit. If a check detects lost ownership, the open transaction rolls back. There is an interval between the last cache check and the database commit.
 
-For a database-enforced handover, add `powercrud.contrib.async_write_protection` to `INSTALLED_APPS` and run Django's migration command on each database where protected bulk writes run. The guard and the write use the same transaction. A replacement worker takes over when it acquires the database guard. An open transaction can delay handover until it commits or rolls back. Once the new attempt takes over, an old attempt cannot commit a protected write.
+For a database-enforced handover, add `task_coordinator.write_guard` to `INSTALLED_APPS` and apply its migrations on each database where protected bulk writes run. The guard and the write use the same transaction. A replacement worker takes over when it acquires the database guard. An open transaction can delay handover until it commits or rolls back. Once the new attempt takes over, an old attempt cannot commit a protected write.
 
 The optional app covers the built-in bulk persistence path and its declared descendants. Custom code can use `powercrud.async_context.check_task_ownership()` as part of enforcing ownership where it writes. The optional migration applies only to projects that install the app.
 | `CACHE_NAME` | `'default'` | cache alias | Cache used for locks and progress. |

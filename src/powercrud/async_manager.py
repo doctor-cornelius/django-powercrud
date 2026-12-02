@@ -4,6 +4,7 @@ import logging
 import warnings
 import uuid
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Callable
 
 from django.apps import apps
@@ -11,13 +12,27 @@ from django.urls import include, path
 from django.core.exceptions import ImproperlyConfigured
 
 from powercrud.conf import DEFAULTS, get_powercrud_setting
-from powercrud._coordinator.config import CoordinatorConfig
-from powercrud._coordinator.exceptions import AsyncConfigurationError, AsyncDisabledError
-from powercrud._coordinator.manager import AsyncManager as CoordinatorAsyncManager
-from powercrud._coordinator.q2 import Q2Adapter
-from powercrud._coordinator.reconstruction import construct_manager
-from powercrud._coordinator.reconstruction import current_binding
-from powercrud._coordinator.types import ManagerSpec, TaskCall
+from powercrud._async_dependency import (
+    AsyncConfigurationError,
+    AsyncDisabledError,
+    coordinator_available,
+    require_coordinator,
+)
+
+if coordinator_available:
+    from task_coordinator import TaskCoordinator
+    from task_coordinator.config import CoordinatorConfig as CoreCoordinatorConfig
+    from task_coordinator.q2 import Q2Adapter
+    from task_coordinator.reconstruction import construct_manager, current_binding
+    from task_coordinator.types import ManagerSpec, TaskCall
+
+    @dataclass(frozen=True, kw_only=True)
+    class CoordinatorConfig(CoreCoordinatorConfig):
+        """Preserve the configuration defaults of the PowerCRUD public export."""
+
+        key_namespace: str = "powercrud"
+else:
+    TaskCoordinator = object
 
 log = logging.getLogger(__name__)
 
@@ -47,13 +62,14 @@ def _powercrud_coordination_config():
         raise AsyncConfigurationError(str(exc)) from exc
 
 
-class AsyncManager(CoordinatorAsyncManager):
+class AsyncManager(TaskCoordinator):
     """Public manager preserving PowerCRUD settings and legacy call behavior."""
 
     completion_style = "legacy"
 
     def __init__(self, *, coordination_config=None, executor=None):
         """Build a public manager with an explicit or translated configuration."""
+        require_coordinator()
         try:
             self.cleanup_schedule_interval = get_powercrud_setting(
                 "CLEANUP_SCHEDULE_INTERVAL", DEFAULTS["CLEANUP_SCHEDULE_INTERVAL"]
@@ -88,9 +104,16 @@ class AsyncManager(CoordinatorAsyncManager):
     def _async_launch_enabled(self):
         """Read current PowerCRUD launch permission, not a retained snapshot."""
         try:
-            return get_powercrud_setting("ASYNC_ENABLED", DEFAULTS["ASYNC_ENABLED"])
+            enabled = get_powercrud_setting("ASYNC_ENABLED", DEFAULTS["ASYNC_ENABLED"])
         except ImproperlyConfigured as exc:
             raise AsyncConfigurationError(str(exc)) from exc
+        if not isinstance(enabled, bool):
+            raise AsyncConfigurationError("ASYNC_ENABLED must be a boolean value.")
+        if not enabled:
+            raise AsyncDisabledError(
+                "Async task launches are disabled; set POWERCRUD_SETTINGS['ASYNC_ENABLED'] = True."
+            )
+        return enabled
 
     def launch_async_task(
         self,
@@ -204,6 +227,7 @@ class AsyncManager(CoordinatorAsyncManager):
     @classmethod
     def resolve_manager(cls, manager_class_path, config=None):
         """Resolve an explicit manager path without hiding invalid metadata."""
+        require_coordinator()
         if not manager_class_path:
             return cls()
         binding = current_binding()
@@ -246,7 +270,7 @@ class AsyncManager(CoordinatorAsyncManager):
     @classmethod
     def as_view(cls, template_name=None):
         """Bind the PowerCRUD manager factory to the reusable progress endpoint."""
-        from powercrud._coordinator.views import progress_view
+        from powercrud.async_progress import progress_view
 
         view = progress_view(manager_factory=cls, template_name=template_name)
         view.__qualname__ = f"{cls.__qualname__}.as_view.<locals>.progress_view"
@@ -267,5 +291,6 @@ __all__ = [
     "AsyncConfigurationError",
     "AsyncDisabledError",
     "AsyncManager",
-    "CoordinatorConfig",
 ]
+if coordinator_available:
+    __all__.append("CoordinatorConfig")

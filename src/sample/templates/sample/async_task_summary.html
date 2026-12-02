@@ -1,38 +1,64 @@
-<header class="{% if pack == 'bootstrap5' %}d-flex flex-wrap align-items-center gap-2 mb-3{% else %}flex flex-wrap items-center gap-2 mb-3{% endif %}">
-    <h2 class="{% if pack == 'bootstrap5' %}h5 mb-0{% else %}text-xl font-semibold{% endif %}">{{ record.job_title }}</h2>
-    {% if not active %}<span class="{% if pack == 'bootstrap5' %}badge {% if record.status == 'failed' %}text-bg-danger{% elif record.status == 'success' %}text-bg-success{% else %}text-bg-secondary{% endif %}{% else %}badge {% if record.status == 'failed' %}badge-error{% elif record.status == 'success' %}badge-success{% else %}badge-neutral{% endif %}{% endif %}">{% if outcome.business_status == "partial" %}Partially completed{% else %}{{ record.get_status_display }}{% endif %}</span>{% endif %}
+<header class="mb-3">
+    <h2 class="{% if pack == 'bootstrap5' %}h5 fw-semibold mb-0 text-break{% else %}text-xl font-semibold wrap-anywhere{% endif %}">
+        {{ record.job_title }}
+    </h2>
 </header>
-{% if active %}
-    <div hx-get="{{ progress_url }}" hx-vals='{"task_name": "{{ record.task_name|escapejs }}"}'
-         hx-trigger="load, every 1s" hx-swap="none" hx-request='{"timeout": 5000}'
-         data-powercrud-async-progress="dashboard" data-powercrud-pack="{{ pack }}" aria-live="polite">
-        {{ record.progress_payload|default:record.get_status_display }}
+<div class="{% if pack == 'bootstrap5' %}rounded-3 bg-body-tertiary p-3{% else %}rounded-box bg-base-200 px-4 py-3{% endif %}">
+    <div class="{% if pack == 'bootstrap5' %}d-flex flex-wrap align-items-center gap-2 mb-2{% else %}flex flex-wrap items-center gap-2 mb-2{% endif %}">
+        <h3 class="{% if pack == 'bootstrap5' %}small fw-semibold text-body-secondary mb-0{% else %}text-sm font-semibold text-base-content/70{% endif %}">
+            {% if active %}Progress{% else %}Outcome{% endif %}
+        </h3>
+        {% if not active %}
+            <span class="{% if pack == 'bootstrap5' %}badge {% if record.status == 'failed' %}text-bg-danger{% elif record.status == 'success' %}text-bg-success{% else %}text-bg-secondary{% endif %}{% else %}badge {% if record.status == 'failed' %}badge-error{% elif record.status == 'success' %}badge-success{% else %}badge-neutral{% endif %}{% endif %}">
+                {% if outcome.business_status == "partial" %}Partially completed{% else %}{{ record.get_status_display }}{% endif %}
+            </span>
+        {% endif %}
     </div>
-{% else %}
-    {% if no_changes or errors %}
-        <p>{% if no_changes %}{% if outcome.value.operation == "update" or outcome.value.operation == "delete" %}No books changed.{% else %}No records changed.{% endif %}{% if errors %} {% endif %}{% endif %}{% if errors|length == 1 %}{{ errors.0 }}{% endif %}</p>
-        {% if errors|length > 1 %}<ul>{% for error in errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}
-        {% if no_changes and not errors %}<p>{{ outcome.message|default:record.message }}</p>{% endif %}
-    {% elif outcome.processed_count == None %}
-        <p>{{ outcome.message|default:record.message }}</p>
+    {% if active %}
+        <div class="{% if pack == 'bootstrap5' %}fw-medium text-break{% else %}font-medium wrap-anywhere{% endif %}"
+             hx-get="{{ progress_url }}" hx-vals='{"task_name": "{{ record.task_name|escapejs }}"}'
+             hx-trigger="load, every 1s" hx-swap="none" hx-request='{"timeout": 5000}'
+             data-powercrud-async-progress="dashboard" data-powercrud-pack="{{ pack }}" aria-live="polite">
+            {{ record.progress_payload|default:record.get_status_display }}
+        </div>
+    {% else %}
+        {% if no_changes or errors %}
+            {% if no_changes or errors|length == 1 %}
+                <p class="mb-0">{% if no_changes %}{% if outcome.value.operation == "update" or outcome.value.operation == "delete" %}No books changed.{% else %}No records changed.{% endif %}{% if errors|length == 1 %} {% endif %}{% endif %}{% if errors|length == 1 %}{{ errors.0 }}{% endif %}</p>
+            {% endif %}
+            {% if errors|length > 1 %}
+                <ul class="{% if pack == 'bootstrap5' %}mb-0 ps-4{% else %}space-y-1{% endif %}">
+                    {% for error in errors %}<li>{{ error }}</li>{% endfor %}
+                </ul>
+            {% endif %}
+            {% if no_changes and not errors %}<p class="mt-2 mb-0">{{ outcome.message|default:record.message }}</p>{% endif %}
+        {% elif outcome.processed_count == None %}
+            <p class="mb-0">{{ outcome.message|default:record.message }}</p>
+        {% endif %}
+        {% if not no_changes and outcome.processed_count != None %}
+            <p class="mb-0">{{ outcome.processed_count }}{% if outcome.total_count != None %} of {{ outcome.total_count }}{% endif %} records processed</p>
+        {% endif %}
     {% endif %}
-    {% if not no_changes and outcome.processed_count != None %}
-        <p>{{ outcome.processed_count }}{% if outcome.total_count != None %} of {{ outcome.total_count }}{% endif %} records processed</p>
-    {% endif %}
-{% endif %}
-<dl class="{% if pack == 'bootstrap5' %}row g-0 small my-3{% else %}grid grid-cols-[minmax(6rem,max-content)_minmax(0,1fr)] gap-x-4 gap-y-1 text-sm my-3{% endif %}">
-    <dt class="{% if pack == 'bootstrap5' %}col-4 fw-semibold{% else %}font-semibold{% endif %}">Requested by</dt>
-    <dd class="{% if pack == 'bootstrap5' %}col-8 mb-1 text-break{% else %}wrap-anywhere{% endif %}">{{ record.user_label|default:"—" }}</dd>
-    <dt class="{% if pack == 'bootstrap5' %}col-4 fw-semibold{% else %}font-semibold{% endif %}">Submitted</dt>
-    <dd class="{% if pack == 'bootstrap5' %}col-8 mb-1{% endif %}">{{ record.created_at|date:"DATETIME_FORMAT" }}</dd>
+</div>
+<dl class="{% if pack == 'bootstrap5' %}d-flex flex-wrap gap-3 small my-3{% else %}flex flex-wrap gap-x-8 gap-y-3 text-sm my-4{% endif %}">
+    <div{% if pack != "bootstrap5" %} class="min-w-0"{% endif %}>
+        <dt class="{% if pack == 'bootstrap5' %}text-body-secondary fw-medium{% else %}font-medium text-base-content/70{% endif %}">Requested by</dt>
+        <dd class="{% if pack == 'bootstrap5' %}mb-0 text-break{% else %}wrap-anywhere{% endif %}">{{ record.user_label|default:"—" }}</dd>
+    </div>
+    <div>
+        <dt class="{% if pack == 'bootstrap5' %}text-body-secondary fw-medium{% else %}font-medium text-base-content/70{% endif %}">Submitted</dt>
+        <dd class="mb-0">{{ record.created_at|date:"DATETIME_FORMAT" }}</dd>
+    </div>
     {% if record.finished_at %}
-        <dt class="{% if pack == 'bootstrap5' %}col-4 fw-semibold{% else %}font-semibold{% endif %}">Finished</dt>
-        <dd class="{% if pack == 'bootstrap5' %}col-8 mb-0{% endif %}">{{ record.finished_at|date:"DATETIME_FORMAT" }}</dd>
+        <div>
+            <dt class="{% if pack == 'bootstrap5' %}text-body-secondary fw-medium{% else %}font-medium text-base-content/70{% endif %}">Finished</dt>
+            <dd class="mb-0">{{ record.finished_at|date:"DATETIME_FORMAT" }}</dd>
+        </div>
     {% endif %}
 </dl>
-<details class="{% if pack == 'bootstrap5' %}border-top pt-2{% else %}border-t border-base-300 pt-2{% endif %}">
-    <summary>Technical details</summary>
-    <dl class="small">
+<details class="{% if pack == 'bootstrap5' %}border-top pt-3 small{% else %}border-t border-base-300 pt-3 text-sm{% endif %}">
+    <summary class="{% if pack == 'bootstrap5' %}fw-semibold text-body-secondary{% else %}cursor-pointer font-semibold text-base-content/70{% endif %}">Technical details</summary>
+    <dl class="mt-3">
         <dt>Task key</dt><dd><code class="text-break wrap-anywhere">{{ record.task_name }}</code></dd>
         <dt>Cleaned up</dt><dd>{{ record.cleaned_up|yesno:"Yes,No" }}</dd>
         <dt>Progress payload</dt><dd><pre class="whitespace-pre-wrap text-wrap text-break wrap-anywhere">{{ record.progress_payload|default:"—" }}</pre></dd>

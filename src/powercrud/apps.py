@@ -13,9 +13,10 @@ class powercrudConfig(AppConfig):
     def ready(self):
         """Register coordinator worker signals when django-q2 is installed."""
         from django.apps import apps
+        from powercrud._async_dependency import coordinator_available
 
-        if apps.is_installed("django_q"):
-            from powercrud._coordinator.q2 import register_signals
+        if coordinator_available and apps.is_installed("django_q"):
+            from task_coordinator.q2 import register_signals
 
             register_signals()
 

@@ -2,13 +2,13 @@
 
 ## Status
 
-- ✅ Phases A–D complete for their recorded scope. Issue 13 remains open through installed-package verification.
+- ✅ Phases A–E complete for their recorded scope. Issue 13 closed after [installed-package and compatibility verification](phase_E/phase_E_notes.md#phase-e4--repeat-the-baseline-and-close-issue-13).
 - ✅ Post-D technical audit and pre-extraction baseline complete. [Audit](review_post_D/review_1_audit_results.md) · [Baseline](review_post_D/review_2_baseline_results.md)
 - ✅ Review 3.3 approved the revised roadmap and Phase E acceptance. [Review decisions](review_decisions.md)
 
 ## Next
 
-- 🔳 Prepare the detailed Phase E plan and notes from this checklist and the [approved acceptance criteria](review_decisions.md#phase-e-acceptance).
+- 🔳 Prepare the detailed Phase F plan and notes for lifecycle formalisation.
 
 ## ✅ Phase A: Define ownership and behavior
 
@@ -53,16 +53,17 @@ Detailed work: [Phase C plan](phase_C/phase_C_plan.md) and [notes](phase_C/phase
 
 ## Phase E — Extract and verify the coordinator package
 
-1. 🔳 Confirm `task_coordinator` is available in the supported environments. Settle Django app identity, Python/Django/q2 support, versioning and persisted identifiers before moving code.
-2. 🔳 Move the coordinator, current guarded-write protection, q2 adapter and reusable tests into an independently packaged monorepo subproject. Preserve cache-era behaviour. Expose `TaskCoordinator` for standalone users and keep `AsyncManager`, settings translation, existing public entry points and HTMX responses in PowerCRUD.
-3. 🔳 Verify the wheel and sdist and exercise the installed coordinator independently. Verify PowerCRUD as an optional consumer of the installed artifact and exercise synchronous PowerCRUD with both optional distributions absent.
-4. 🔳 Re-run the [pre-extraction baseline](review_post_D/review_2_baseline_results.md) after separation, map moved test cases and review any behavioural change explicitly. Verify old compatibility paths, prepare one runnable standalone example, and record issue 13 acceptance evidence. Any standalone HTTP progress endpoint requires explicit task-level authorisation.
+1. ✅ Confirm `task_coordinator` is available in the supported environments. Settle Django app identity, Python/Django/q2 support, versioning and persisted identifiers before moving code.
+2. ✅ Move the coordinator, current guarded-write protection, q2 adapter and reusable tests into an independently packaged monorepo subproject. Preserve cache-era behaviour. Expose `TaskCoordinator` for standalone users and keep `AsyncManager`, settings translation, existing public entry points and HTMX responses in PowerCRUD.
+3. ✅ Verify the wheel and sdist and exercise the installed coordinator independently. Verify PowerCRUD as an optional consumer of the installed artifact and exercise synchronous PowerCRUD with both optional distributions absent.
+4. ✅ Re-run the [pre-extraction baseline](review_post_D/review_2_baseline_results.md) after separation, map moved test cases and review any behavioural change explicitly. Verify old compatibility paths, prepare one runnable standalone example, and record issue 13 acceptance evidence. Any standalone HTTP progress endpoint requires explicit task-level authorisation.
 
 ## Phase F — Formalise and enforce the lifecycle
 
 1. 🔳 Agree states, transitions, guards and correctness invariants for submission, attempts, retries, expiry, completion, force-close and reconciliation before designing the new store.
 2. 🔳 Consolidate and enforce transitions, with explicit rejection of invalid transitions and systematic tests for races and absent evidence. Resolve the started-then-stopped expiry case identified in the audit.
 3. 🔳 Identify which cache recovery mechanisms can be removed with the new store. Verify that the transition specification, implementation, tests and state diagram agree.
+4. 🔳 Add **Request stop** to the PowerCRUD dashboard progress modal. Verify that stopping a running bulk edit before commit rolls back the batch and that a job which commits first still reports completion. [Stop-request acceptance](0_async_hardening-notes.md#stop-request-acceptance)
 
 ## Phase G — Replace authoritative cache storage
 

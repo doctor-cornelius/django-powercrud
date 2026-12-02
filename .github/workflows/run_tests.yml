@@ -74,12 +74,12 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ~/.cache/uv
-          key: uv-cache-${{ runner.os }}-${{ matrix.python-version }}-${{ matrix.django }}-${{ hashFiles('pyproject.toml', 'uv.lock', 'requirements/constraints-*.txt') }}
+          key: uv-cache-${{ runner.os }}-${{ matrix.python-version }}-${{ matrix.django }}-${{ hashFiles('**/pyproject.toml', 'uv.lock', 'requirements/constraints-*.txt') }}
 
       - name: Install test dependencies
         run: |
           PYTHON="$(python -c 'import sys; print(sys.executable)')"
-          uv pip install --python "$PYTHON" --constraint "${{ matrix.constraints-file }}" ".[tests-core]"
+          uv pip install --python "$PYTHON" --constraint "${{ matrix.constraints-file }}" ./packages/django-task-coordinator ".[tests-core,async]"
 
       - name: Run PowerCRUD consumer suite
         run: pytest -c pytest.ini -m "not playwright" --ignore=src/tests/test_minimal_settings_no_async.py
@@ -160,7 +160,7 @@ jobs:
       - name: Install Python dependencies
         run: |
           PYTHON="$(python -c 'import sys; print(sys.executable)')"
-          uv pip install --python "$PYTHON" --constraint requirements/constraints-django61.txt ".[tests-core]" ".[tests-ui]"
+          uv pip install --python "$PYTHON" --constraint requirements/constraints-django61.txt ./packages/django-task-coordinator ".[tests-core,tests-ui,async]"
 
       - name: Set up Node.js
         uses: actions/setup-node@v6
@@ -245,7 +245,7 @@ jobs:
       - name: Install Python dependencies
         run: |
           PYTHON="$(python -c 'import sys; print(sys.executable)')"
-          uv pip install --python "$PYTHON" --constraint requirements/constraints-django61.txt ".[tests-core]" ".[tests-ui]"
+          uv pip install --python "$PYTHON" --constraint requirements/constraints-django61.txt ./packages/django-task-coordinator ".[tests-core,tests-ui,async]"
 
       - name: Set up Node.js
         uses: actions/setup-node@v6

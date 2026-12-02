@@ -1,6 +1,6 @@
 from django.core.exceptions import ImproperlyConfigured
 
-from powercrud._coordinator.exceptions import AsyncConfigurationError
+from powercrud._async_dependency import AsyncConfigurationError
 from powercrud.logging import get_logger
 
 log = get_logger(__name__)

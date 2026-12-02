@@ -24,12 +24,12 @@ def test_sustained_lease_renewal_failure_prevents_stale_bulk_writes(
     from django.db import connections
     from django.test.utils import override_settings
 
-    from powercrud._coordinator.cache_operations import ConditionalCache
-    from powercrud._coordinator.config import CoordinatorConfig
-    from powercrud._coordinator.lease import WorkerLease
-    from powercrud._coordinator.manager import AsyncManager
-    from powercrud._coordinator.context import get_current_task, task_context
-    from powercrud._coordinator.reservations import ReservationError, Reservations
+    from task_coordinator.cache_operations import ConditionalCache
+    from task_coordinator.config import CoordinatorConfig
+    from task_coordinator.lease import WorkerLease
+    from task_coordinator.manager import TaskCoordinator as AsyncManager
+    from task_coordinator.context import get_current_task, task_context
+    from task_coordinator.reservations import ReservationError, Reservations
     from powercrud.mixins.bulk_mixin.operation_mixin import OperationMixin
     from sample.models import Genre
 
@@ -280,11 +280,11 @@ def test_force_close_and_terminal_admission_are_ordered_on_supported_backends(
     """Recover a result admitted between public force cleanup's read and close."""
     from django.test.utils import override_settings
 
-    from powercrud._coordinator.config import CoordinatorConfig
-    from powercrud._coordinator.manager import AsyncManager
-    from powercrud._coordinator.reservations import Reservations
-    from powercrud._coordinator.state import get_terminal_record
-    from powercrud._coordinator.types import Completion, ExecutionRef, ResultLookup, TaskIdentity
+    from task_coordinator.config import CoordinatorConfig
+    from task_coordinator.manager import TaskCoordinator as AsyncManager
+    from task_coordinator.reservations import Reservations
+    from task_coordinator.state import get_terminal_record
+    from task_coordinator.types import Completion, ExecutionRef, ResultLookup, TaskIdentity
 
     if connection.vendor != "postgresql":
         pytest.skip("C6 backend race acceptance requires PostgreSQL for DatabaseCache")
@@ -512,7 +512,7 @@ def _exercise_routed_write(path, app_name, results):
     from django.test import override_settings
 
     django.setup()
-    from powercrud._coordinator.context import get_current_task, task_context
+    from task_coordinator.context import get_current_task, task_context
     from powercrud.async_write_protection import bulk_write_transaction, validate_write_protection
     from sample.models import Genre
 
@@ -533,7 +533,7 @@ def _exercise_routed_write(path, app_name, results):
     with override_settings(
         INSTALLED_APPS=[*settings.INSTALLED_APPS, app_name], DATABASE_ROUTERS=[RoutedWrites()],
     ):
-        from powercrud.contrib.async_write_protection.models import WriteGuard
+        from task_coordinator.write_guard.models import WriteGuard
 
         with connections[alias].schema_editor() as editor:
             editor.create_model(Genre)
@@ -617,15 +617,15 @@ def test_two_books_share_a_genre_in_one_q2_job(blocked):
 @pytest.mark.django_db(transaction=True)
 def test_optional_guard_and_bulk_write_share_transaction(settings):
     """A late ownership failure rolls back the guard and the application's write together."""
-    from powercrud._coordinator.context import get_current_task, task_context
-    from powercrud._coordinator.reservations import ReservationError
+    from task_coordinator.context import get_current_task, task_context
+    from task_coordinator.reservations import ReservationError
     from powercrud.async_write_protection import APP_NAME, bulk_write_transaction, validate_write_protection
     from sample.models import Genre
 
     settings.INSTALLED_APPS = [*settings.INSTALLED_APPS, APP_NAME]
-    from powercrud.contrib.async_write_protection.models import WriteGuard
+    from task_coordinator.write_guard.models import WriteGuard
 
-    with pytest.raises(Exception, match="Run the async_write_protection migration"):
+    with pytest.raises(Exception, match="Run the task_coordinator_write_guard migration"):
         validate_write_protection(Genre)
     with connection.schema_editor() as editor:
         editor.create_model(WriteGuard)
@@ -658,7 +658,7 @@ def _check_guarded_handover(genre, guard_model):
     """Force another connection to seek the permit during the old commit window."""
     from django.db import connections
 
-    from powercrud._coordinator.context import get_current_task, task_context
+    from task_coordinator.context import get_current_task, task_context
     from powercrud.async_write_protection import bulk_write_transaction
 
     old, new = uuid4().hex, uuid4().hex
