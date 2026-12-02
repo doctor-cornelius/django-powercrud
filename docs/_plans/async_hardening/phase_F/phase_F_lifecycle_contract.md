@@ -51,6 +51,30 @@ Queue wait limits the first claim. The running lease limits reliance on ownershi
 | T12 | Publication, reconciliation or retry deadline | Publication delay triggers reconciliation. Admit finality only under T8. Close admission on reconciliation or retry expiry, preserving existing evidence and release obligations. |
 | T13 | Classify delivery before claim | Apply receipt protection before disposal and expiry before T3. A known-final or positively stale receipt can be acknowledged when this cannot consume an admitted attempt's receipt. Suppression does not invoke the callable, callback or cleanup. |
 
+### State–event matrix
+
+Each cell shows the effect when the corresponding transition guard passes. **Same** keeps the primary state and can still record evidence or set a flag. **—** means the event has no lifecycle transition from that state. **New** means a fresh submission before preparation. A missing record on delivery is handled by T13.
+
+| Event | New | Queued | Running | Ended | Ownership lost | Retry eligible | Outcome recorded | Closed |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| T1 Prepare | Queued | — | — | — | — | — | — | — |
+| T2 Reject, expire queue wait or cancel before first claim | — | Closed | — | — | — | — | — | — |
+| T3 Claim eligible delivery after T13 | — | Running | — | — | — | Running | — | — |
+| T4 Renew or suppress a duplicate of a live or possibly live attempt | — | — | Same, renew or suppress | — | Same, suppress | — | — | — |
+| T5 Request stop (queued cancellation uses T2) | — | — | Same, record stop | Same, block retry | Same, block retry | Closed, if stop wins | Same, return status | Same, return status |
+| T6 Attempt ends, lease is lost or execution deadline passes | — | — | Ended or Ownership lost | — | — | — | — | — |
+| T7 Authorise retry | — | — | — | Retry eligible | — | — | — | — |
+| T8 Admit final outcome | — | — | Outcome recorded | Outcome recorded | — | Outcome recorded | — | — |
+| T9 Release or finish cleanup | — | — | — | — | — | — | Closed | Same, finish matching release or cleanup |
+| T10 Operator closes open admission | — | Closed | Closed | Closed | Closed | Closed | — | — |
+| T11 Record late or conflicting evidence | — | — | Same, record or flag evidence | Same, record or flag evidence | Ended on matching end evidence, otherwise same | Same, record or flag evidence | Same, preserve result | Same, preserve closure |
+| T12 Publication, reconciliation or retry deadline | — | — | — | Same or Closed | Same or Closed | Same or Closed | — | — |
+| T13 Classify delivery and protect receipt | No claim | Screen for T3 | Protect active receipt | No claim | Protect potentially active receipt | Screen for T3 | Acknowledge when safe | Acknowledge when safe |
+
+T13 runs before T3 in every state. Where no claim is allowed, suppress the delivery unless it is known-final or positively stale and safe to acknowledge. T12 can trigger reconciliation without a state change. Reconciliation can admit an outcome through T8 or close admission when its deadline is reached. The T11 cells apply only to evidence that can be associated with an attempt, and a matching end report from the current running attempt follows T6.
+
+### State diagram
+
 ```mermaid
 stateDiagram-v2
     [*] --> Queued: T1 prepare
@@ -72,7 +96,7 @@ stateDiagram-v2
     RetryEligible --> Closed: T5, T10 or T12
 ```
 
-The diagram shows primary-state changes. The matrix also covers renewal, pending stop, receipt handling and evidence recorded after closure.
+The diagram shows primary-state changes. The matrix also covers events that leave the state unchanged.
 
 ### Envelope and receipt rules
 
