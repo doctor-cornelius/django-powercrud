@@ -4,7 +4,7 @@ from django.db import models, router, transaction
 from django.core.exceptions import ValidationError, ObjectDoesNotExist
 
 from powercrud.logging import get_logger
-from powercrud._coordinator.context import check_task_ownership, get_current_task
+from powercrud.async_context import check_task_ownership, get_current_task
 from powercrud.async_write_protection import bulk_write_transaction
 from powercrud.bulk_persistence import (
     BulkUpdateExecutionContext,

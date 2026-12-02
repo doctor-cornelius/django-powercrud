@@ -70,8 +70,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # Install locked Python dependencies separately from the project source so this
 # expensive layer changes only when Python dependency metadata changes.
 COPY pyproject.toml uv.lock ./
+COPY packages/django-task-coordinator/pyproject.toml packages/django-task-coordinator/
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --all-extras --no-install-project && \
+    uv sync --frozen --all-extras --no-install-workspace && \
     test "$(python -c 'from importlib.metadata import version; print(version("playwright"))')" = "${PLAYWRIGHT_VERSION}"
 
 # Install node packages after Playwright so package-lock updates do not trigger

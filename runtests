@@ -71,6 +71,7 @@ MINIMAL_PATHS="false"
 ORDINARY_POWERCRUD_PATHS="false"
 EXCLUDES_MINIMAL="false"
 MINIMAL_TEST_PATH="src/tests/test_minimal_settings_no_async.py"
+COORDINATOR_PROJECT="packages/django-task-coordinator"
 declare -a FOCUSED_PYTEST_OPTIONS=()
 declare -a NORMALIZED_TEST_PATHS=()
 for test_path in "${TEST_PATHS[@]}"; do
@@ -79,10 +80,10 @@ for test_path in "${TEST_PATHS[@]}"; do
     if [[ "$test_path" == *::* ]]; then node_selector="::${test_path#*::}"; fi
     NORMALIZED_TEST_PATHS+=("$normalized_path$node_selector")
     if [[ "$normalized_path" == "." || "$normalized_path" == "src" || "$normalized_path" =~ ^\.\.(\/\.\.)*$ ]]; then
-        echo "Error: '$test_path' contains both coordinator and PowerCRUD tests; use --suite all --pytest to run them separately."
+        echo "Error: '$test_path' is too broad for a focused selection; use --suite all --pytest to run the suites separately."
         exit 1
     fi
-    if [[ "$normalized_path" == "src/coordinator_tests" || "$normalized_path" == src/coordinator_tests/* ]]; then
+    if [[ "$normalized_path" == "$COORDINATOR_PROJECT" || "$normalized_path" == "$COORDINATOR_PROJECT/"* ]]; then
         COORDINATOR_PATHS="true"
     else
         POWERCRUD_PATHS="true"

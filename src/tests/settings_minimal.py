@@ -1,5 +1,20 @@
 import os
 
+if os.environ.get("POWERCRUD_TEST_BLOCK_ASYNC_IMPORTS") == "1":
+    import sys
+    from importlib.abc import MetaPathFinder
+
+    class AsyncImportGuard(MetaPathFinder):
+        """Exercise synchronous startup without either optional package."""
+
+        def find_spec(self, fullname, path=None, target=None):
+            """Make imports fail as they would in a base installation."""
+            if fullname.partition(".")[0] in {"task_coordinator", "django_q"}:
+                raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
+            return None
+
+    sys.meta_path.insert(0, AsyncImportGuard())
+
 BASE_DIR = os.path.dirname(os.path.dirname(__file__))
 DEBUG = True
 ALLOWED_HOSTS = ["*"]

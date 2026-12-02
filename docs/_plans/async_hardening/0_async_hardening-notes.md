@@ -10,7 +10,7 @@ Released-version exposure and an interim patch are outside this review. DDMS doe
 
 ### Evidence carried forward
 
-Phases A–D remain the verified record for the hardened code. The numbered register, sample matrix and historical handoffs below retain their original descriptions and phase references. Future work follows the Phase E–H sections below. Issues 1–12 retain their Phase D dispositions. Issue 13 remains open until the package boundary passes installed-artifact verification. Reuse the applicable regressions once storage changes. [D3 closeout](phase_D/phase_D_notes.md#d3-example-and-issue-review)
+Phases A–E record the verified hardening and extraction work. Issues 1–12 retain their Phase D dispositions. Phase E closed issue 13 after installed-artifact verification and the backend replay. Future work follows the Phase F–H sections below. Reuse the applicable regressions once storage changes. [D3 closeout](phase_D/phase_D_notes.md#d3-example-and-issue-review) · [E4 closeout](phase_E/phase_E_notes.md#phase-e4--repeat-the-baseline-and-close-issue-13)
 
 Review 1 reproduced the cache failure and the managed transaction rollback when loss was detected before commit. Review 2 established six passing pre-extraction backend cases with no skips. The Phase D walkthrough supplies existing normal-worker and template-pack evidence. These are separate proofs, with the limits recorded alongside each. [Audit](review_post_D/review_1_audit_results.md) · [Baseline](review_post_D/review_2_baseline_results.md) · [Phase D walkthrough](phase_D/phase_D_notes.md#d21-live-browser-walkthrough)
 
@@ -36,7 +36,7 @@ The additional findings originated in read-only inspection. [A2](phase_A/phase_A
 | 10 | ✅ | Lock lifecycle (review) | C5 verified reservation ownership, expiry and replacement, rollback and lease loss within the recorded backend limits. [D3 evidence](phase_D/phase_D_notes.md#d3-example-and-issue-review). | Cover expiration/reacquisition, ownership-safe release, partial failures, tracking updates, and repeated descendant registration. |
 | 11 | ✅ | Reconciliation (review) | C6 verified evidence-based reconciliation and explicit force cleanup, including both force/result orderings. C7 verified the reporting integration. [D3 evidence](phase_D/phase_D_notes.md#d3-example-and-issue-review). | Establish safe reconciliation and explicit force-cleanup semantics; missing result rows alone do not prove abandonment. |
 | 12 | ✅ | Manager identity (review) | C2 verified retained manager identity and strict configuration errors. C5 and C7 exercised the reconstructed manager and descendant context. [D3 evidence](phase_D/phase_D_notes.md#d3-example-and-issue-review). | Preserve identity/configuration across all paths and make invalid explicit configuration observable. |
-| 13 | 🔳 | API boundaries (review) | D1 verifies a managed coordinator job inside the source checkout without importing consumer components. The core still checks `POWERCRUD_SETTINGS` and direct adapter submission has a public hook default. Preserve compatibility and verify the boundary through extraction and installed integration. [D1 evidence](phase_D/phase_D_notes.md#d1-implementation-and-verification). | Separate queue transport and app integration, and explicitly account for existing compatibility behavior. |
+| 13 | ✅ | API boundaries (review) | Standalone and PowerCRUD jobs ran against installed wheels and sdists through separate q2 workers. Synchronous PowerCRUD saved with both optional distributions absent. E4 verified legacy paths and retained state against installed wheels, ran the standalone example and replayed all six backend cases. [E3 runtime results](phase_E/phase_E_notes.md#runtime-results) · [E4 closeout](phase_E/phase_E_notes.md#phase-e4--repeat-the-baseline-and-close-issue-13) | Separate queue transport and app integration, and explicitly account for existing compatibility behavior. |
 
 Relevant implementation: `src/powercrud/_coordinator/` owns configuration, reconstruction, manager algorithms, q2 access, context, tracking, and polling. PowerCRUD integration remains in `src/powercrud/async_manager.py`, `async_hooks.py`, `async_context.py`, `async_dashboard.py`, `tasks.py`, `schedules.py`, `conf.py`, `mixins/async_mixin.py`, and `management/commands/pcrud_cleanup_async.py`.
 
@@ -175,6 +175,12 @@ Update the stable docs below, minimal-settings test instructions, and release no
 
 - Specify task key, execution and attempt identity, transition guards and observable outcomes. Cover duplicate and delayed delivery, unconfirmed submission, confirmed stop, retry, expiry before and after start, and late completion versus force-close. Preserve uncertainty when queue evidence is missing and retain ownership-safe cleanup and terminal precedence.
 - Separate durable lifecycle facts from storage compensation. The pending-acquisition journal may disappear once claims commit atomically. Retrying external cleanup can remain useful even when closing and releasing reservations are transactional. Coordinate retirement and key reuse with delayed delivery. Record the expected properties before deciding which fields or mechanisms to remove.
+
+#### Stop-request acceptance
+
+- The progress modal lets an authorised user request a stop for a running job. The coordinator binds the request to the active execution and attempt. The UI shows **Stop requested** while the worker is still running or the outcome is uncertain.
+- The worker checks for the request at safe checkpoints. For the supported transactional bulk edit, the modal shows **Stopped** only after rollback is confirmed. Hold reservations until the attempt reaches its confirmed outcome and can release them safely. If commit wins the race, preserve the committed result and show **Completed**.
+- Automated tests cover a stop during an active transaction, a stop racing commit and a stale request for an earlier attempt. A browser check follows the modal from request to confirmed outcome.
 
 ### Phase G — Replace authoritative cache storage
 

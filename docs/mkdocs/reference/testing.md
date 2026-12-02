@@ -3,7 +3,7 @@
 PowerCRUD has two server-side pytest suites with separate Django settings and coverage data:
 
 - **PowerCRUD consumer suite** covers CRUD behavior, sample flows, template packs, management commands, and compatibility with public PowerCRUD imports and URLs. Root pytest discovery selects `src/tests` and `src/sample/tests`.
-- **Coordinator suite** covers reusable async task coordination in `src/coordinator_tests`. It uses its own settings, test app, models, URLs, and fixtures. Run it with `runtests` or `pytest-coordinator.ini`; the root pytest configuration does not discover it.
+- **Coordinator suite** covers reusable async task coordination in `packages/django-task-coordinator/tests/coordinator_tests`. It uses its own settings, test app, models and fixtures. Select it with `runtests` or `pytest-coordinator.ini`.
 
 The suites run in separate pytest processes because they use different Django settings and installed apps. The known minimal-settings test also runs in its own process. Browser tests remain part of the existing Playwright workflow.
 
@@ -42,7 +42,7 @@ Test paths and node IDs are relative to the repository root, including when the 
 
 ```bash
 # Coordinator path: automatically uses coordinator settings and coverage
-./runproj exec "./runtests --pytest src/coordinator_tests/test_lifecycle.py"
+./runproj exec "./runtests --pytest packages/django-task-coordinator/tests/coordinator_tests/test_lifecycle.py"
 
 # PowerCRUD path: automatically uses consumer settings
 ./runproj exec "./runtests --pytest src/tests/test_async_compatibility.py"

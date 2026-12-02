@@ -10,11 +10,13 @@ from django.urls import reverse
 from ..async_manager import AsyncManager
 from ..async_manager import AsyncConfigurationError
 from ..async_manager import AsyncDisabledError
-from .._coordinator.exceptions import SubmissionRejected, SubmissionUncertain
+from powercrud._async_dependency import coordinator_available, require_coordinator
 from powercrud.conf import DEFAULTS, get_powercrud_setting
-from .._coordinator.q2 import Q2Adapter
 from powercrud.logging import get_logger
 from .config_mixin import get_template_candidates, get_template_name, resolve_config
+
+if coordinator_available:
+    from task_coordinator.q2 import Q2Adapter
 
 log = get_logger(__name__)
 
@@ -88,7 +90,7 @@ class AsyncMixin:
         backend = self.get_bulk_async_backend()
 
         if backend == "q2":
-            return Q2Adapter.is_available()
+            return coordinator_available and Q2Adapter.is_available()
 
         # Future backends (celery, etc.) would be checked here
         return False
@@ -105,6 +107,7 @@ class AsyncMixin:
 
     def _validate_async_manager(self, async_manager):
         """Run explicit-use checks and retain an actionable backend boundary."""
+        require_coordinator()
         try:
             enabled = get_powercrud_setting("ASYNC_ENABLED", DEFAULTS["ASYNC_ENABLED"])
         except ImproperlyConfigured as exc:
@@ -450,6 +453,8 @@ class AsyncMixin:
         except Exception as e:
             log.error(f"Failed to initialize AsyncManager: {e}")
             return HttpResponseServerError("Async system unavailable")
+
+        from task_coordinator.exceptions import SubmissionRejected, SubmissionUncertain
 
         # Check for conflicts only after explicit async setup has been validated.
         if self.get_conflict_checking_enabled() and self._check_for_conflicts(

@@ -74,12 +74,12 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ~/.cache/uv
-          key: uv-cache-${{ runner.os }}-${{ matrix.python-version }}-${{ matrix.django }}-${{ hashFiles('pyproject.toml', 'uv.lock', 'requirements/constraints-*.txt') }}
+          key: uv-cache-${{ runner.os }}-${{ matrix.python-version }}-${{ matrix.django }}-${{ hashFiles('**/pyproject.toml', 'uv.lock', 'requirements/constraints-*.txt') }}
 
       - name: Install test dependencies
         run: |
           PYTHON="$(python -c 'import sys; print(sys.executable)')"
-          uv pip install --python "$PYTHON" --constraint "${{ matrix.constraints-file }}" ".[tests-core]"
+          uv pip install --python "$PYTHON" --constraint "${{ matrix.constraints-file }}" ./packages/django-task-coordinator ".[tests-core,async]"
 
       - name: Run PowerCRUD consumer suite
         run: pytest -c pytest.ini -m "not playwright" --ignore=src/tests/test_minimal_settings_no_async.py
@@ -162,7 +162,7 @@ jobs:
           PYTHON="$(python -c 'import sys; print(sys.executable)')"
           printf 'playwright==%s\n' "$(python scripts/get_playwright_version.py)" > "$RUNNER_TEMP/playwright-constraint.txt"
           uv pip install --python "$PYTHON" --constraint requirements/constraints-django61.txt \
-            --constraint "$RUNNER_TEMP/playwright-constraint.txt" ".[tests-core]" ".[tests-ui]"
+            --constraint "$RUNNER_TEMP/playwright-constraint.txt" ./packages/django-task-coordinator ".[tests-core,tests-ui,async]"
 
       - name: Set up Node.js
         uses: actions/setup-node@v6
@@ -249,7 +249,7 @@ jobs:
           PYTHON="$(python -c 'import sys; print(sys.executable)')"
           printf 'playwright==%s\n' "$(python scripts/get_playwright_version.py)" > "$RUNNER_TEMP/playwright-constraint.txt"
           uv pip install --python "$PYTHON" --constraint requirements/constraints-django61.txt \
-            --constraint "$RUNNER_TEMP/playwright-constraint.txt" ".[tests-core]" ".[tests-ui]"
+            --constraint "$RUNNER_TEMP/playwright-constraint.txt" ./packages/django-task-coordinator ".[tests-core,tests-ui,async]"
 
       - name: Set up Node.js
         uses: actions/setup-node@v6
