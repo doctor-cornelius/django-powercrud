@@ -1,6 +1,6 @@
 # F1 — Lifecycle contract
 
-**Discussion draft.** This specifies the behaviour F2–F5 will implement and verify after review. The transition names describe behaviour and do not prescribe storage fields or public API names. [Phase F plan](phase_F_plan.md)
+**Discussion draft, revision 4.** The state–event matrix describes the proposed behaviour. The evidence fields describe facts the implementation must establish. [Phase F plan](phase_F_plan.md)
 
 ## Cache-era baseline
 
@@ -17,82 +17,123 @@ Source inspection at `2dabc8e9`. Line counts are for whole files and serve as a 
 
 The original audit reproduced DatabaseCache culling and managed rollback when the ownership check detected loss. E4 replayed all six backend checks, including injected renewal failure and controlled WriteGuard handover. E3 and the E4 example separately demonstrated normal q2 delivery. The started-then-expired misclassification and acknowledgement dependency are visible in the source. F2 and F3 own their runtime verification. [Review evaluation](../review_post_D/review_evaluation.md) · [E4 evidence](../phase_E/phase_E_notes.md#phase-e4--repeat-the-baseline-and-close-issue-13)
 
-## Identity, evidence and deadlines
+## Identity and evidence
 
-- **Task key** is the caller-facing handle. **Execution identity** identifies one submission across redeliveries. **Attempt identity** identifies one successful worker claim within that execution. A valid new claim advances the execution's claim count and gives the worker a fresh attempt identity. An old receipt or attempt cannot acquire or release a newer owner's work.
-- A zero claim count on a trustworthy matching record, together with an admission close that prevents any later claim, establishes **never started**. Any successful claim establishes that a worker reached admission, even if the callable was never entered. A missing record cannot establish either fact. Event and outcome evidence must survive later lifecycle transitions for as long as the execution needs to be recognised.
-- Record the attempt outcome separately as confirmed commit, confirmed rollback, a known outcome with stated effects, or uncertain. A q2 success flag describes the callable return, and the business result can still be a failure. An exception or missing result alone says nothing about commit. Publication, callback dispatch and external cleanup can fail independently of the outcome. Progress can disappear without changing a confirmed outcome.
-- **Queue wait** limits admission before the first claim. **Running lease** limits how long ownership can be relied on without renewal. **Publication delay** determines when to reconcile a missing result after an attempt ends. It does not change the attempt's outcome or reopen admission. Retry admission has its own eligibility and expiry under the execution policy. Decide numerical values and the execution identity retention policy in G.
-- Queries observe deadlines and evidence. A guarded claim, expiry, release or reconciliation operation changes lifecycle state. Successful claim and never-started closure must contend on the same execution guard.
+| Fact | Meaning |
+| --- | --- |
+| Task key, execution and attempt | The caller's handle, one submission, and one successful claim of that submission. Redeliveries refer to the execution. Each successful claim grants a fresh attempt identity. |
+| Claim count and admission | Claims only increase. A trustworthy matching record with zero claims and closed admission establishes **never started**. Missing identity proves neither started nor never started. Admission never reopens after closure. |
+| Stop target | A named attempt, or the execution when cancelling before the first claim. An accepted stop blocks further claims of the execution. A request naming a stale attempt has no effect. |
+| Attempt effects and business result | Effects are unknown, confirmed commit, confirmed rollback or other known effects. Keep evidence per attempt, and distinguish it from the callable's return, business result and q2 finality. |
+| Transaction and release evidence | Whether the attempt can still write, whether same-resource writer handover is protected, and whether the matching reservations have been released. |
+| Publication and cleanup | Track result publication and external cleanup independently of the canonical outcome. Preserve the existing at-most-one callback-attempt contract. |
+| Envelope expiry and receipt | A verified absolute claim deadline bound to the execution, and evidence about whether acknowledgement could consume a receipt still in use by an admitted attempt. |
 
-## Transitions
+Queue wait limits the first claim. The running lease limits reliance on ownership. The publication window triggers reconciliation, while the reconciliation deadline ends admission if finality remains unresolved. Retry admission and total execution admission have limits independent of result retention. At the execution deadline, new claims and lease renewals stop and reconciliation begins if an attempt is still active. F exercises these rules with controlled deadlines. G sets production values.
 
-The primary states below describe admission and ownership. A stop request, outcome, publication status and cleanup obligation can coexist with those states. In particular, **Closed** means admission has ended. It may still have unresolved effects or pending release. The diagram shows changes of primary state. The table also covers events that leave it unchanged.
+## States and transitions
 
-| ID | State and event | Evidence or guard | Result, reservations and receipt |
-| --- | --- | --- | --- |
-| T1 | Prepare submission | Fresh execution with the required reservations and retained identity | **Queued**. Establish admission before dispatch. An uncertain enqueue response leaves this state eligible for a matching claim before the deadline. A late submitter response cannot overwrite worker evidence. |
-| T2 | Queued → definite rejection or queue expiry | Reliable rejection or elapsed queue deadline, zero claims, and an atomic guard against claim | **Closed**, never started. Release only matching reservations. A known-final matching delivery can be acknowledged. |
-| T3 | Queued or Retry eligible → claim | Matching execution, valid claims and deadline, admission open, and no accepted stop | **Running**. Grant exactly one attempt and retain ownership. The admitted delivery follows the adapter's normal result and receipt handling. |
-| T4 | Running → renewal or duplicate delivery; Awaiting outcome → matching delivery before retry or finality | Renew only the current running attempt with verified resource ownership. Admission must satisfy T3 to grant a new attempt | Keep the state. Update the lease only on successful renewal. Suppress the delivery without acknowledging it or changing the active attempt's receipt or result path. |
-| T5 | Running → stop request | Match the active execution and attempt. Reject stale requests without changing the current attempt | **Running** with **Stop requested**. Block later claims for that execution. Hold reservations while the outcome is pending. |
-| T6 | Running → attempt ends or lease is lost | Use matching attempt evidence. Lease loss initiates reconciliation and cannot prove transaction outcome | **Awaiting outcome**. Retain any known effects. Missing evidence remains uncertain. A stale owner cannot renew or publish a conflicting outcome. |
-| T7 | Awaiting outcome → retry authorised | The ended attempt has a retryable failure under the existing execution policy, admission and ownership still permit retry, and no stop was accepted | **Retry eligible**. Keep reservations tied to the execution. A matching redelivery can claim one fresh attempt. Missing or delayed publication alone cannot authorise retry. |
-| T8 | Running, Awaiting outcome or Retry eligible → final outcome admitted | Matching execution and current attempt evidence, sufficient finality, and no earlier admission closure | **Outcome recorded**. Retain the canonical outcome even if publication fails. A final admitted delivery may be acknowledged once there is positive finality and the outcome or pending publication obligation is retained. |
-| T9 | Outcome recorded → release and cleanup | Matching owner and a safe handover boundary | **Closed**, with canonical outcome preserved. Release only the matching claims. Retry incomplete external cleanup independently. Report **Stopped** for a requested stop after confirmed rollback and safe release. Report **Completed** if the supported operation committed first. |
-| T10 | Queued, Running, Awaiting outcome or Retry eligible → operator closes admission | Explicit operator decision tied to the matching execution and owner. Order closure against both claim and outcome admission | **Closed**. Block new claims and preserve any previously admitted outcome. If closure wins, a late ordinary completion cannot overwrite it. Record unknown effects where evidence is missing and release only once safe handover is established. |
-| T11 | Outcome recorded or Closed → delayed or duplicate delivery | Positive evidence that the envelope belongs to an execution with final delivery disposition | Keep canonical state and acknowledge without rereading a display result or invoking the callable, hook or cleanup again. |
-| T12 | Any state → unmatched or missing identity | Verify the envelope against current or retained identity. A positively stale envelope cannot act on a newer execution. Missing evidence alone cannot prove finality | Leave reservations unchanged. Dispose of a positively identified stale delivery without touching the current execution or receipt. For an unclassified delivery, suppress execution and leave it eligible for broker recovery. F3 checks the real receipt behaviour. |
-| T13 | Awaiting outcome or Retry eligible → publication or retry deadline passes | A deadline elapsed, with no conclusive new evidence | Reconcile explicitly. Publication delay leaves the state unchanged. When retry admission expires, move **Retry eligible** to **Closed** and retain the evidence already held. Keep unknown effects uncertain and require safe handover before release. |
+**Queued** includes prepared launches with uncertain submission. **Running** has one admitted attempt. **Ended** means matching evidence establishes that the worker attempt has ended, though effects or q2 finality may remain unknown. **Ownership lost** means the lease is unavailable and the attempt's end is unproved. **Retry eligible** permits one new attempt under the retry guard. **Outcome recorded** retains a canonical result and ends admission. **Closed** also ends admission and can retain unknown effects, reservations and unfinished publication or cleanup obligations.
+
+| ID | Event and applicable state | Guard and disposition |
+| --- | --- | --- |
+| T1 | Prepare → Queued | Bind execution identity and matching reservations before delivery. A late or uncertain submitter response cannot overwrite worker evidence. |
+| T2 | Queued → Closed on rejection, expiry or cancellation | Definite rejection, elapsed queue deadline, or an authorised cancellation while still queued. Contend with first claim on the same guard. Require a matching record with zero claims. Release matching reservations and retain the reason. |
+| T3 | Queued or Retry eligible → Running | Require matching identity, open admission, an eligible unexpired envelope, applicable deadlines, valid ownership and no accepted stop. Grant one fresh attempt and retain ownership. |
+| T4 | Renew or receive a duplicate | Renew only the current running attempt with verified ownership. During a live or possibly live attempt, suppress duplicates without consuming its receipt. Follow the delivery rules below. |
+| T5 | Stop in Running, Ended, Ownership lost or Retry eligible | Match the execution and its current or most recent attempt as applicable. In Running, Ended or Ownership lost, record the stop and block retry. In Retry eligible, close admission if the stop wins against the next claim. Leave a terminal execution unchanged and return its current status. |
+| T6 | Running → Ended or Ownership lost | A matching attempt-end report goes to Ended. Lease loss or the execution deadline starts reconciliation. Use Ownership lost when safe attempt-end evidence is missing. Neither expiry nor an exception establishes rollback. |
+| T7 | Ended → Retry eligible | Require the prior attempt's write boundary to be settled, positive evidence of no committed effects, retry eligibility under q2 policy, an available attempt budget, live admission and no accepted stop. A confirmed commit or unknown effects blocks automatic retry under the proposed F contract. |
+| T8 | Running, Ended or Retry eligible → Outcome recorded | Require matching current-attempt evidence and sufficient execution finality. Retain the outcome even if publication fails. A confirmed commit closes retry admission even if reporting fails. |
+| T9 | Outcome recorded → Closed, or finish release in Closed | Retain the outcome. Release matching reservations after safe handover is proved or an authorised override is recorded. Retry eligible publication and external cleanup independently. |
+| T10 | Operator closes open admission | Order against claim and canonical outcome admission. Preserve any known outcome. Record uncertainty when effects are unknown. Closing admission does not itself release reservations. |
+| T11 | Late or conflicting evidence | A trustworthy matching attempt-end report can move Ownership lost to Ended. While Closed or Outcome recorded, preserve admission and canonical result, and add matching evidence that can resolve previously unknown effects or establish release safety. Keep old attempts' evidence separate. Flag conflicting known evidence for investigation. Late evidence after closure cannot trigger a callback or retry. |
+| T12 | Publication, reconciliation or retry deadline | Publication delay triggers reconciliation. Admit finality only under T8. Close admission on reconciliation or retry expiry, preserving existing evidence and release obligations. |
+| T13 | Classify delivery before claim | Apply receipt protection before disposal and expiry before T3. A known-final or positively stale receipt can be acknowledged when this cannot consume an admitted attempt's receipt. Suppression does not invoke the callable, callback or cleanup. |
 
 ```mermaid
 stateDiagram-v2
     [*] --> Queued: T1 prepare
-    Queued --> Closed: T2 reject or expire before claim
-    Queued --> Running: T3 claim
+    Queued --> Running: T3 first claim
+    Queued --> Closed: T2 rejection, expiry or cancellation
+    Running --> Ended: T6 attempt ends
+    Running --> OwnershipLost: T6 end unproved
+    OwnershipLost --> Ended: T11 matching end evidence
+    Ended --> RetryEligible: T7 authorise retry
     RetryEligible --> Running: T3 claim retry
-    Running --> Running: T4 renew or suppress duplicate
-    AwaitingOutcome --> AwaitingOutcome: T4 suppress while unresolved
-    Running --> Running: T5 record stop request
-    Running --> AwaitingOutcome: T6 attempt ends or lease lost
-    AwaitingOutcome --> RetryEligible: T7 authorise retry
-    Running --> OutcomeRecorded: T8 admit final outcome
-    AwaitingOutcome --> OutcomeRecorded: T8 admit final outcome
-    RetryEligible --> OutcomeRecorded: T8 admit final outcome
-    OutcomeRecorded --> Closed: T9 release and close
-    Queued --> Closed: T10 close admission
-    Running --> Closed: T10 close admission
-    AwaitingOutcome --> Closed: T10 close admission
-    RetryEligible --> Closed: T10 close admission
-    AwaitingOutcome --> AwaitingOutcome: T13 reconcile missing outcome
-    RetryEligible --> Closed: T13 retry admission expires
+    Running --> OutcomeRecorded: T8 final evidence
+    Ended --> OutcomeRecorded: T8 final evidence
+    RetryEligible --> OutcomeRecorded: T8 final evidence
+    OutcomeRecorded --> Closed: T9 close with outcome
+    Queued --> Closed: T10 operator close
+    Running --> Closed: T10 operator close
+    Ended --> Closed: T10 or T12
+    OwnershipLost --> Closed: T10 or T12
+    RetryEligible --> Closed: T5, T10 or T12
 ```
 
-### Stop, commit and safe handover
+The diagram shows primary-state changes. The matrix also covers renewal, pending stop, receipt handling and evidence recorded after closure.
 
-A stop request is cooperative. At a safe checkpoint before commit, a supported bulk write can observe the request and roll back. A request arriving after the last effective checkpoint can remain pending until commit or rollback is known. If the application transaction commits, preserve and display the committed outcome even if the request was accepted. If a confirmed rollback follows the stop, record it, release safely and show **Stopped**. If the worker disappears without sufficient outcome evidence, show **Stop requested** with outcome unknown and keep the execution ineligible for retry.
+### Envelope and receipt rules
 
-Safe handover requires evidence that the old attempt completed its write boundary or protection that prevents it from committing an unsafe write after handover. A deadline, operator closure or missing q2 row does not supply that proof. If safe handover cannot be established, retain the release obligation and fail closed for that handover. F2 verifies the cache-era limits. G proves the database protocol on the actual application write alias. If it uses a commit marker, the marker and writes must commit together, and reconciliation must establish that the old attempt can no longer commit before inferring rollback from absence of the marker. Outside that proof, effects can remain uncertain.
+- Protect an admitted attempt's receipt first, including when the attempt may still be using it after lease loss. Suppress the duplicate without acknowledgement if disposal could consume that receipt. A known-final execution can be acknowledged independently of result visibility once that protection is satisfied.
+- For any other delivery, verify the execution and envelope expiry before checking admission. An expired envelope cannot claim even if the execution is still Queued or Retry eligible. Dispose of it only when the receipt can safely be acknowledged. Expiry establishes only that the envelope cannot claim. It supplies no evidence about effects or release.
+- A stamped delivery with missing identity cannot claim. Suppress it while it remains unclassified. Once expiry and receipt safety can be established, acknowledge it. Cache eviction means missing identity alone cannot establish receipt safety. F3 must prove how a receipt becomes disposable after identity loss and verify that unclassifiable receipts have a bounded recovery or explicit operator disposition. Until that proof exists, the expiry stamp alone does not resolve endless redelivery.
+- Bind expiry to coordinator-issued execution identity. It must cover all legitimate claims and remain bounded. F3 must verify integrity, time handling and real broker acknowledgement, including the shared-receipt case and missing or legacy stamps. H rehearses the cutover drain. A legacy envelope that escapes the drain cannot gain admission under the new rules and needs an explicit recovery disposition.
+
+### Stop and commit
+
+A queued cancellation targets the execution while it is still queued. If claim wins, return the changed state and require a request for the now-current attempt. Between retries, close admission only if the stop wins against the next claim. A stale request cannot implicitly target a new attempt.
+
+For a running supported bulk operation, stop is cooperative. Check at safe checkpoints. An accepted request blocks further attempts and may remain pending until the transaction outcome is known. If commit wins, keep the committed result and show **Completed**. If rollback is confirmed, record it and release safely before showing **Stopped**. A commit error of uncertain effect remains unknown until reconciled. F5 must test both orderings. A mutually exclusive stop/commit gate inside the application transaction is a separate design proposal that needs an atomicity proof before relying on it. F4 owns the access policy and the supported transaction boundary.
+
+### Handover and release
+
+Evidence that the old attempt reached or passed its safe write boundary can support ordinary release. If the effect remains unknown and the old attempt could still write, retain the release obligation unless a proven handover mechanism applies or an authorised operator explicitly releases despite unknown effects. Record the actor, time, reason, matched owner and outstanding uncertainty. Closure has a deadline. Manual release requires an operator and has no guaranteed elapsed bound.
+
+WriteGuard can order later cooperating writers behind an old transaction that has already passed its final ownership check. It cannot establish rollback or prevent that old transaction from committing after lease expiry. Automatic cache-era release on that basis requires proof that all relevant old and replacement writes use the same guards, resources and database alias. Lease timing alone leaves a paused-worker gap. G must prove its own same-alias protocol and fence the old attempt before treating an absent commit marker as proof of rollback.
+
+## Reported status and invariants
+
+Derive status from authoritative lifecycle, attempt and business evidence. Progress data supplies the progress display. Apply the following rules in order where they overlap.
+
+| Condition | Reported status |
+| --- | --- |
+| Canonical commit or previously unknown effects resolved to verified commit for a supported bulk write | **Completed**. Show any reporting error separately. |
+| Requested stop, confirmed rollback attributable to it, and safe release | **Stopped**. |
+| Admission closed with zero claims | **Cancelled** for stop, **Expired** for queue expiry, or the appropriate rejection or closure reason. |
+| Stop accepted and outcome or required release still pending | **Stop requested**. Show **Outcome unknown** alongside it when the attempt's effects remain uncertain. |
+| Known final business result or final failure | **Completed** or **Failed** according to that result. Preserve the last known failure when stop only prevents a retry. |
+| Ownership lost or admission closed with unresolved effects | **Outcome unknown**. Late matching evidence can resolve it without reopening admission. |
+| Admissible, running or in reconciliation | **Queued**, **Running**, **Retry pending** or **Awaiting outcome**, as applicable. These are display meanings and do not prescribe API values. |
+
+- At most one attempt is admitted at a time. Claim and never-started closure are mutually exclusive. No claim follows closed admission or accepted stop.
+- Reads never change lifecycle state. Stale attempts cannot change newer ownership, release or outcome. Known effects cannot be overwritten by conflicting evidence.
+- A confirmed commit is never retried. Normal release requires matching owner and safe handover. Override is recorded separately.
+- No expired envelope can claim. A duplicate never consumes a receipt still in use by an admitted attempt. Visible result retention does not determine acknowledgement.
+- Every open admission state has a timeout and reconciliation path to closure. Closure, release and publication are independent obligations. F2 should test these invariants over event sequences.
 
 ## Worked acceptance cases
 
-These are proposed checks. The agent runs and records the automated or live-worker evidence in the named package.
+| Case | Expected result | Verification |
+| --- | --- | --- |
+| Unconfirmed submit, then valid delivery | Claim once. Late submission evidence changes neither owner nor outcome. | F2 |
+| First claim races queue expiry | Claim wins and retains ownership, or expiry wins and releases only matching reservations. A later known-final receipt can be acknowledged. | F2, F3 |
+| Attempt ends, publication expires | There was a claim. Reconcile known evidence or close as unknown. Reads make no changes. | F2 |
+| Lease lost, with and without a late report | Matching end evidence can resolve uncertainty before or after closure. Closure alone does not release. Test guarded handover and the audited override separately. | F2, G |
+| Duplicate claims and old attempt evidence | One admitted attempt. Late evidence relates only to its own attempt. Protect the live receipt. | F2, F3 |
+| Force-close races completion | Preserve the winner's admission decision. Late matching evidence can resolve unknown effects. No late callback or retry. | F2, F3 |
+| Commit, then reporting raises | If commit was observed, preserve **Completed** and the committed rows. If the worker dies before leaving evidence, preserve uncertainty and still block a second claim. Recover reporting separately. | F2, F5, G |
+| Publication fails or the visible result expires | Keep canonical evidence and pending publication. Acknowledge safe known-final receipts without redispatch. | F2, F3 |
+| Expired, missing, stale or legacy envelope | Never claim expired or mismatched identity. Protect shared receipts. Demonstrate disposal or recovery even when the cache record or stamp is absent. | F3, H |
+| Queued stop races first claim | Stop wins and reports **Cancelled**, or claim wins and the queued request returns the changed state without acting on the new attempt. | F5 |
+| Stop before commit, after commit, or before retry | Confirm rollback and release for **Stopped**. Keep **Completed** if commit wins. A stop that wins against retry prevents another claim. | F5 |
+| Worker disappears after stop | Show pending stop and unknown effects. Block retry. Reconcile to closure and release only through proved handover or explicit override. | F5, G |
 
-| Case | Expected outcome and reservations | Expected delivery handling | Verification |
-| --- | --- | --- | --- |
-| Enqueue response is lost, worker arrives before deadline | A matching delivery may claim once. Pending or unknown submission evidence cannot undo its claim, result or ownership. | Use normal receipt handling for the claimed attempt. | F2, controlled submitter/worker ordering. |
-| First claim races queue expiry | Expiry wins only with zero claims and closes admission before release. If claim wins, keep ownership and start evidence. | A delivered envelope for the expired execution is known final. The claim winner follows normal receipt handling. | F2, both guarded orderings. F3, late receipt. |
-| Attempt ends, publication is delayed, then the deadline passes | Keep evidence that an attempt started. Reconcile its outcome or report uncertainty. A read neither changes admission nor releases claims. | A known-final delivery is disposable. Missing finality alone does not justify acknowledgement or a fresh claim. | F2, observation and reconciliation. F3, late delivery. |
-| Two deliveries arrive together, or an old attempt reports after a retry claims | One claim gets ownership. An old attempt cannot replace the newer outcome or release its claims. | Suppress the duplicate without acknowledging away the live attempt's receipt. Handle attempt evidence only for the matching admitted attempt. | F2, claim ordering. F3, separate-worker receipt check. |
-| Force-close races final outcome admission | Outcome first preserves the canonical result. Closure first blocks late ordinary publication and preserves any uncertainty. Exact owner release still needs safe handover. | A later receipt for the known closed execution can be acknowledged. It cannot reopen admission. | F2, both orderings. F3, receipt after force-close. |
-| Result publication fails or the visible result expires | Keep canonical evidence and recover pending publication or cleanup independently. Release only matching claims after safe handover. | Acknowledge a known-final receipt without redispatch or callback. | F2, recovery. F3, separate worker after failed publication and after retention expiry. |
-| Late delivery arrives after key reuse or identity has disappeared | The old envelope cannot claim the newer execution or alter its reservations. Missing evidence leaves effects uncertain. | Dispose of positively stale envelopes. Suppress unclassified envelopes without treating them as final. | F3, stale and missing identity cases. G, retention and unbounded redelivery design. |
-| Stop is accepted before an effective checkpoint, with retries enabled | Roll back and record the outcome. Release safely before showing **Stopped**. The execution cannot grant another attempt. A request for an earlier attempt leaves the current one unchanged. | A subsequent final delivery is acknowledged. A duplicate during rollback cannot disturb the in-flight attempt's receipt. | F5, synchronised transaction and retry tests plus both template packs. |
-| Commit wins despite the stop request | Preserve the committed rows and show **Completed**. Release claims after the outcome and safe handover are established. | Use normal final handling for the completed attempt and acknowledge known-final duplicates. | F5, synchronised commit ordering and both template packs. |
-| Worker disappears after a stop request | Keep **Stop requested** with outcome unknown. Block retries and retain the release obligation until safe handover is proved. | Suppress a redelivery while finality is unresolved. Acknowledge only once matching final disposition is established. | F5, interrupted worker evidence. G, commit-marker and fencing proof. |
+## Decisions still open
 
-## Decisions for review
-
-1. Confirm that operator closure ends admission and can leave the write outcome unknown. If safe handover is unproved, it leaves the release obligation outstanding.
-2. Confirm that live duplicates leave the active receipt alone, known-final deliveries can be acknowledged after visible results expire, and unclassified deliveries remain suppressed pending recovery. G settles how long identity is retained and what happens when redelivery has no finite bound.
-3. Confirm that stop remains pending until the outcome is known, blocks retries for the execution, and can resolve to **Completed** when commit wins. F4 will settle who can poll or request a stop.
+1. **Cache-era automatic release.** Recommend automatic release after proved safe handover, including guarded serialisation only where both writers demonstrably share coverage. Retain the audited override for other cases. This can remove today's automatic expiry-based release for unguarded work. Keeping lease-only release would explicitly accept the paused-worker gap. Decide the policy before F2.
+2. **Receipt safety and legacy handling.** Adopt the finite claim deadline. The safe disposal rule with missing identity or an unstamped envelope still needs F3 evidence and a defined recovery procedure. G sets production timing and retention.
+3. **Stop scope and commit ordering.** Recommend queued cancellation and retry suppression in the contract. Confirm whether queued and between-attempt controls are part of F5's dashboard scope. Use cooperative stop in F. Revisit a stronger commit gate only with a transaction proof.
+4. **Retry policy.** Recommend that F requires evidence of no committed effects before automatic retry. This is stricter than the current q2 failure rule. A future explicit replay-safe opt-in needs its own definition and compatibility decision. Confirm this tightening before F2.
+5. **States.** Retain revision 3's split between Ended and Ownership lost in this draft. It makes the different retry and reconciliation guards visible. The names and data representation are implementation choices.
