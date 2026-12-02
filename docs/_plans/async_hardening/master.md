@@ -7,7 +7,7 @@ Roadmap approved in Review 3.3 on 2 December 2026. See the [overall checklist](0
 - ✅ Phase C — Harden configuration and lifecycle.
 - ✅ Phase D — Verify separation and document the PowerCRUD contract.
 - ✅ Phase E — Extract and verify an independently installable coordinator in the monorepo.
-- 🔳 [Phase F](phase_F/phase_F_plan.md) — Enforce lifecycle evidence and delivery rules, and verify authorised stop requests.
+- 🔳 [Phase F](0_async_hardening-plan.md#phase-f--formalise-and-enforce-the-lifecycle) — Enforce lifecycle and delivery rules, verify authorised stop, and hand off to Phase G.
 - 🔳 Phase G — Implement a portable authoritative store and prove guarded-write outcomes and safe handover.
 - 🔳 Phase H — Validate the installed products, rehearse upgrade and rollback, and release with one coordinated cutover.
 

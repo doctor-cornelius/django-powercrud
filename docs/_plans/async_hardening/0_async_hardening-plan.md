@@ -62,9 +62,11 @@ Detailed work: [Phase C plan](phase_C/phase_C_plan.md) and [notes](phase_C/phase
 ## Phase F — Formalise and enforce the lifecycle
 
 1. 🔳 **F1 — Agree the lifecycle contract.** Define transition guards, start and outcome evidence, deadline meanings, acknowledgement rules and permitted status changes.
-2. 🔳 **F2 — Enforce transitions and delivery rules.** Correct expiry after start, make lifecycle reads observational, and verify claim, reconciliation and final-delivery acknowledgement with races, missing evidence and real q2 delivery.
-3. 🔳 **F3 — Document the lifecycle and storage handoff.** Inventory cache recovery and external obligations, record the simplification baseline, and check the specification, diagram, implementation and tests agree.
-4. 🔳 **F4 — Verify authorised Request stop.** Agree the PowerCRUD access policy, block retries after an accepted stop, and prove rollback, commit precedence and safe release on supported bulk writes. [Stop-request acceptance](0_async_hardening-notes.md#stop-request-acceptance)
+2. 🔳 **F2 — Enforce transitions and expiry rules.** Correct expiry after start, make lifecycle reads observational, and verify claim and reconciliation races.
+3. 🔳 **F3 — Verify q2 duplicate and final delivery.** Prove live suppression and final acknowledgement through a separate q2 worker, including late delivery without a visible result.
+4. 🔳 **F4 — Approve access and verify transaction boundaries.** Agree the PowerCRUD progress and stop access policy and prove rollback on the actual write alias.
+5. 🔳 **F5 — Verify authorised Request stop.** Block retries after an accepted stop and prove rollback, commit precedence and safe release on supported bulk writes. [Stop-request acceptance](0_async_hardening-notes.md#stop-request-acceptance)
+6. 🔳 **F6 — Document the lifecycle and storage handoff.** Map cache recovery and external obligations, reconcile the specification and diagram with test evidence, and record the Phase G proof requirements.
 
 ## Phase G — Replace authoritative cache storage
 
