@@ -1,36 +1,18 @@
 # Async hardening discussion and decisions
 
-Discussion captured on 2026-11-04. These are temporary engineering notes; stable behavior belongs in `docs/mkdocs/` once implemented and verified.
+## Direction after Phase D
 
-## Agreed direction
+The [roadmap](master.md) and [checklist](0_async_hardening-plan.md) set the sequence for independent packaging, lifecycle formalisation, database storage redesign, then a single production cutover. See the separate [review evaluation](review_evaluation.md) and [review decisions](review_decisions.md).
 
-AsyncManager and its supporting infrastructure have value outside PowerCRUD. The intended standalone offering coordinates background jobs: conflict locks, progress, lifecycle events, optional persistent records, and cleanup. It initially continues to use django-q2 for execution.
+The coordinator owns reservations, attempts, leases, guarded writes, outcomes and reconciliation, with a narrow q2 adapter. PowerCRUD owns CRUD, application settings translation, legacy entry points and HTMX presentation. The authoritative store will use coordinator-owned database tables. Django cache remains available for non-authoritative progress, and Redis can still be used for caching and q2 delivery.
 
-The existing separation is meaningful but incomplete. Arbitrary workers and application-owned dashboard models are supported, while settings, queue details, HTTP polling, hook paths, and manager reconstruction still cross boundaries. The current work establishes strict internal separation, hardens behavior, and then extracts and integrates the standalone package.
+Released-version exposure and an interim patch are outside this review. DDMS does not use PowerCRUD async. Its separate q2 schedules do not enter the coordinator cutover, and SQL Server verification requires deliberately running coordinator workloads in an agreed test environment.
 
-`django-task-coordinator` and `TaskCoordinator` are provisional names. They describe background-task coordination more clearly than Python `async`/`await`; package-name availability and final naming remain undecided. Current public names need not change during internal separation.
+### Evidence carried forward
 
-The full roadmap is in [master.md](master.md). Following the scope update, this folder's executable plan covers **step 1: hardening**, **step 2a: internal separation**, and **step 2b: full standalone package extraction and PowerCRUD integration**. django-q2 remains the only execution backend. Changing the execution engine, adding Django Tasks, building a q2 Tasks backend, and redesigning the dashboard UI remain outside scope. Phase A preparation and Phase B's implemented internal boundary are complete; intentional hardening, broader separation verification, extraction, and external release actions remain subsequent work.
+Phases A–D remain the verified record for the hardened code. The numbered register, sample matrix and historical handoffs below retain their original descriptions and phase references. Future work follows the Phase E–H sections below. Issues 1–12 retain their Phase D dispositions. Issue 13 remains open until the package boundary passes installed-artifact verification. Reuse the applicable regressions once storage changes. [D3 closeout](phase_D/phase_D_notes.md#d3-example-and-issue-review)
 
-## Ownership boundary
-
-| Reusable coordinator | q2 execution adapter | PowerCRUD integration |
-|---|---|---|
-| Locks, task state, progress, lifecycle, context, manager reconstruction | Lazy dependency access, queue configuration, enqueueing, result retrieval, completion translation | Bulk thresholds, selection, CRUD workers, persistence behavior |
-| Optional model tracking and reconciliation | q2 execution identifiers and options | Conflict responses, locked-row presentation, progress modal, dashboard CRUD views |
-| Optional reusable progress endpoint and cleanup entry points | q2-specific health checks and scheduling integration | Mapping PowerCRUD settings into coordinator configuration |
-
-The coordinator can still use Django infrastructure. Strict separation means one-way dependencies and independently testable behavior; its implementation must not reach back into PowerCRUD configuration helpers or CRUD components. Framework-facing endpoints should be separable from the coordination service. `ModelTrackingAsyncManager` and its configuration fit the reusable scope; the sample dashboard's CRUD views stay with PowerCRUD.
-
-```mermaid
-flowchart TD
-    P[PowerCRUD integration] --> C[Reusable coordinator]
-    A[Other Django launch sites] --> C
-    C --> Q[Internal q2 execution adapter]
-    Q --> W[django-q2 workers and results]
-```
-
-No general backend plugin system is required now. Establish a narrow boundary around the existing q2 dependency, preserving compatibility where practical.
+Review 1 reproduced the cache failure and the managed transaction rollback when loss was detected before commit. Review 2 established six passing pre-extraction backend cases with no skips. The Phase D walkthrough supplies existing normal-worker and template-pack evidence. These are separate proofs, with the limits recorded alongside each. [Audit](review_post_D/review_1_audit_results.md) · [Baseline](review_post_D/review_2_baseline_results.md) · [Phase D walkthrough](phase_D/phase_D_notes.md#d21-live-browser-walkthrough)
 
 ## Key Async Hardening Issues
 
@@ -183,37 +165,32 @@ Implementation tests must run inside the Django container in the full Compose en
 
 Update the stable docs below, minimal-settings test instructions, and release notes to describe verified behavior. Preserve these planning notes until the user requests archival.
 
-### Phase E: Extract the standalone package
+### Phase E — Extract and verify the coordinator package
 
-Step 2b is included in this plan. The standalone package needs its own settings namespace, packaging, documentation, independent tests, CI, release process, and a non-PowerCRUD usage example. Move the coordinator, q2 execution adapter, context helpers, optional model tracking, reusable progress endpoint, cleanup tooling, and the already separate coordinator test suite together. CRUD workers, presentation, and consumer integration tests stay in PowerCRUD. Avoid introducing a second implementation or duplicate coordinator suite as a permanent source of truth.
+- Install `django-task-coordinator` and import `TaskCoordinator` from `task_coordinator` for standalone use. PowerCRUD keeps `AsyncManager` as its public API. Check import-name conflicts and settle the Django app label before migrations or changes to persisted paths. Inventory import paths for queued callables, completion hooks, configured managers and scheduled cleanup, plus signal registration, namespaces, setting and route compatibility, Django app labels and tables. Determine which old paths must remain callable and which can transition at a drained cutover. Retain current guarded-write behaviour during extraction. The unreleased WriteGuard model, migration identity and API carry no public compatibility commitment.
+- Package the existing logic with its own metadata, settings, models, migrations, tests, docs and versioning. Keep the existing q2 contract and cache-era protocol during the move. Prove isolation using installed artifacts in environments without a sibling source checkout. A minimal q2 example should show launch, progress, completion and reservation reuse. The coordinator provides progress data. A standalone HTTP route is optional and must let the host application authorise access to each task and keep internal errors out of client responses. PowerCRUD retains its HTMX presentation and route names. Agree any access-policy change to the existing PowerCRUD endpoint explicitly.
+- Keep old public imports, hook paths, settings and URL names and routes working through the first PowerCRUD release that uses the extracted package and at least one subsequent PowerCRUD minor release. Announce any removal as a breaking change. Keep those paths in PowerCRUD's compatibility layer. Record any proposal to change assertions or compatibility separately from the move. [A1 compatibility decision](phase_A/phase_A_notes.md#questions-to-settle-together)
 
-Settle package-name availability, final class/module naming, repository ownership/location, license, supported versions, and release destination before project creation. These choices remain open; this planning update does not choose or create a repository or publish a release. Include a repeatable artifact build and release workflow so the result is a maintained open source package rather than a copied module directory.
+### Phase F — Formalise and enforce the lifecycle
 
-Plan compatibility imports, configured manager/hook paths, cache namespace transitions, and queued/in-flight work before moving modules. Explicitly decide whether rolling upgrades are supported or deployment requires draining workers; test the chosen migration contract. The extracted package must not import PowerCRUD, including through compatibility shims.
+- Specify task key, execution and attempt identity, transition guards and observable outcomes. Cover duplicate and delayed delivery, unconfirmed submission, confirmed stop, retry, expiry before and after start, and late completion versus force-close. Preserve uncertainty when queue evidence is missing and retain ownership-safe cleanup and terminal precedence.
+- Separate durable lifecycle facts from storage compensation. The pending-acquisition journal may disappear once claims commit atomically. Retrying external cleanup can remain useful even when closing and releasing reservations are transactional. Coordinate retirement and key reuse with delayed delivery. Record the expected properties before deciding which fields or mechanisms to remove.
 
-### Phase F: Integrate and verify the extracted package
+### Phase G — Replace authoritative cache storage
 
-PowerCRUD should expose the package as an optional background-task dependency and import it only when needed. Verify synchronous PowerCRUD with neither the coordinator package nor q2 installed, and verify background operations against a built and installed coordinator artifact in an isolated environment. A successful sibling-checkout import is insufficient evidence of correct distribution metadata or packaging.
+- Use portable Django database operations for authoritative ownership and lifecycle. Review the transaction and lock boundary with application writes. Prove that a cooperating writer which loses its claim cannot commit unsafely, including the handover window, before deciding whether the reservation tables can absorb WriteGuard. Remove the separate guard if a reservation-backed implementation can provide the same guarantees. Keep it while that proof is outstanding. Explicitly state supported alias and isolation arrangements and behaviour for unsupported configurations.
+- Split queue wait, lease duration and renewal, maximum duration, ownership-check wait and retention. Verify cleanup, interrupted attempts, safe replacement, mixed resource batches and overlapping descendants. Evaluate bounded backend call time, batched queries, database parameter limits and contention with run data. Avoid committing to vendor-specific locking or a second authoritative store.
+- Show how the finished design substantially reduces coordination complexity by recording which mechanisms were removed and where task ownership, lifecycle decisions and cleanup now live. Assess the complete flow and remaining obligations, including any retry work that spans the database and cache.
 
-Run standalone package CI independently and exercise the supported Django/Python combinations. Recheck real q2 execution, lifecycle, progress, model tracking, cleanup, migration compatibility, and PowerCRUD's DaisyUI and Bootstrap integrations. Record exact artifact versions and verification results, update installation/migration documentation, and make release/dependency wiring concrete. Resolve external repository/publication decisions when that implementation work begins; backend expansion stays deferred.
+### Phase H — Validate, rehearse and release
 
-## Deferred execution options: step 3
+- Run the portable suite and use a documented PostgreSQL race command as release evidence. Use a deliberate SQL Server workload in a designated test environment for overlapping bulk writes, rollback and timeouts. Record verified backend coverage and benchmark against the pre-extraction implementation. Keep installed-artifact and real-worker evidence distinct from tests with injected faults.
+- Rehearse a maintenance-window cutover. Block new coordinated submissions, pause only schedules that launch coordinated jobs, drain queued, running and retryable work including unacknowledged and suppressed deliveries, reconcile and verify the drain. Stop old web and worker processes before starting their replacements. Rehearse the migrations, retained records and obsolete cache data handling, and the restart and re-enable sequence.
+- Rehearse rollback both before and after new tasks are accepted. Document whether migrations are additive, how to drain and reconcile the new store before restarting old processes, and how to preserve task outcomes and avoid duplicate delivery within q2's guarantees. Publish the coordinator only after the completed design and upgrade evidence are reviewed, then release the PowerCRUD consumer.
 
-Django Tasks would be an optional coordinator execution adapter. An actual Django Tasks backend, such as django-ox or a q2 integration, sits underneath that API. Adding it does not replace the coordinator's conflict locks, progress messages, dashboard metadata, or reconciliation policy.
+## Deferred execution options
 
-```mermaid
-flowchart TD
-    C[TaskCoordinator] --> Q[Direct q2 adapter]
-    C --> T[Optional Django Tasks adapter]
-    Q --> W[django-q2]
-    T --> O[Existing Tasks backend: evaluate django-ox]
-    T --> B[q2 Tasks backend]
-    B --> W
-```
-
-For Django 5.2, explicitly use the [`django-tasks` backport](https://github.com/RealOrangeOne/django-tasks); centralize native/backport selection in the future adapter and verify both supported paths. First prove the adapter with an existing backend after assessing its capabilities and deployment requirements. Then assess or contribute to [django-q2 PR #315](https://github.com/django-q2/django-q2/pull/315), rather than starting a competing implementation without investigation. The PR was open when reviewed during this discussion; refresh its state before acting.
-
-Decide later whether direct q2 remains useful after q2 works through Django Tasks. Another task-framework integration is deferred unless a concrete requirement justifies it. Dashboard/polling presentation redesign is also separate from correcting status behavior.
+The direct q2 adapter remains the execution path. Additional adapters, including Django Tasks, remain outside Phases E–H.
 
 ## Reference documents
 
