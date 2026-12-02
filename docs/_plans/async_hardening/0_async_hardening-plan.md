@@ -2,19 +2,13 @@
 
 ## Status
 
-- ✅ Discussion captured and scope includes roadmap steps 1, 2a, and 2b; step 3 remains deferred.
-- ✅ A1 contracts and Q1–Q10 decisions recorded; four focused current-behavior tests are documented in the Phase A audit.
-- ✅ A2 qualified all 13 findings, inventoried current support claims, mapped test ownership, and recorded three focused existing-test batches in the [A2 results](phase_A/phase_A_a2_results.md).
-- ✅ A3 established the independent coordinator suite, relocated 63 reusable cases, and added separate runner/CI selection ([A3 results](phase_A/phase_A_a3_results.md)).
-- ✅ Phase A complete on 2026-11-04: contracts, qualification, test separation, server verification, and infrastructure follow-ups reviewed ([handoff](0_async_hardening-notes.md#phase-a-completion-and-handoff)).
-- ✅ B1 technical specification complete on 2026-11-07; configuration, modules/interfaces, compatibility, identity lookup, and implementation handoff are recorded in the [Phase B notes](phase_B/phase_B_notes.md#b1-technical-specification--2026-11-07).
-- ✅ Phase B complete on 2026-11-07: q2 isolation, coordinator separation, compatibility review/repairs, assertion ownership, and server verification are recorded in the [handoff](0_async_hardening-notes.md#phase-b-completion-and-handoff). django-q2 remains the only execution backend; issues 1–13 remain open.
-- ✅ C1–C7 implementation and verification are complete for the scope recorded in the [Phase C plan](phase_C/phase_C_plan.md) and [notes](phase_C/phase_C_notes.md). Shared hardening issues still require their individual acceptance evidence.
-- ✅ C6 reconciliation and force cleanup passed verification after the [review corrections](phase_C/phase_C_notes.md#c6-review-corrections--2026-11-30). Shared hardening issues 1–13 remain open pending their individual acceptance evidence.
+- ✅ Phases A–D complete for their recorded scope. Issue 13 remains open through installed-package verification.
+- ✅ Post-D technical audit and pre-extraction baseline complete. [Audit](review_post_D/review_1_audit_results.md) · [Baseline](review_post_D/review_2_baseline_results.md)
+- ✅ Review 3.3 approved the revised roadmap and Phase E acceptance. [Review decisions](review_decisions.md)
 
 ## Next
 
-- ✅ C7 consumer alignment and verification completed for the recorded scope ([C7 evidence](phase_C/phase_C_notes.md#c7-consumer-alignment-and-handoff-evidence--2026-11-30)).
+- 🔳 Prepare the detailed Phase E plan and notes from this checklist and the [approved acceptance criteria](review_decisions.md#phase-e-acceptance).
 
 ## ✅ Phase A: Define ownership and behavior
 
@@ -57,18 +51,30 @@ Detailed work: [Phase C plan](phase_C/phase_C_plan.md) and [notes](phase_C/phase
 5. ✅ Verify async sample presentation and observed outcomes under DaisyUI and Bootstrap; keep settings/dependency permutations in automated tests ([D2 walkthrough](phase_D/phase_D_notes.md#d21-live-browser-walkthrough), [D1–D7](0_async_hardening-notes.md#sample-demonstration-coverage-matrix)).
 6. ✅ Review the sample dashboard with the user and record the accepted list and progress detail refinements ([D2 review evidence](phase_D/phase_D_notes.md#d2-implementation-and-verification)).
 
-## Phase E: Extract the standalone package
+## Phase E — Extract and verify the coordinator package
 
-1. 🔳 Settle package/class names, repository location, supported versions, license, and release destination before creating the standalone project.
-2. 🔳 Move coordination and its q2 adapter into one independent source of truth with package-owned settings, optional model tracking, progress endpoints, and cleanup utilities ([issues 12–13](0_async_hardening-notes.md#key-async-hardening-issues)).
-3. 🔳 Move the already separate coordinator/q2 suite into the package without duplicating it; provide metadata, wheel/sdist artifacts, independent CI, installation/API documentation, a non-PowerCRUD example, and a working release process ([issues 4 and 13](0_async_hardening-notes.md#key-async-hardening-issues)).
-4. 🔳 Define and verify migration of settings, public imports, manager/hook paths, URLs, cache namespaces, and queued/in-flight work ([issues 2–3 and 10–13](0_async_hardening-notes.md#key-async-hardening-issues)).
-5. 🔳 Include a runnable non-PowerCRUD background-task example with package installation, launch, progress/lifecycle observation, and cleanup instructions ([D8](0_async_hardening-notes.md#sample-demonstration-coverage-matrix)).
+1. 🔳 Confirm `task_coordinator` is available in the supported environments. Settle Django app identity, Python/Django/q2 support, versioning and persisted identifiers before moving code.
+2. 🔳 Move the coordinator, current guarded-write protection, q2 adapter and reusable tests into an independently packaged monorepo subproject. Preserve cache-era behaviour. Expose `TaskCoordinator` for standalone users and keep `AsyncManager`, settings translation, existing public entry points and HTMX responses in PowerCRUD.
+3. 🔳 Verify the wheel and sdist and exercise the installed coordinator independently. Verify PowerCRUD as an optional consumer of the installed artifact and exercise synchronous PowerCRUD with both optional distributions absent.
+4. 🔳 Re-run the [pre-extraction baseline](review_post_D/review_2_baseline_results.md) after separation, map moved test cases and review any behavioural change explicitly. Verify old compatibility paths, prepare one runnable standalone example, and record issue 13 acceptance evidence. Any standalone HTTP progress endpoint requires explicit task-level authorisation.
 
-## Phase F: Integrate and verify the extracted package
+## Phase F — Formalise and enforce the lifecycle
 
-1. 🔳 Make PowerCRUD optionally depend on and consume the package for background work, preserving synchronous use without the package or q2 installed ([issues 1–4 and 13](0_async_hardening-notes.md#key-async-hardening-issues)).
-2. 🔳 Pass standalone and PowerCRUD integration checks against built and installed package artifacts without relying on a sibling source checkout.
-3. 🔳 Verify supported Django/Python combinations, real q2 lifecycle and cleanup, compatibility paths, and both maintained presentation packs; recheck the hardening register against installed artifacts ([issues 1–13](0_async_hardening-notes.md#key-async-hardening-issues)).
-4. 🔳 Complete package release readiness and PowerCRUD dependency wiring; document migration, verification evidence, and any required repository or publication decisions ([issues 5 and 13](0_async_hardening-notes.md#key-async-hardening-issues)).
-5. 🔳 Verify package example and PowerCRUD sample against the installed package; ensure examples have repeatable setup and observable acceptance outcomes ([D1–D8](0_async_hardening-notes.md#sample-demonstration-coverage-matrix)).
+1. 🔳 Agree states, transitions, guards and correctness invariants for submission, attempts, retries, expiry, completion, force-close and reconciliation before designing the new store.
+2. 🔳 Consolidate and enforce transitions, with explicit rejection of invalid transitions and systematic tests for races and absent evidence. Resolve the started-then-stopped expiry case identified in the audit.
+3. 🔳 Identify which cache recovery mechanisms can be removed with the new store. Verify that the transition specification, implementation, tests and state diagram agree.
+
+## Phase G — Replace authoritative cache storage
+
+1. 🔳 Review the portable reservation and guarded-write design before implementation. Specify database aliases, transaction isolation, lock ordering and stale-worker guarantees for cooperating writers.
+2. 🔳 Replace authoritative cache records with coordinator-owned database tables. Define and test atomic acquisition, renewal, replacement, release, reconciliation and stale-worker rollback under the same lifecycle contract.
+3. 🔳 Agree separate timeout and retention policies and settle whether reservations and WriteGuard can use the same mechanism. Verify correctness before removing superseded mechanisms. Keep cache available for progress.
+4. 🔳 Measure resource and query costs, and address material contention, batching, parameter limits and connection-lifetime risks using the portable implementation.
+5. 🔳 Demonstrate substantially simpler coordination by identifying removed mechanisms and tracing task ownership, transitions and cleanup through the completed design.
+
+## Phase H — Validate, rehearse and release
+
+1. 🔳 Run the portable concurrency acceptance on PostgreSQL and exercise large overlapping tasks in a designated SQL Server test environment. Benchmark representative workloads against the cache-based baseline and record the exact backend coverage.
+2. 🔳 Verify built artifacts, real q2 delivery, the standalone example and PowerCRUD integrations, including synchronous dependency-free use and both template packs.
+3. 🔳 Rehearse a drained cutover and rollback with documented queue, schedule, migration and old-process checks. Review the concurrency, compatibility, migration and simplification evidence before publication.
+4. 🔳 Publish the coordinator as 0.x from the monorepo, then release PowerCRUD against the verified artifact with a single production cutover for coordinated users.
