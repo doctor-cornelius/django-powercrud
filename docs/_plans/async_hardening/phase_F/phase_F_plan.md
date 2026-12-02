@@ -18,10 +18,12 @@
 ## Phase F2 — Enforce transitions and expiry rules
 
 1. 🔳 Enforce guarded transitions in the existing store and make lifecycle reads observational. Verify claim versus expiry, expiry after a started attempt, concurrent claims, and reconciliation versus late completion or force-close.
+2. 🔳 Verify guarded handover, the audited release override and retry eligibility, including the safe-replay opt-in and launch warning.
 
 ## Phase F3 — Verify q2 duplicate and final delivery
 
 1. 🔳 Verify that active duplicates cannot disturb the live attempt and that known-final deliveries can be acknowledged after result visibility ends or publication fails. Exercise acknowledgements through a separate q2 worker.
+2. 🔳 Exercise and document operator recovery for unclassifiable receipts that cannot be acknowledged safely.
 
 ## Phase F4 — Approve access and verify transaction boundaries
 
@@ -30,7 +32,7 @@
 ## Phase F5 — Verify authorised Request stop
 
 1. 🔳 Verify attempt-scoped stop requests, execution-wide retry suppression, rollback confirmation and safe release, with commit precedence and uncertainty preserved.
-2. 🔳 Verify the modal in DaisyUI and Bootstrap through the stop and commit outcomes, with authorised progress and POST handling and denial cases covered in the PowerCRUD suite.
+2. 🔳 Verify queued cancellation and the first-claim race. In DaisyUI and Bootstrap verify stop, including a pending request that resolves to **Completed** when commit wins. Cover authorised progress and POST handling and denial cases in the PowerCRUD suite.
 
 ## Phase F6 — Document the lifecycle and storage handoff
 

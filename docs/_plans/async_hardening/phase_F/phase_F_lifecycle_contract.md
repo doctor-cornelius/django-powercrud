@@ -1,6 +1,6 @@
 # F1 — Lifecycle contract
 
-**Discussion draft, revision 4.** The state–event matrix describes the proposed behaviour. The evidence fields describe facts the implementation must establish. [Phase F plan](phase_F_plan.md)
+**Discussion draft.** The state–event matrix describes the proposed behaviour. The evidence fields describe facts the implementation must establish. [Phase F plan](phase_F_plan.md)
 
 ## Cache-era baseline
 
@@ -29,7 +29,7 @@ The original audit reproduced DatabaseCache culling and managed rollback when th
 | Publication and cleanup | Track result publication and external cleanup independently of the canonical outcome. Preserve the existing at-most-one callback-attempt contract. |
 | Envelope expiry and receipt | A verified absolute claim deadline bound to the execution, and evidence about whether acknowledgement could consume a receipt still in use by an admitted attempt. |
 
-Queue wait limits the first claim. The running lease limits reliance on ownership. The publication window triggers reconciliation, while the reconciliation deadline ends admission if finality remains unresolved. Retry admission and total execution admission have limits independent of result retention. At the execution deadline, new claims and lease renewals stop and reconciliation begins if an attempt is still active. F exercises these rules with controlled deadlines. G sets production values.
+Queue wait limits the first claim. Retry admission and envelope eligibility also have finite windows independent of result retention. The running lease governs ownership. **Phase F adds no coordinator runtime cap by default.** An admitted attempt can keep renewing a valid lease after the claim window closes, subject to its configured execution backend timeout. The publication window triggers reconciliation, and a bounded reconciliation window ends admission when finality remains unresolved. F exercises these rules with controlled deadlines. G sets production timing and retention values.
 
 ## States and transitions
 
@@ -42,8 +42,8 @@ Queue wait limits the first claim. The running lease limits reliance on ownershi
 | T3 | Queued or Retry eligible → Running | Require matching identity, open admission, an eligible unexpired envelope, applicable deadlines, valid ownership and no accepted stop. Grant one fresh attempt and retain ownership. |
 | T4 | Renew or receive a duplicate | Renew only the current running attempt with verified ownership. During a live or possibly live attempt, suppress duplicates without consuming its receipt. Follow the delivery rules below. |
 | T5 | Stop in Running, Ended, Ownership lost or Retry eligible | Match the execution and its current or most recent attempt as applicable. In Running, Ended or Ownership lost, record the stop and block retry. In Retry eligible, close admission if the stop wins against the next claim. Leave a terminal execution unchanged and return its current status. |
-| T6 | Running → Ended or Ownership lost | A matching attempt-end report goes to Ended. Lease loss or the execution deadline starts reconciliation. Use Ownership lost when safe attempt-end evidence is missing. Neither expiry nor an exception establishes rollback. |
-| T7 | Ended → Retry eligible | Require the prior attempt's write boundary to be settled, positive evidence of no committed effects, retry eligibility under q2 policy, an available attempt budget, live admission and no accepted stop. A confirmed commit or unknown effects blocks automatic retry under the proposed F contract. |
+| T6 | Running → Ended or Ownership lost | A matching attempt-end report goes to Ended. Lease loss starts reconciliation. Use Ownership lost when safe attempt-end evidence is missing. Neither expiry nor an exception establishes rollback. |
+| T7 | Ended → Retry eligible | Require matching evidence that the earlier attempt ended and can no longer write, an open retry window and remaining attempt budget, q2 retry policy and no accepted stop. Require either positive evidence of no committed effects or an explicit safe-replay declaration covering the prior effects. A confirmed commit always blocks retry. |
 | T8 | Running, Ended or Retry eligible → Outcome recorded | Require matching current-attempt evidence and sufficient execution finality. Retain the outcome even if publication fails. A confirmed commit closes retry admission even if reporting fails. |
 | T9 | Outcome recorded → Closed, or finish release in Closed | Retain the outcome. Release matching reservations after safe handover is proved or an authorised override is recorded. Retry eligible publication and external cleanup independently. |
 | T10 | Operator closes open admission | Order against claim and canonical outcome admission. Preserve any known outcome. Record uncertainty when effects are unknown. Closing admission does not itself release reservations. |
@@ -62,7 +62,7 @@ Each cell shows the effect when the corresponding transition guard passes. **Sam
 | T3 Claim eligible delivery after T13 | — | Running | — | — | — | Running | — | — |
 | T4 Renew or suppress a duplicate of a live or possibly live attempt | — | — | Same, renew or suppress | — | Same, suppress | — | — | — |
 | T5 Request stop (queued cancellation uses T2) | — | — | Same, record stop | Same, block retry | Same, block retry | Closed, if stop wins | Same, return status | Same, return status |
-| T6 Attempt ends, lease is lost or execution deadline passes | — | — | Ended or Ownership lost | — | — | — | — | — |
+| T6 Attempt ends or lease is lost | — | — | Ended or Ownership lost | — | — | — | — | — |
 | T7 Authorise retry | — | — | — | Retry eligible | — | — | — | — |
 | T8 Admit final outcome | — | — | Outcome recorded | Outcome recorded | — | Outcome recorded | — | — |
 | T9 Release or finish cleanup | — | — | — | — | — | — | Closed | Same, finish matching release or cleanup |
@@ -76,34 +76,33 @@ T13 runs before T3 in every state. Where no claim is allowed, suppress the deliv
 ### State diagram
 
 ```mermaid
-stateDiagram-v2
-    [*] --> Queued: T1 prepare
-    Queued --> Running: T3 first claim
-    Queued --> Closed: T2 rejection, expiry or cancellation
-    Running --> Ended: T6 attempt ends
-    Running --> OwnershipLost: T6 end unproved
-    OwnershipLost --> Ended: T11 matching end evidence
-    Ended --> RetryEligible: T7 authorise retry
-    RetryEligible --> Running: T3 claim retry
-    Running --> OutcomeRecorded: T8 final evidence
-    Ended --> OutcomeRecorded: T8 final evidence
-    RetryEligible --> OutcomeRecorded: T8 final evidence
-    OutcomeRecorded --> Closed: T9 close with outcome
-    Queued --> Closed: T10 operator close
-    Running --> Closed: T10 operator close
-    Ended --> Closed: T10 or T12
-    OwnershipLost --> Closed: T10 or T12
-    RetryEligible --> Closed: T5, T10 or T12
+flowchart LR
+    Start[New submission] -->|T1 Prepare| Q[Queued]
+    Q -->|T3 Claim| R[Running]
+    R -->|T6 Attempt ends| E[Ended]
+    E -->|T8 Admit outcome| O[Outcome recorded]
+    O -->|T9 Release and close| C[Closed]
+    Q -.->|T2 Reject, expire or cancel| C
+    R -.->|T6 Lease lost| L[Ownership lost]
+    L -.->|T11 Matching end evidence| E
+    L -.->|T12 Reconciliation expires| C
+    E -.->|T7 Authorise retry| A[Retry eligible]
+    A -.->|T3 Claim retry| R
+    A -.->|T5 Stop or T12 Retry expires| C
 ```
 
-The diagram shows primary-state changes. The matrix also covers events that leave the state unchanged.
+The diagram highlights the main path and common exits. The matrix covers the full set of transitions, including operator closure and events that leave the state unchanged.
 
 ### Envelope and receipt rules
 
 - Protect an admitted attempt's receipt first, including when the attempt may still be using it after lease loss. Suppress the duplicate without acknowledgement if disposal could consume that receipt. A known-final execution can be acknowledged independently of result visibility once that protection is satisfied.
 - For any other delivery, verify the execution and envelope expiry before checking admission. An expired envelope cannot claim even if the execution is still Queued or Retry eligible. Dispose of it only when the receipt can safely be acknowledged. Expiry establishes only that the envelope cannot claim. It supplies no evidence about effects or release.
-- A stamped delivery with missing identity cannot claim. Suppress it while it remains unclassified. Once expiry and receipt safety can be established, acknowledge it. Cache eviction means missing identity alone cannot establish receipt safety. F3 must prove how a receipt becomes disposable after identity loss and verify that unclassifiable receipts have a bounded recovery or explicit operator disposition. Until that proof exists, the expiry stamp alone does not resolve endless redelivery.
-- Bind expiry to coordinator-issued execution identity. It must cover all legitimate claims and remain bounded. F3 must verify integrity, time handling and real broker acknowledgement, including the shared-receipt case and missing or legacy stamps. H rehearses the cutover drain. A legacy envelope that escapes the drain cannot gain admission under the new rules and needs an explicit recovery disposition.
+- A delivery with missing identity cannot claim. Where identity and receipt evidence are available, F3 proves acknowledgement safety. If cache loss makes a receipt unclassifiable, suppress execution and leave acknowledgement to a documented operator recovery procedure. That procedure must establish that the receipt can be removed, for example by quiescing the affected workers and checking for in-flight use before broker removal. Unclassifiable messages may continue redelivering until operator recovery. G must retain identity and receipt-safety evidence through the disposal window and demonstrate recovery from the cache-loss case.
+- Bind expiry to coordinator-issued execution identity. It must cover all legitimate claims and remain bounded. F3 verifies integrity, time handling and real broker acknowledgement, including shared receipts. Test that missing identity and unclassifiable legacy stamps enter operator recovery without claiming or acknowledging automatically. H rehearses the cutover drain.
+
+### Retry evidence and opt-in
+
+PowerCRUD may retry a supported bulk operation when its actual write transaction is known to have rolled back all covered effects. An exception alone supplies no such evidence. A standalone task may explicitly declare that re-running it after a completed attempt is safe even when effects are uncertain. The declaration must cover the operation's database and external effects. T7 still requires evidence that the earlier attempt ended and cannot write, and a confirmed commit still blocks retry. When retries are requested without a supported rollback-evidence path or a declaration, disable automatic retry for that execution and emit a clear launch-time warning. The Phase F implementation selects the public spelling of the opt-in.
 
 ### Stop and commit
 
@@ -113,11 +112,11 @@ For a running supported bulk operation, stop is cooperative. Check at safe check
 
 ### Handover and release
 
-Evidence that the old attempt reached or passed its safe write boundary can support ordinary release. If the effect remains unknown and the old attempt could still write, retain the release obligation unless a proven handover mechanism applies or an authorised operator explicitly releases despite unknown effects. Record the actor, time, reason, matched owner and outstanding uncertainty. Closure has a deadline. Manual release requires an operator and has no guaranteed elapsed bound.
+Evidence that the old attempt reached or passed its safe write boundary can support ordinary release. If effects remain unknown and handover cannot be established, retain the release obligation. Phase F must expose an audited **release despite unknown effects** override through PowerCRUD's existing force-cleanup command and an equivalent standalone coordinator entry point. Make the override explicit and record the actor, time, reason, matched owner and outstanding uncertainty. Manual release requires an operator and has no guaranteed elapsed bound.
 
-WriteGuard can order later cooperating writers behind an old transaction that has already passed its final ownership check. It cannot establish rollback or prevent that old transaction from committing after lease expiry. Automatic cache-era release on that basis requires proof that all relevant old and replacement writes use the same guards, resources and database alias. Lease timing alone leaves a paused-worker gap. G must prove its own same-alias protocol and fence the old attempt before treating an absent commit marker as proof of rollback.
+WriteGuard can order later cooperating writers behind an old transaction that has already passed its final ownership check. That old transaction can still commit after lease expiry. To use guarded serialisation for automatic release, F2 must prove that the old attempt held the required guards and that replacement writers are required to acquire those same guards for the affected resources on the same database alias. Keep effects unknown until resolved by evidence. Without that proof, require ordinary release evidence or the audited override. Lease timing alone leaves a paused-worker gap. G must prove its own same-alias protocol and fence the old attempt before treating an absent commit marker as proof of rollback.
 
-## Reported status and invariants
+## Reported status
 
 Derive status from authoritative lifecycle, attempt and business evidence. Progress data supplies the progress display. Apply the following rules in order where they overlap.
 
@@ -131,11 +130,19 @@ Derive status from authoritative lifecycle, attempt and business evidence. Progr
 | Ownership lost or admission closed with unresolved effects | **Outcome unknown**. Late matching evidence can resolve it without reopening admission. |
 | Admissible, running or in reconciliation | **Queued**, **Running**, **Retry pending** or **Awaiting outcome**, as applicable. These are display meanings and do not prescribe API values. |
 
-- At most one attempt is admitted at a time. Claim and never-started closure are mutually exclusive. No claim follows closed admission or accepted stop.
-- Reads never change lifecycle state. Stale attempts cannot change newer ownership, release or outcome. Known effects cannot be overwritten by conflicting evidence.
-- A confirmed commit is never retried. Normal release requires matching owner and safe handover. Override is recorded separately.
-- No expired envelope can claim. A duplicate never consumes a receipt still in use by an admitted attempt. Visible result retention does not determine acknowledgement.
-- Every open admission state has a timeout and reconciliation path to closure. Closure, release and publication are independent obligations. F2 should test these invariants over event sequences.
+## Lifecycle invariants
+
+F2 verifies these invariants over event sequences.
+
+1. Claim count is monotonic. Never-started closure requires a trustworthy matching zero-claim record and contends with first claim.
+2. At most one attempt is admitted at a time. No claim follows closed admission or an accepted stop.
+3. Reads never change lifecycle state. Stale attempts cannot change newer ownership, release or outcome.
+4. Matching late evidence may resolve unknown effects. Conflicting evidence is recorded for investigation and cannot overwrite known effects.
+5. A confirmed commit is never retried. All other automatic retries require T7, including proof the earlier attempt ended and can no longer write.
+6. Normal release requires matching ownership and safe handover. The operator override is explicit and separately audited.
+7. An expired envelope cannot claim. A duplicate never consumes a receipt still in use by an admitted attempt. Result visibility does not determine acknowledgement.
+8. Queue and retry admission are bounded. Loss of ownership triggers bounded reconciliation. A healthy admitted attempt can finish while it continues to renew a valid lease.
+9. Closure, release and publication are independent obligations. Progress data cannot change the authoritative outcome.
 
 ## Worked acceptance cases
 
@@ -147,17 +154,17 @@ Derive status from authoritative lifecycle, attempt and business evidence. Progr
 | Lease lost, with and without a late report | Matching end evidence can resolve uncertainty before or after closure. Closure alone does not release. Test guarded handover and the audited override separately. | F2, G |
 | Duplicate claims and old attempt evidence | One admitted attempt. Late evidence relates only to its own attempt. Protect the live receipt. | F2, F3 |
 | Force-close races completion | Preserve the winner's admission decision. Late matching evidence can resolve unknown effects. No late callback or retry. | F2, F3 |
-| Commit, then reporting raises | If commit was observed, preserve **Completed** and the committed rows. If the worker dies before leaving evidence, preserve uncertainty and still block a second claim. Recover reporting separately. | F2, F5, G |
+| Commit, then reporting raises | If commit was observed, preserve **Completed** and the committed rows. T7 blocks retry even with a safe-replay declaration. If the worker dies before recording evidence, preserve uncertainty and block retry while the attempt's end and write boundary are unproved. Recover reporting separately. | F2, F5, G |
+| Retry is requested without rollback evidence or safe-replay coverage | Warn at launch and disable automatic retry when neither path is configured. Where one is configured, test T7 with a proved rollback, a safe-replay declaration after confirmed attempt end, and a confirmed commit. | F2, F4 |
+| Healthy attempt outlives the envelope's claim window | Continue lease renewal and let the admitted attempt finish. Reject a fresh claim on the expired envelope and protect the active receipt. | F2, F3 |
 | Publication fails or the visible result expires | Keep canonical evidence and pending publication. Acknowledge safe known-final receipts without redispatch. | F2, F3 |
-| Expired, missing, stale or legacy envelope | Never claim expired or mismatched identity. Protect shared receipts. Demonstrate disposal or recovery even when the cache record or stamp is absent. | F3, H |
+| Expired, missing, stale or legacy envelope | Never claim expired or mismatched identity. Protect shared receipts. Demonstrate safe acknowledgement with sufficient evidence and operator recovery for unclassifiable envelopes. Verify retained identity through the disposal window in G and rehearse the drain in H. | F3, G, H |
 | Queued stop races first claim | Stop wins and reports **Cancelled**, or claim wins and the queued request returns the changed state without acting on the new attempt. | F5 |
-| Stop before commit, after commit, or before retry | Confirm rollback and release for **Stopped**. Keep **Completed** if commit wins. A stop that wins against retry prevents another claim. | F5 |
+| Stop before commit, during commit, or before retry | Confirm rollback and release for **Stopped**. In both template packs, verify **Stop requested** can remain visible during commit and then resolve to **Completed**. A stop that wins against retry prevents another claim. | F5 |
 | Worker disappears after stop | Show pending stop and unknown effects. Block retry. Reconcile to closure and release only through proved handover or explicit override. | F5, G |
 
-## Decisions still open
+## Implementation decisions and evidence still needed
 
-1. **Cache-era automatic release.** Recommend automatic release after proved safe handover, including guarded serialisation only where both writers demonstrably share coverage. Retain the audited override for other cases. This can remove today's automatic expiry-based release for unguarded work. Keeping lease-only release would explicitly accept the paused-worker gap. Decide the policy before F2.
-2. **Receipt safety and legacy handling.** Adopt the finite claim deadline. The safe disposal rule with missing identity or an unstamped envelope still needs F3 evidence and a defined recovery procedure. G sets production timing and retention.
-3. **Stop scope and commit ordering.** Recommend queued cancellation and retry suppression in the contract. Confirm whether queued and between-attempt controls are part of F5's dashboard scope. Use cooperative stop in F. Revisit a stronger commit gate only with a transaction proof.
-4. **Retry policy.** Recommend that F requires evidence of no committed effects before automatic retry. This is stricter than the current q2 failure rule. A future explicit replay-safe opt-in needs its own definition and compatibility decision. Confirm this tightening before F2.
-5. **States.** Retain revision 3's split between Ended and Ownership lost in this draft. It makes the different retry and reconciliation guards visible. The names and data representation are implementation choices.
+- **F2** must prove cache-era guarded handover before enabling automatic release on that basis. It must define the safe-replay option and configuration warning, and verify the audited release override.
+- **F3** must document and exercise broker recovery for unclassifiable envelopes. **G** must prove retention of the evidence needed for acknowledgement and set production timing and retention values.
+- **F5** includes queued cancellation in the dashboard. The coordinator also supports stopping between attempts. A distinct dashboard action for that state remains a presentation decision.

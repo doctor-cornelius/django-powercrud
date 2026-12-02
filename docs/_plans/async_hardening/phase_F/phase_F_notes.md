@@ -19,7 +19,7 @@ F1 precedes implementation. F2 and F3 establish the worker rules used by F5. F4 
 
 ### Phase F1 — Agree the lifecycle contract
 
-The [F1 lifecycle contract](phase_F_lifecycle_contract.md) incorporates the external revision and marks the remaining decisions. Agree the cache-era release and retry policies before F2. Receipt disposal still needs F3 evidence, and the dashboard scope of queued and between-attempt stop remains open. F1 remains open for review.
+The [F1 lifecycle contract](phase_F_lifecycle_contract.md) specifies the proposed release, retry, receipt and stop rules. F1 remains open for review. F5 includes queued cancellation. A distinct dashboard control for stopping between attempts remains open.
 
 - Inventory current states, flags, journals and coupling by file before changing them. Capture the paths for claim, release, publication and cleanup, plus relevant code size for the later simplification comparison.
 - Define the task key, execution identity and attempt identity. Use monotonic start evidence, such as the successful claim count, to determine whether the execution ever reached a worker. A claimed attempt can still fail before the callable runs. Record outcome and publication evidence separately.
