@@ -6,7 +6,7 @@ The [Phase F plan](phase_F_plan.md) follows the [overall checklist](../0_async_h
 
 | Work package | Completion evidence |
 | --- | --- |
-| F1 — Agree the lifecycle contract | The user reviews the transition table, diagram, deadline meanings and evidence rules. Record the existing states, flags and cache mechanisms for the Phase G comparison. |
+| F1 — Agree the lifecycle contract | Approved on 2 December 2026. The contract records the transition matrix, diagram, evidence rules and cache-era baseline. |
 | F2 — Enforce transitions and expiry rules | The agent records coordinator regression results for the started-then-expired case, guarded claim and expiry ordering, observational reads and reconciliation races. |
 | F3 — Verify q2 duplicate and final delivery | The agent records controlled regressions and separate-worker broker evidence for live suppression, final acknowledgement and late delivery without a visible result. |
 | F4 — Approve access and verify transaction boundaries | The user approves the access policy. The agent records PowerCRUD denial and safe response checks and demonstrates mid-operation rollback for routed update and delete. |
@@ -19,7 +19,7 @@ F1 precedes implementation. F2 and F3 establish the worker rules used by F5. F4 
 
 ### Phase F1 — Agree the lifecycle contract
 
-The [F1 lifecycle contract](phase_F_lifecycle_contract.md) specifies the proposed release, retry, receipt and stop rules. F1 remains open for review. F5 includes queued cancellation. A distinct dashboard control for stopping between attempts remains open.
+The external reviewer approved commit `6290425a` with no blockers. The user approved the [F1 lifecycle contract](phase_F_lifecycle_contract.md) and the three verification requirements below on 2 December 2026. F1 is complete and F2 is next. F5 includes queued cancellation. A distinct dashboard control for stopping between attempts remains a presentation choice.
 
 - Inventory current states, flags, journals and coupling by file before changing them. Capture the paths for claim, release, publication and cleanup, plus relevant code size for the later simplification comparison.
 - Define the task key, execution identity and attempt identity. Use monotonic start evidence, such as the successful claim count, to determine whether the execution ever reached a worker. A claimed attempt can still fail before the callable runs. Record outcome and publication evidence separately.
@@ -28,12 +28,14 @@ The [F1 lifecycle contract](phase_F_lifecycle_contract.md) specifies the propose
 
 ### Phase F2 — Enforce transitions and expiry rules
 
+- Prove configuration and write paths enforce the same WriteGuard coverage for the old and replacement writers on the same resources and alias before allowing automatic guarded release. A crashed unguarded task with unresolved effects needs the audited override unless ordinary release evidence is recovered. Record this liveness trade-off in the implementation and operator guidance.
 - Reproduce the reported sequence by claiming and ending an attempt, allowing its deadline to pass, then observing and reconciling it. Verify that neither reconciliation nor delayed delivery describes it as never started. Test actual never-started expiry as the control.
 - Put expiry and reclamation behind explicit guarded operations. Verify that inspection cannot mutate lifecycle state and that renew, claim, expiry and replacement cannot trample a newer owner. Exercise unconfirmed submission and both orderings of force-close and late completion.
 - Keep transition rules inspectable independently of q2 and the cache. Use the coordinator suite for rule and race checks.
 
 ### Phase F3 — Verify q2 duplicate and final delivery
 
+- Pair operator receipt recovery with cache-capacity guidance and validation. Record operator recovery counts and cache configuration for each run, including the case where DatabaseCache culling removes execution identity.
 - Verify exactly one claim for concurrent duplicates. A live duplicate must leave the live attempt and its receipt intact. Known-final acknowledgement must survive result expiry and failed publication after force-close. A late delivery must never claim a different execution that reuses the task key. Verify broker acknowledgement and redelivery separately from worker return values.
 - Run the delivery cases through a separate q2 worker in Compose. Record commands, backend settings, skips and observed outcomes.
 
@@ -44,6 +46,7 @@ The [F1 lifecycle contract](phase_F_lifecycle_contract.md) specifies the propose
 
 ### Phase F5 — Verify authorised Request stop
 
+- Exercise an unrelated rollback error after an accepted stop and before a stop checkpoint. Verify **Failed**, preserved error details and blocked retry. Verify **Stopped** for rollback caused by acting on the stop, after safe release.
 - Bind a request to the active execution and attempt. Verify that an accepted stop cannot result in a retry even with retries enabled, and that a stale request aimed at a previous attempt has no effect. Exercise stop before commit, commit winning the race, and an interrupted worker whose outcome is still uncertain. Verify that losing progress data cannot change confirmed status.
 - Show **Stop requested** while the outcome is pending. Show **Stopped** after confirmed rollback, recorded outcome and safe release, and **Completed** when commit wins. Use synchronised automated checks for transaction ordering and run a browser walkthrough of both outcomes in each maintained template pack. Record the saved rows, reservation reuse or retention as applicable, and modal outcomes. [Shared stop acceptance](../0_async_hardening-notes.md#stop-request-acceptance)
 

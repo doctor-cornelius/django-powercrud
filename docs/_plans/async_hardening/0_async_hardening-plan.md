@@ -5,11 +5,11 @@
 - ✅ Phases A–E complete for their recorded scope. Issue 13 closed after [installed-package and compatibility verification](phase_E/phase_E_notes.md#phase-e4--repeat-the-baseline-and-close-issue-13).
 - ✅ Post-D technical audit and pre-extraction baseline complete. [Audit](review_post_D/review_1_audit_results.md) · [Baseline](review_post_D/review_2_baseline_results.md)
 - ✅ Review 3.3 approved the revised roadmap and Phase E acceptance. [Review decisions](review_post_D/review_decisions.md)
-- ✅ Phase F planning draft prepared following the external review. [Phase F plan](phase_F/phase_F_plan.md)
+- ✅ F1 lifecycle contract approved on 2 December 2026. [Lifecycle contract](phase_F/phase_F_lifecycle_contract.md)
 
 ## Next
 
-- 🔳 Review the Phase F lifecycle contract and agree the PowerCRUD progress and stop access policy. [Phase F notes](phase_F/phase_F_notes.md)
+- 🔳 Start F2 and enforce the approved lifecycle transitions and expiry rules. [Phase F plan](phase_F/phase_F_plan.md#phase-f2--enforce-transitions-and-expiry-rules)
 
 ## ✅ Phase A: Define ownership and behavior
 
@@ -61,7 +61,7 @@ Detailed work: [Phase C plan](phase_C/phase_C_plan.md) and [notes](phase_C/phase
 
 ## Phase F — Formalise and enforce the lifecycle
 
-1. 🔳 **F1 — Agree the lifecycle contract.** Define transition guards, start and outcome evidence, deadline meanings, acknowledgement rules and permitted status changes.
+1. ✅ **F1 — Agree the lifecycle contract.** Define transition guards, start and outcome evidence, deadline meanings, acknowledgement rules and permitted status changes.
 2. 🔳 **F2 — Enforce transitions and expiry rules.** Correct expiry after start, make lifecycle reads observational, and verify claim and reconciliation races.
 3. 🔳 **F3 — Verify q2 duplicate and final delivery.** Prove live suppression and final acknowledgement through a separate q2 worker, including late delivery without a visible result.
 4. 🔳 **F4 — Approve access and verify transaction boundaries.** Agree the PowerCRUD progress and stop access policy and prove rollback on the actual write alias.

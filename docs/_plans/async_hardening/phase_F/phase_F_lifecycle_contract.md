@@ -1,6 +1,6 @@
 # F1 — Lifecycle contract
 
-**Discussion draft.** The state–event matrix describes the proposed behaviour. The evidence fields describe facts the implementation must establish. [Phase F plan](phase_F_plan.md)
+**Approved on 2 December 2026.** The state–event matrix specifies the required behaviour. The evidence fields describe facts the implementation must establish. [Phase F plan](phase_F_plan.md)
 
 ## Cache-era baseline
 
@@ -98,7 +98,7 @@ The diagram highlights the main path and common exits. The matrix covers the ful
 - Protect an admitted attempt's receipt first, including when the attempt may still be using it after lease loss. Suppress the duplicate without acknowledgement if disposal could consume that receipt. A known-final execution can be acknowledged independently of result visibility once that protection is satisfied.
 - For any other delivery, verify the execution and envelope expiry before checking admission. An expired envelope cannot claim even if the execution is still Queued or Retry eligible. Dispose of it only when the receipt can safely be acknowledged. Expiry establishes only that the envelope cannot claim. It supplies no evidence about effects or release.
 - A delivery with missing identity cannot claim. Where identity and receipt evidence are available, F3 proves acknowledgement safety. If cache loss makes a receipt unclassifiable, suppress execution and leave acknowledgement to a documented operator recovery procedure. That procedure must establish that the receipt can be removed, for example by quiescing the affected workers and checking for in-flight use before broker removal. Unclassifiable messages may continue redelivering until operator recovery. G must retain identity and receipt-safety evidence through the disposal window and demonstrate recovery from the cache-loss case.
-- Bind expiry to coordinator-issued execution identity. It must cover all legitimate claims and remain bounded. F3 verifies integrity, time handling and real broker acknowledgement, including shared receipts. Test that missing identity and unclassifiable legacy stamps enter operator recovery without claiming or acknowledging automatically. H rehearses the cutover drain.
+- Bind expiry to coordinator-issued execution identity. It must cover all legitimate claims and remain bounded. F3 verifies integrity, time handling and real broker acknowledgement, including shared receipts. Test that missing identity and unclassifiable legacy stamps enter operator recovery without claiming or acknowledging automatically. Pair the procedure with cache-capacity guidance and configuration validation, including DatabaseCache culling. Record how many receipts required operator recovery in each run and under what cache settings. H rehearses the cutover drain.
 
 ### Retry evidence and opt-in
 
@@ -108,13 +108,13 @@ PowerCRUD may retry a supported bulk operation when its actual write transaction
 
 A queued cancellation targets the execution while it is still queued. If claim wins, return the changed state and require a request for the now-current attempt. Between retries, close admission only if the stop wins against the next claim. A stale request cannot implicitly target a new attempt.
 
-For a running supported bulk operation, stop is cooperative. Check at safe checkpoints. An accepted request blocks further attempts and may remain pending until the transaction outcome is known. If commit wins, keep the committed result and show **Completed**. If rollback is confirmed, record it and release safely before showing **Stopped**. A commit error of uncertain effect remains unknown until reconciled. F5 must test both orderings. A mutually exclusive stop/commit gate inside the application transaction is a separate design proposal that needs an atomicity proof before relying on it. F4 owns the access policy and the supported transaction boundary.
+For a running supported bulk operation, stop is cooperative. Check at safe checkpoints. An accepted request blocks further attempts and may remain pending until the transaction outcome is known. If commit wins, keep the committed result and show **Completed**. If acting on the stop causes rollback, record it and release safely before showing **Stopped**. If a known unrelated error causes rollback, show **Failed** and preserve the error details. A commit error of uncertain effect remains unknown until reconciled. F4 owns the access policy and the supported transaction boundary.
 
 ### Handover and release
 
 Evidence that the old attempt reached or passed its safe write boundary can support ordinary release. If effects remain unknown and handover cannot be established, retain the release obligation. Phase F must expose an audited **release despite unknown effects** override through PowerCRUD's existing force-cleanup command and an equivalent standalone coordinator entry point. Make the override explicit and record the actor, time, reason, matched owner and outstanding uncertainty. Manual release requires an operator and has no guaranteed elapsed bound.
 
-WriteGuard can order later cooperating writers behind an old transaction that has already passed its final ownership check. That old transaction can still commit after lease expiry. To use guarded serialisation for automatic release, F2 must prove that the old attempt held the required guards and that replacement writers are required to acquire those same guards for the affected resources on the same database alias. Keep effects unknown until resolved by evidence. Without that proof, require ordinary release evidence or the audited override. Lease timing alone leaves a paused-worker gap. G must prove its own same-alias protocol and fence the old attempt before treating an absent commit marker as proof of rollback.
+WriteGuard can order later cooperating writers behind an old transaction that has already passed its final ownership check. That old transaction can still commit after lease expiry. Automatic guarded release requires evidence that the old attempt held the required guards and that configuration and write paths enforce the same guard coverage for replacement writers on the same resources and database alias. Keep effects unknown until resolved by evidence. A crashed unguarded task with unresolved effects requires the audited override unless ordinary release evidence is recovered. This trades today's expiry-based release for protection against the paused-worker gap. G must prove its own same-alias protocol and fence the old attempt before treating an absent commit marker as proof of rollback.
 
 ## Reported status
 
@@ -125,6 +125,7 @@ Derive status from authoritative lifecycle, attempt and business evidence. Progr
 | Canonical commit or previously unknown effects resolved to verified commit for a supported bulk write | **Completed**. Show any reporting error separately. |
 | Requested stop, confirmed rollback attributable to it, and safe release | **Stopped**. |
 | Admission closed with zero claims | **Cancelled** for stop, **Expired** for queue expiry, or the appropriate rejection or closure reason. |
+| Accepted stop and confirmed rollback caused by a known unrelated error | **Failed** with the error details. Retry stays blocked. |
 | Stop accepted and outcome or required release still pending | **Stop requested**. Show **Outcome unknown** alongside it when the attempt's effects remain uncertain. |
 | Known final business result or final failure | **Completed** or **Failed** according to that result. Preserve the last known failure when stop only prevents a retry. |
 | Ownership lost or admission closed with unresolved effects | **Outcome unknown**. Late matching evidence can resolve it without reopening admission. |
@@ -151,20 +152,15 @@ F2 verifies these invariants over event sequences.
 | Unconfirmed submit, then valid delivery | Claim once. Late submission evidence changes neither owner nor outcome. | F2 |
 | First claim races queue expiry | Claim wins and retains ownership, or expiry wins and releases only matching reservations. A later known-final receipt can be acknowledged. | F2, F3 |
 | Attempt ends, publication expires | There was a claim. Reconcile known evidence or close as unknown. Reads make no changes. | F2 |
-| Lease lost, with and without a late report | Matching end evidence can resolve uncertainty before or after closure. Closure alone does not release. Test guarded handover and the audited override separately. | F2, G |
+| Lease lost, with and without a late report | Matching end evidence can resolve uncertainty before or after closure. Prove enforced WriteGuard coverage for both writers before automatic guarded release. Exercise the audited override when unguarded effects remain unresolved. | F2, G |
 | Duplicate claims and old attempt evidence | One admitted attempt. Late evidence relates only to its own attempt. Protect the live receipt. | F2, F3 |
 | Force-close races completion | Preserve the winner's admission decision. Late matching evidence can resolve unknown effects. No late callback or retry. | F2, F3 |
 | Commit, then reporting raises | If commit was observed, preserve **Completed** and the committed rows. T7 blocks retry even with a safe-replay declaration. If the worker dies before recording evidence, preserve uncertainty and block retry while the attempt's end and write boundary are unproved. Recover reporting separately. | F2, F5, G |
 | Retry is requested without rollback evidence or safe-replay coverage | Warn at launch and disable automatic retry when neither path is configured. Where one is configured, test T7 with a proved rollback, a safe-replay declaration after confirmed attempt end, and a confirmed commit. | F2, F4 |
 | Healthy attempt outlives the envelope's claim window | Continue lease renewal and let the admitted attempt finish. Reject a fresh claim on the expired envelope and protect the active receipt. | F2, F3 |
 | Publication fails or the visible result expires | Keep canonical evidence and pending publication. Acknowledge safe known-final receipts without redispatch. | F2, F3 |
-| Expired, missing, stale or legacy envelope | Never claim expired or mismatched identity. Protect shared receipts. Demonstrate safe acknowledgement with sufficient evidence and operator recovery for unclassifiable envelopes. Verify retained identity through the disposal window in G and rehearse the drain in H. | F3, G, H |
+| Expired, missing, stale or legacy envelope | Never claim expired or mismatched identity. Protect shared receipts. Pair operator recovery with cache-capacity guidance and validation, and record the observed recovery count by cache configuration. Verify retained identity through the disposal window in G and rehearse the drain in H. | F3, G, H |
 | Queued stop races first claim | Stop wins and reports **Cancelled**, or claim wins and the queued request returns the changed state without acting on the new attempt. | F5 |
 | Stop before commit, during commit, or before retry | Confirm rollback and release for **Stopped**. In both template packs, verify **Stop requested** can remain visible during commit and then resolve to **Completed**. A stop that wins against retry prevents another claim. | F5 |
+| A stop is accepted, then an unrelated error causes rollback | Show **Failed** with the error details and block retry. | F5 |
 | Worker disappears after stop | Show pending stop and unknown effects. Block retry. Reconcile to closure and release only through proved handover or explicit override. | F5, G |
-
-## Implementation decisions and evidence still needed
-
-- **F2** must prove cache-era guarded handover before enabling automatic release on that basis. It must define the safe-replay option and configuration warning, and verify the audited release override.
-- **F3** must document and exercise broker recovery for unclassifiable envelopes. **G** must prove retention of the evidence needed for acknowledgement and set production timing and retention values.
-- **F5** includes queued cancellation in the dashboard. The coordinator also supports stopping between attempts. A distinct dashboard action for that state remains a presentation decision.

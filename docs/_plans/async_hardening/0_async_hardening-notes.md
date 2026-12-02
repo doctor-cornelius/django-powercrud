@@ -173,6 +173,8 @@ Update the stable docs below, minimal-settings test instructions, and release no
 
 ### Phase F — Formalise and enforce the lifecycle
 
+The [lifecycle contract](phase_F/phase_F_lifecycle_contract.md) was approved on 2 December 2026. F2 proves enforced guard coverage for automatic release or uses the audited override for unresolved unguarded attempts. F3 verifies receipt recovery alongside cache-capacity guidance and validation and records how often operator recovery is needed.
+
 - Use execution-scoped start evidence that survives transitions and attempt-scoped outcome evidence that distinguishes confirmed commit, confirmed rollback, known failure and uncertainty. Define queue-wait, running-lease and publication deadlines separately. Make lifecycle reads observational and require explicit guarded transitions for expiry and reclamation.
 - Resolve races involving unconfirmed submission, duplicate or delayed delivery, retry, and late completion versus force-close. A known-final delivery is acknowledged independently of result visibility. Missing evidence must preserve uncertainty and prevent an old delivery from claiming work it no longer owns.
 - Record the current cache mechanisms and guarantees before implementation. Identify what transactions can replace and which publication, callback and external-cleanup obligations survive. Use authoritative outcome evidence for status and progress data for the progress bar. [Phase F plan](phase_F/phase_F_plan.md) · [Phase F notes](phase_F/phase_F_notes.md)
@@ -181,7 +183,7 @@ Update the stable docs below, minimal-settings test instructions, and release no
 
 - Agree who can poll task progress and what details they can see before implementing the control. Require task-level authorisation, POST and CSRF protection for stop. Return safe denial and error responses.
 - Bind an accepted request to the active execution and attempt and prevent subsequent retries for that execution. The UI shows **Stop requested** while the worker is still running or the outcome is uncertain. Stale requests leave later attempts unaffected.
-- Check for stop at safe checkpoints. Show **Stopped** only after a supported single-alias transaction has rolled back, the outcome is recorded, and its reservations have been released safely. If commit wins, preserve the committed result and show **Completed**. Verify which database actually receives the writes for bulk update and delete, including unprotected operations on a routed alias.
+- Check for stop at safe checkpoints. Show **Stopped** only when acting on the stop caused rollback, the outcome is recorded, and its reservations have been released safely. An unrelated rollback error shows **Failed** with error details and retry stays blocked. If commit wins, preserve the committed result and show **Completed**. Verify the actual write alias for bulk update and delete, including unprotected operations on a routed alias.
 - Automated tests cover access checks, rollback, both stop-versus-commit orderings, retries, stale requests and missing outcome evidence. A browser check follows the modal through both confirmed outcomes in each maintained template pack.
 
 ### Phase G — Replace authoritative cache storage
