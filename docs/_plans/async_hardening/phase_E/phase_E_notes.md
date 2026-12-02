@@ -1,6 +1,6 @@
 # Phase E — Planning notes
 
-The [Phase E plan](phase_E_plan.md) follows the [overall checklist](../0_async_hardening-plan.md#phase-e--extract-and-verify-the-coordinator-package). Review 3.3 settled the package boundary and acceptance criteria. E1 records the extraction decisions and pre-move checks. Package and behaviour verification follow in E2–E4. [Review decisions](../review_decisions.md)
+The [Phase E plan](phase_E_plan.md) follows the [overall checklist](../0_async_hardening-plan.md#phase-e--extract-and-verify-the-coordinator-package). Review 3.3 settled the package boundary and acceptance criteria. E1 records the extraction decisions and pre-move checks. Package and behaviour verification follow in E2–E4. [Review decisions](../review_post_D/review_decisions.md)
 
 ## Plan Phases
 
@@ -40,7 +40,7 @@ The repo-local `src/tests/test.sqlite3` was empty and had no guard table or migr
 | Settings and routes | PowerCRUD translates `POWERCRUD_SETTINGS` and exposes `AsyncManager`, `powercrud:async_progress` and the bare name `powercrud_async_progress`. The progress view uses HTTP 286 to stop HTMX polling. | Keep public imports, hooks, settings, route names, paths and polling responses. E3 exercises the consumer flow and E4 asserts the legacy entry points against the installed artifacts. |
 | Worker startup | The existing coordinator test app and PowerCRUD each register q2 signals through Django app startup. | Keep both startup routes effective. E2 verifies that loading both apps still gives one effective receiver per q2 signal. |
 
-Preserve public compatibility through the first PowerCRUD release using the extracted package and at least one subsequent PowerCRUD minor release. Announce removals in a breaking release. Paths used only by drained jobs can transition after the drain. Phase H rehearses that cutover and owns publication. The user approved the E1 compatibility rules before extraction. [Review decisions](../review_decisions.md#phase-e-acceptance) · [Q9 compatibility decision](../phase_A/phase_A_notes.md#questions-to-settle-together)
+Preserve public compatibility through the first PowerCRUD release using the extracted package and at least one subsequent PowerCRUD minor release. Announce removals in a breaking release. Paths used only by drained jobs can transition after the drain. Phase H rehearses that cutover and owns publication. The user approved the E1 compatibility rules before extraction. [Review decisions](../review_post_D/review_decisions.md#phase-e-acceptance) · [Q9 compatibility decision](../phase_A/phase_A_notes.md#questions-to-settle-together)
 
 ### Phase E2 — Move the coordinator and preserve behaviour
 

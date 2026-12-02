@@ -4,11 +4,12 @@
 
 - ✅ Phases A–E complete for their recorded scope. Issue 13 closed after [installed-package and compatibility verification](phase_E/phase_E_notes.md#phase-e4--repeat-the-baseline-and-close-issue-13).
 - ✅ Post-D technical audit and pre-extraction baseline complete. [Audit](review_post_D/review_1_audit_results.md) · [Baseline](review_post_D/review_2_baseline_results.md)
-- ✅ Review 3.3 approved the revised roadmap and Phase E acceptance. [Review decisions](review_decisions.md)
+- ✅ Review 3.3 approved the revised roadmap and Phase E acceptance. [Review decisions](review_post_D/review_decisions.md)
+- ✅ Phase F planning draft prepared following the external review. [Phase F plan](phase_F/phase_F_plan.md)
 
 ## Next
 
-- 🔳 Prepare the detailed Phase F plan and notes for lifecycle formalisation.
+- 🔳 Review the Phase F lifecycle contract and agree the PowerCRUD progress and stop access policy. [Phase F notes](phase_F/phase_F_notes.md)
 
 ## ✅ Phase A: Define ownership and behavior
 
@@ -60,22 +61,22 @@ Detailed work: [Phase C plan](phase_C/phase_C_plan.md) and [notes](phase_C/phase
 
 ## Phase F — Formalise and enforce the lifecycle
 
-1. 🔳 Agree states, transitions, guards and correctness invariants for submission, attempts, retries, expiry, completion, force-close and reconciliation before designing the new store.
-2. 🔳 Consolidate and enforce transitions, with explicit rejection of invalid transitions and systematic tests for races and absent evidence. Resolve the started-then-stopped expiry case identified in the audit.
-3. 🔳 Identify which cache recovery mechanisms can be removed with the new store. Verify that the transition specification, implementation, tests and state diagram agree.
-4. 🔳 Add **Request stop** to the PowerCRUD dashboard progress modal. Verify that stopping a running bulk edit before commit rolls back the batch and that a job which commits first still reports completion. [Stop-request acceptance](0_async_hardening-notes.md#stop-request-acceptance)
+1. 🔳 **F1 — Agree the lifecycle contract.** Define transition guards, start and outcome evidence, deadline meanings, acknowledgement rules and permitted status changes.
+2. 🔳 **F2 — Enforce transitions and delivery rules.** Correct expiry after start, make lifecycle reads observational, and verify claim, reconciliation and final-delivery acknowledgement with races, missing evidence and real q2 delivery.
+3. 🔳 **F3 — Document the lifecycle and storage handoff.** Inventory cache recovery and external obligations, record the simplification baseline, and check the specification, diagram, implementation and tests agree.
+4. 🔳 **F4 — Verify authorised Request stop.** Agree the PowerCRUD access policy, block retries after an accepted stop, and prove rollback, commit precedence and safe release on supported bulk writes. [Stop-request acceptance](0_async_hardening-notes.md#stop-request-acceptance)
 
 ## Phase G — Replace authoritative cache storage
 
-1. 🔳 Review the portable reservation and guarded-write design before implementation. Specify database aliases, transaction isolation, lock ordering and stale-worker guarantees for cooperating writers.
+1. 🔳 Review the portable guarded-write design before implementation. Prove commit and rollback evidence, safe writer handover, and the actual database alias and isolation boundaries.
 2. 🔳 Replace authoritative cache records with coordinator-owned database tables. Define and test atomic acquisition, renewal, replacement, release, reconciliation and stale-worker rollback under the same lifecycle contract.
-3. 🔳 Agree separate timeout and retention policies and settle whether reservations and WriteGuard can use the same mechanism. Verify correctness before removing superseded mechanisms. Keep cache available for progress.
+3. 🔳 Set timeout, delivery identity retention and key reuse policies. Verify publication and cleanup recovery, and prove the replacement guarantees before consolidating WriteGuard or removing cache mechanisms.
 4. 🔳 Measure resource and query costs, and address material contention, batching, parameter limits and connection-lifetime risks using the portable implementation.
 5. 🔳 Demonstrate substantially simpler coordination by identifying removed mechanisms and tracing task ownership, transitions and cleanup through the completed design.
 
 ## Phase H — Validate, rehearse and release
 
 1. 🔳 Run the portable concurrency acceptance on PostgreSQL and exercise large overlapping tasks in a designated SQL Server test environment. Benchmark representative workloads against the cache-based baseline and record the exact backend coverage.
-2. 🔳 Verify built artifacts, real q2 delivery, the standalone example and PowerCRUD integrations, including synchronous dependency-free use and both template packs.
+2. 🔳 Verify built artifacts, real q2 delivery, the standalone example and PowerCRUD integrations, including authorised progress and stop, synchronous dependency-free use and both template packs.
 3. 🔳 Rehearse a drained cutover and rollback with documented queue, schedule, migration and old-process checks. Review the concurrency, compatibility, migration and simplification evidence before publication.
 4. 🔳 Publish the coordinator as 0.x from the monorepo, then release PowerCRUD against the verified artifact with a single production cutover for coordinated users.
