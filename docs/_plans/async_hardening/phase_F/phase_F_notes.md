@@ -67,6 +67,18 @@ Standalone launch and the PowerCRUD launch wrapper accept `safe_replay=True` for
 
 The PostgreSQL handover case uses separate connections with q2's synchronous launch path under a controlled checkpoint. This demonstrates transaction ordering and the managed launch and write paths. F3 owns separate-worker broker acceptance, including receipt recovery after cache loss. No production cutover was performed.
 
+#### External review follow-up
+
+The reviewer identified a gap for single-record form updates, inline saves and deletes. Those paths use conflict checks and can write without taking WriteGuard rows. Guarded release now installs a separate per-resource marker before releasing the original reservation. Only a managed launch with an enforced matching guard alias can bypass the marker. Other writers see an ordinary conflict. Markers belong to the original reservation and survive replacement cleanup. Matching commit or rollback evidence, or an audited override, clears the conflict.
+
+In a guarded namespace the managed single-record view paths check conflicts even when the view disables async bulk or ordinary conflict checking. Edit POSTs check before loading the instance they may persist. A nested write transaction holds its guard locks until the outer transaction ends.
+
+This protection depends on the cache retaining the resource and handover records. Loss of both can remove the conflict barrier. F3 covers cache-loss recovery for receipts, and G owns durable coordination storage.
+
+The PostgreSQL handover test now sends real HTTP POST requests to the sample form update, inline edit and delete routes while the original worker is paused before commit. All three report a conflict with async bulk disabled on the view. The guarded replacement still enters guard acquisition and waits, and the original status remains unknown until the commit report arrives. The coordinator test separately verifies that an unguarded acquisition fails, replacement cleanup preserves the original marker, and an audited override can clear it.
+
+Dev Compose reran `./runtests --pytest --suite coordinator` and `./runtests --pytest --suite powercrud` separately with `PYTEST_ADDOPTS="--no-cov -rs --tb=short"`. The full runs passed 165 coordinator tests and 1,234 PowerCRUD tests across the main, minimal and Bootstrap selections, with the same 26 environment-specific PowerCRUD skips. The subsequent focused selections for `test_state_locks.py`, `test_c5_bulk_reservations.py` and `test_delete_mixin.py` passed 20 coordinator and 17 PowerCRUD tests with no skips.
+
 ### Phase F3 — Verify q2 duplicate and final delivery
 
 - Pair operator receipt recovery with cache-capacity guidance and validation. Record operator recovery counts and cache configuration for each run, including the case where DatabaseCache culling removes execution identity.

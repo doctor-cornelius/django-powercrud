@@ -592,6 +592,7 @@ class TaskCoordinator:
             reservations.prepare(
                 task_name, identity.execution.id,
                 envelope_deadline=identity.execution.locator.get("claim_deadline"),
+                guarded_alias=guarded_alias,
             )
             try:
                 if conflict_ids and not self.add_conflict_ids(task_name, conflict_ids):
@@ -1019,6 +1020,7 @@ class TaskCoordinator:
             summary["skipped"][task_key] = summary["uncertain"][task_key] = detail
             return
         if job and job["state"] == "closed" and job.get("cleanup_pending") is False:
+            reservations.clear_resolved_handover(task_key, job)
             return
 
         record = get_terminal_record(config, identity, for_cleanup=True)
@@ -1167,6 +1169,10 @@ class TaskCoordinator:
             "execution_unknown": not terminal and mode not in {"rejected", "expiry"},
         }
         if job and job.get("cleanup_pending") is False:
+            if (override := job.get("release_override")):
+                log.warning("Releasing handover for task %s under operator override: %s", identity.task_key, override)
+                result["release_override"] = override
+            Reservations(self).clear_resolved_handover(identity.task_key, job)
             return {**result, "status": "already_cleaned"}
         if job and not Reservations(self).can_release(job):
             return {

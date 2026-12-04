@@ -1,5 +1,6 @@
 import json
 
+from django.conf import settings
 from django.db import router, transaction
 from django.core.exceptions import ImproperlyConfigured
 from django.http import HttpResponse, HttpResponseForbidden, HttpResponseServerError
@@ -133,7 +134,17 @@ class AsyncMixin:
         """Check if conflict checking is enabled using new AsyncManager system."""
 
         cfg = resolve_config(self)
-        return bool(cfg.bulk_async_conflict_checking and self.get_bulk_async_enabled())
+        return self.get_guarded_handover_alias() is not None or bool(
+            cfg.bulk_async_conflict_checking and self.get_bulk_async_enabled()
+        )
+
+    def get_guarded_handover_alias(self):
+        """Find the live guard policy for the manager serving this view."""
+        if not getattr(settings, "TASK_COORDINATOR_GUARDED_HANDOVER", {}):
+            return None
+        from task_coordinator.write_protection import guarded_handover_alias
+
+        return guarded_handover_alias(self.get_async_manager().get_coordination_config())
 
     def get_async_manager_class(self):
         """Return the AsyncManager class to use for this view.
@@ -281,7 +292,8 @@ class AsyncMixin:
 
     def _check_for_conflicts(self, selected_ids=None):
         """Check for conflicts using new AsyncManager conflict detection system."""
-        if not self.get_bulk_async_enabled():
+        guarded = self.get_guarded_handover_alias() is not None
+        if not guarded and not self.get_bulk_async_enabled():
             return False
 
         try:
@@ -297,13 +309,22 @@ class AsyncMixin:
 
         except Exception as e:
             log.error(f"Error checking conflicts: {e}")
-            return False
+            return guarded
 
     def _check_single_record_conflict(self, pk):
         """Check if a single record is involved in any bulk operation"""
         if pk is None:
             return False
         return self._check_for_conflicts(selected_ids=[pk])
+
+    def _guarded_conflict_before_load(self):
+        """Check handover before loading the record that a POST may persist."""
+        if self.get_guarded_handover_alias() is None:
+            return False
+        pk = self.kwargs.get(getattr(self, "pk_url_kwarg", "pk")) or self.kwargs.get("pk")
+        if pk is None:
+            pk = self.get_object().pk
+        return self._check_single_record_conflict(pk)
 
     def _render_conflict_response(self, request, pk, operation):
         """Render conflict response for single operations"""
@@ -406,17 +427,17 @@ class AsyncMixin:
     def process_deletion(self, request, *args, **kwargs):
         """Override to check for conflicts before actual deletion"""
         pk = kwargs.get(getattr(self, "pk_url_kwarg", "pk")) or kwargs.get("id")
+        guarded = self.get_guarded_handover_alias() is not None
+        if pk is None and guarded:
+            pk = self.get_object().pk
         if (
-            self.get_conflict_checking_enabled()
+            (guarded or self.get_conflict_checking_enabled())
             and pk
             and self._check_for_conflicts(selected_ids=[pk])
         ):
-            # For HTMX, return conflict response
-            if hasattr(request, "htmx") and request.htmx:
+            if guarded or getattr(request, "htmx", False):
                 return self._render_conflict_response(request, pk, "delete")
-            else:
-                # Redirect back to confirm_delete with conflict
-                return self.confirm_delete(request, *args, **kwargs)
+            return self.confirm_delete(request, *args, **kwargs)
 
         # No conflict, proceed with deletion
         return super().process_deletion(request, *args, **kwargs)
@@ -457,7 +478,7 @@ class AsyncMixin:
         from task_coordinator.exceptions import SubmissionRejected, SubmissionUncertain
 
         # Check for conflicts only after explicit async setup has been validated.
-        if self.get_conflict_checking_enabled() and self._check_for_conflicts(
+        if self.get_guarded_handover_alias() is None and self.get_conflict_checking_enabled() and self._check_for_conflicts(
             selected_ids
         ):
             return self._render_bulk_conflict_response(

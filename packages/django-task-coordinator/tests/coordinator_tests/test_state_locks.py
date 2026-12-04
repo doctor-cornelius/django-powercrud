@@ -266,6 +266,34 @@ class TestActiveTaskIntegration(AsyncManagerTestMixin, TestCase):
 class TestAttemptLeases(AsyncManagerTestMixin, TestCase):
     """Exercise delivery and renewal decisions against retained ownership."""
 
+    def test_uncertain_handover_survives_replacement_cleanup(self):
+        """A replacement can release its own reservation without clearing the original marker."""
+        from django.test import override_settings
+
+        reservations = Reservations(self.async_manager)
+        resource = {"app.Book": {1}}
+        key = reservations.resource_key("app.Book", 1)
+        with override_settings(TASK_COORDINATOR_GUARDED_HANDOVER={reservations.resource_prefix: "default"}):
+            reservations.prepare("old", "old-execution", guarded_alias="default")
+            self.assertTrue(reservations.add("old", resource), "The original must reserve the resource")
+            _, attempt = reservations.claim("old", "old-execution", False, 0)
+            reservations.record_write_guards("old", attempt, "default", [key])
+            self.assertTrue(reservations.close("old", execution="old-execution"), "Guard proof permits handover")
+
+            reservations.prepare("unguarded", "unguarded-execution")
+            self.assertFalse(reservations.add("unguarded", resource), "A writer without guard policy cannot bypass the marker")
+            reservations.prepare("replacement", "replacement-execution", guarded_alias="default")
+            self.assertTrue(reservations.add("replacement", resource), "The matching guarded writer may reserve the resource")
+            self.assertTrue(reservations.close("replacement", execution="replacement-execution"))
+            self.assertTrue(reservations.conflicts("app.Book", 1), "Replacement cleanup must preserve the unresolved predecessor")
+
+            closed, _ = reservations.begin_close(
+                "old", execution="old-execution", mode="force",
+                override={"actor": "test operator", "reason": "controlled override"},
+            )
+            reservations.clear_resolved_handover("old", closed)
+            self.assertFalse(reservations.conflicts("app.Book", 1), "The matching audited override can clear a marker")
+
     def test_retry_waits_for_the_previous_outcome(self):
         """A duplicate cannot run until q2 observes a confirmed stopped attempt."""
         reservations = Reservations(self.async_manager)

@@ -295,7 +295,7 @@ class ViewMixin:
             return self._handle_bulk_permission_denied(request, "bulk")
 
         # Check for conflicts before showing the form
-        if self.get_conflict_checking_enabled() and self._check_for_conflicts(
+        if not self._bulk_requires_guarded_worker() and self.get_conflict_checking_enabled() and self._check_for_conflicts(
             selected_ids
         ):
             # Show conflict message instead of form

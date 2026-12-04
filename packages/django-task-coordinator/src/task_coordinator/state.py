@@ -206,7 +206,11 @@ def _reclaim_task(config, cache, store, task_key, current):
         legacy_active = cache.get(prefixes["active_prefix"], set()) or set()
         if task_key in legacy_active:
             return "retained"
-        if reservation and (reservation.get("state") != "closed" or reservation.get("cleanup_pending") is not False):
+        if reservation and (
+            reservation.get("state") != "closed"
+            or reservation.get("cleanup_pending") is not False
+            or reservation.get("handover_resources")
+        ):
             return "retained"
         retired = {
             "version": 1,

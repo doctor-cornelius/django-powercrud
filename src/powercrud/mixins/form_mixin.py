@@ -941,12 +941,17 @@ class FormMixin:
         """
         Reject denied create/update POSTs before form construction or persistence.
         """
+        guarded_conflict = False
         if self.role == Role.UPDATE:
+            check_before_load = getattr(self, "_guarded_conflict_before_load", None)
+            guarded_conflict = bool(check_before_load and check_before_load())
             self.object = self.get_object()
 
         denial_response = self._get_form_permission_denial_response(request)
         if denial_response is not None:
             return denial_response
+        if guarded_conflict:
+            return self._render_conflict_response(request, self.object.pk, "update")
 
         return super().process_form(request, *args, **kwargs)
 

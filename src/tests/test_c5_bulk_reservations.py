@@ -624,14 +624,16 @@ def test_two_books_share_a_genre_in_one_q2_job(blocked):
 
 
 @pytest.mark.django_db(transaction=True)
-def test_guarded_handover_orders_two_powercrud_workers(settings, monkeypatch):
+def test_guarded_handover_orders_two_powercrud_workers(settings, monkeypatch, client):
     """Release a guarded reservation while an old worker still holds the database lock."""
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
     from django.db import connections
+    from django.urls import reverse
     from powercrud.async_manager import AsyncConfigurationError, AsyncManager
     from sample.models import Genre
+    from sample.views import GenreCRUDView
     from task_coordinator import write_protection
     from task_coordinator.context import get_current_task
     from task_coordinator.reservations import Reservations
@@ -683,6 +685,7 @@ def test_guarded_handover_orders_two_powercrud_workers(settings, monkeypatch):
 
     monkeypatch.setattr(write_protection, "check_task_ownership", check)
     monkeypatch.setattr(write_protection, "_guard_resources", guard)
+    monkeypatch.setattr(GenreCRUDView, "get_bulk_async_enabled", lambda self: False)
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
             old = pool.submit(run, old_key, "Old worker")
@@ -705,6 +708,22 @@ def test_guarded_handover_orders_two_powercrud_workers(settings, monkeypatch):
                 released = manager.cleanup_completed_tasks()["cleaned"][old_key]
                 assert released["conflict_lock_keys"] == 1, "Matching guard proof must allow release without an override"
                 assert released["execution_unknown"], "Handover must preserve uncertainty about the old commit"
+                assert manager.get_task_observation(old_key)["status"] == "unknown", (
+                    "Guarded release must leave the original outcome unknown"
+                )
+                assert manager.check_conflict({"sample.genre": [genre.pk]}) == {genre.pk}, (
+                    "The handover marker must remain visible to unguarded writers"
+                )
+                for operation, expected in (("update", 200), ("inline-row", 423), ("delete", 200)):
+                    response = client.post(
+                        reverse(f"sample:genre-{operation}", args=[genre.pk]),
+                        {"name": "Single writer"}, HTTP_HX_REQUEST="true", HTTP_HX_TARGET="content",
+                    )
+                    assert response.status_code == expected, f"The {operation} route must report a handled conflict"
+                    if operation == "inline-row":
+                        assert "inline-row-locked" in response["HX-Trigger"], "Inline editing must report a row lock"
+                    else:
+                        assert b"bulk operation" in response.content, f"The {operation} response must explain the conflict"
                 replacement = pool.submit(run, new_key, "Replacement")
                 assert new_waiting.wait(8), "The replacement must acquire the same database guard"
                 assert not new_guarded.wait(0.2), "The replacement cannot acquire the guard while the old writer holds it"
@@ -715,6 +734,8 @@ def test_guarded_handover_orders_two_powercrud_workers(settings, monkeypatch):
         genre.refresh_from_db()
         assert genre.name == "Replacement", "The replacement must write after the old transaction commits"
         assert manager.get_task_observation(old_key)["status"] == "success", "Late commit evidence must resolve the closed attempt"
+        manager.cleanup_completed_tasks()
+        assert not manager.check_conflict({"sample.genre": [genre.pk]}), "Matching effects evidence must clear the handover marker"
     finally:
         with connection.schema_editor() as editor:
             editor.delete_model(WriteGuard)

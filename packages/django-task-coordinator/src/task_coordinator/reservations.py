@@ -69,7 +69,7 @@ class Reservations:
         """Observe a running attempt whose ownership deadline has passed."""
         return job["state"] == "running" and not self._live(job)
 
-    def _create(self, task, execution=None, *, envelope_deadline=None):
+    def _create(self, task, execution=None, *, envelope_deadline=None, guarded_alias=None):
         """Create a reservation or reuse the current explicit direct reservation."""
         from .state import retired_key
         from .write_protection import guarded_handover_alias
@@ -86,6 +86,8 @@ class Reservations:
             "deadline": now + self.ttl, "resources": {}, "pending": None,
             "attempt": None, "attempt_count": 0,
         }
+        if guarded_alias is not None:
+            fresh["guarded_alias"] = guarded_alias
         if envelope_deadline is not None:
             fresh["envelope_deadline"] = envelope_deadline
             fresh["deadline"] = min(fresh["deadline"], envelope_deadline)
@@ -103,9 +105,56 @@ class Reservations:
 
         return self.store.change(self._task_key(task), create)
 
-    def prepare(self, task, execution, *, envelope_deadline=None):
+    def prepare(self, task, execution, *, envelope_deadline=None, guarded_alias=None):
         """Reserve a task identity before queue delivery."""
-        return self._create(task, execution, envelope_deadline=envelope_deadline)
+        return self._create(task, execution, envelope_deadline=envelope_deadline, guarded_alias=guarded_alias)
+
+    @staticmethod
+    def _handover_key(key):
+        """Keep handover markers separate from replaceable reservation owners."""
+        return f"{key}:handover"
+
+    @staticmethod
+    def _handover_resolved(job):
+        """Only matching transaction evidence or an override resolves a marker."""
+        effects = job.get("effects", {}).get(job.get("attempt"))
+        return effects in ("committed", "rolled_back") or bool(job.get("release_override"))
+
+    def _handover_blocks(self, key, *, guarded_alias=None):
+        """Check unresolved predecessors without changing either record."""
+        for (task, token), alias in (self.store.get(self._handover_key(key)) or {}).items():
+            if guarded_alias is not None and guarded_alias == alias:
+                continue
+            job = self.store.get(self._task_key(task))
+            if not job or job["owner"] != token or not self._handover_resolved(job):
+                return True
+        return False
+
+    def _write_handover(self, key, task, token, alias=None):
+        """Add or remove only the marker for this original reservation."""
+        def update(old):
+            markers = dict(old or {})
+            if alias is None:
+                markers.pop((task, token), None)
+            else:
+                markers[task, token] = alias
+            return markers or None, None
+
+        self.store.change(self._handover_key(key), update)
+
+    def clear_resolved_handover(self, task, job):
+        """Retire markers after matching effects or an audited override."""
+        if not job.get("handover_resources") or not self._handover_resolved(job):
+            return
+        for key in job["handover_resources"]:
+            self._write_handover(key, task, job["owner"])
+
+        def clear(current):
+            if current and current["owner"] == job["owner"]:
+                return {**current, "handover_resources": ()}, None
+            return current, None
+
+        self.store.change(self._task_key(task), clear)
 
     def _owner_live(self, owner):
         """Read whether a resource record still blocks another acquisition."""
@@ -153,6 +202,8 @@ class Reservations:
                     if old is not None and self._owner_live(old):
                         return old, old if old[:2] == owner[:2] else None
                     if self.cache.get(legacy_keys[key]) is not None:
+                        return old, None
+                    if self._handover_blocks(key, guarded_alias=job.get("guarded_alias")):
                         return old, None
                     return owner, owner
 
@@ -204,7 +255,8 @@ class Reservations:
                 return job, (None, False)
             if mode == "rejected" and (not unclaimed(job) or job.get("terminal_completion")):
                 return job, (None, False)
-            if override and not self.can_release(job):
+            pending_handover = job.get("handover_resources") and not self._handover_resolved(job)
+            if override and (not self.can_release(job) or pending_handover):
                 job = {**job, "release_override": {
                     **override, "owner": job["owner"], "execution": job["execution"],
                     "attempt": job.get("attempt"), "uncertainty": "application effects unconfirmed",
@@ -301,6 +353,22 @@ class Reservations:
         ):
             return {"released": 0, "pending": 0}
         released = 0
+        if self._guarded_handover(job) and not self._handover_resolved(job):
+            def journal(current):
+                if not current or current["owner"] != job["owner"] or not self._guarded_handover(current):
+                    return current, None
+                updated = {**current, "handover_resources": current.get("handover_resources") or tuple(current["resources"])}
+                return updated, updated
+
+            handover = self.store.change(self._task_key(task), journal)
+            if handover is None:
+                return {"released": 0, "pending": 0}
+            for key in handover["handover_resources"]:
+                self._write_handover(key, task, job["owner"], job["write_guards"]["alias"])
+            current = self.store.get(self._task_key(task))
+            if current and current["owner"] == job["owner"] and self._handover_resolved(current):
+                for key in handover["handover_resources"]:
+                    self._write_handover(key, task, job["owner"])
         for key, operation in tuple((job.get("resources") or {}).items()):
             released += bool(self._release(key, (task, job["owner"], operation)))
         pending = job.get("pending")
@@ -377,7 +445,7 @@ class Reservations:
 
     def conflicts(self, model, pk):
         """Read the current owner of an object, including retained legacy markers."""
-        return self.owner(model, pk) is not None or (
+        return self.owner(model, pk) is not None or self._handover_blocks(self.resource_key(model, pk)) or (
             self.cache.get(f"{self.resource_prefix}{model}:{pk}") is not None
         )
 
