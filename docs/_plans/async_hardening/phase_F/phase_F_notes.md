@@ -159,8 +159,52 @@ environment. The Bootstrap selection passed all 32 cases.
 
 ### Phase F4 — Approve access and verify transaction boundaries
 
-- Discuss the polling and stop policy with the user before wiring the control. Decide who may act on each task and which outcome details the endpoint may return. Verify unauthorised requests, wrong methods, missing CSRF and safe error responses. Keep HTMX status signalling through the existing PowerCRUD presentation contract.
-- Check bulk update and delete on the actual write alias, including unprotected routed models. Use a failure partway through each operation to prove that no partial edits survive. Limit **Stopped** to operations with a verified single-alias atomic boundary. Account for routed related writes where applicable.
+The launch user can poll and request a stop under the agreed policy. An
+application can grant either action separately for a matching execution.
+Staff and superuser status confer no automatic grant. Existing executions
+without a retained launch user require explicit delegation. Progress polling
+returns a safe summary and an application can explicitly select additional
+details. The PowerCRUD route retains GET, CSRF-protected read-only POST, and
+HTMX status 286. F5 applies the stop policy to the control and endpoint.
+
+The coordinator retains the launch principal before delivery and binds live
+progress to its execution. A temporary owner record gives the deferred launch
+view 60 seconds to poll the submission status before execution identity is
+available. That record grants no stop access.
+
+The managed update and delete paths use the model's write alias even when
+WriteGuard is disabled. Many-to-many writes must use that alias too. F4's
+boundary covers these built-in database writes and same-alias cascades.
+Custom persistence or side effects outside the transaction require their own
+proof before F5 can report **Stopped**. The existing transaction helper
+retains commit evidence through the actual connection's on-commit callback.
+
+#### Verification
+
+- The HTTP tests cover task-owner access, unauthenticated and ungranted callers,
+    action-specific delegation, deferred submission, task-key reuse, wrong
+    methods, missing CSRF, redacted errors and application-approved details.
+- The routed SQLite test runs the managed bulk code without WriteGuard on an
+    isolated non-default alias. A failure after the first update or delete
+    leaves both original rows visible on a fresh connection and records zero
+    committed rows. Both success controls commit. A nested write records its
+    commit only after the outer transaction commits on that same alias.
+- The PostgreSQL tests verify same-alias through-table and cascade rollback,
+    explicit rejection of a mismatched through-table route, and the existing
+    guarded handover and single-record write conflicts.
+
+The suites ran separately in dev Compose:
+
+```bash
+./runproj exec --command 'PYTEST_ADDOPTS="--no-cov -rs --tb=short" ./runtests --pytest --suite coordinator'
+./runproj exec --command 'PYTEST_ADDOPTS="--no-cov -rs --tb=short" ./runtests --pytest --suite powercrud'
+```
+
+The coordinator passed 173 tests with no skips. PowerCRUD passed 1,240
+tests across the main (1,203), minimal (5) and Bootstrap (32) selections.
+There were 24 Bootstrap-only skips under the main settings and two
+optional-dependency skips in the minimal selection. The main selection
+deselected 115 tests.
 
 ### Phase F5 — Verify authorised Request stop
 
