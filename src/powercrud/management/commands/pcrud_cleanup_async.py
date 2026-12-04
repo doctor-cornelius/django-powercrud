@@ -17,6 +17,8 @@ class Command(BaseCommand):
         )
         parser.add_argument("--force-task", help="Force cleanup one task by its task key.")
         parser.add_argument("--reason", help="Required explanation for force cleanup.")
+        parser.add_argument("--release-despite-unknown-effects", action="store_true")
+        parser.add_argument("--actor", help="Operator identity for an audited release.")
 
     def handle(self, *args, **options):
         try:
@@ -31,9 +33,20 @@ class Command(BaseCommand):
             raise CommandError("--reason is required with --force-task.")
         if reason and not task_key:
             raise CommandError("--reason can only be used with --force-task.")
+        override = options.get("release_despite_unknown_effects")
+        actor = options.get("actor")
+        if override and (not task_key or not actor or not actor.strip()):
+            raise CommandError("An audited release requires --force-task, --reason and --actor.")
+        if actor and not override:
+            raise CommandError("--actor can only be used with --release-despite-unknown-effects.")
         if task_key:
             try:
-                result = manager.force_cleanup_task(task_key, reason=reason)
+                if override:
+                    result = manager.force_cleanup_task(
+                        task_key, reason=reason, release_despite_unknown_effects=True, actor=actor,
+                    )
+                else:
+                    result = manager.force_cleanup_task(task_key, reason=reason)
             except Exception as exc:
                 result = {"status": "failed", "reason": str(exc)}
             summary = {

@@ -346,7 +346,7 @@ def record_unresolved(
     return stored
 
 
-def publish_terminal(
+def terminal_snapshot(
     config: CoordinatorConfig,
     identity: TaskIdentity,
     completion: Completion,
@@ -355,13 +355,9 @@ def publish_terminal(
     observed_at: datetime | None = None,
     for_cleanup: bool = False,
 ) -> dict[str, Any] | None:
-    """Publish one bounded, immutable terminal outcome for the retained execution."""
+    """Construct the bounded terminal observation without changing retained state."""
     if completion.execution and completion.execution.id != identity.execution.id:
         raise ValueError("Completion execution does not match retained identity")
-    read_identity = get_cleanup_identity if for_cleanup else get_identity
-    retained = read_identity(config, identity.task_key)
-    if retained != identity:
-        raise ValueError("Cannot publish terminal outcome without matching retained identity")
     if completion.finality is not True:
         return None
     finished_at = _aware(completion.finished_at or observed_at or datetime.now(timezone.utc))
@@ -388,7 +384,7 @@ def publish_terminal(
         business, result=None if business else result,
         max_bytes=config.terminal_result_max_bytes,
     )
-    record = {
+    return {
         "version": 2,
         "task_key": identity.task_key,
         "execution_id": identity.execution.id,
@@ -402,6 +398,21 @@ def publish_terminal(
         "truncated": truncated,
         "unrepresentable": unrepresentable,
     }
+
+
+def publish_terminal(
+    config: CoordinatorConfig, identity: TaskIdentity, completion: Completion, *,
+    status: str | None = None, observed_at: datetime | None = None, for_cleanup: bool = False,
+) -> dict[str, Any] | None:
+    """Publish one immutable terminal observation against the retained identity."""
+    read_identity = get_cleanup_identity if for_cleanup else get_identity
+    if read_identity(config, identity.task_key) != identity:
+        raise ValueError("Cannot publish terminal outcome without matching retained identity")
+    record = terminal_snapshot(
+        config, identity, completion, status=status, observed_at=observed_at, for_cleanup=for_cleanup,
+    )
+    if record is None:
+        return None
     cache = caches[config.cache_name]
     key = finished_key(config, identity.task_key, identity.execution.id)
     cache.add(key, record, timeout=None)

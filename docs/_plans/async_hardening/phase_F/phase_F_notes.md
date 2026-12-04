@@ -45,6 +45,28 @@ The managed q2 identity now carries an absolute claim deadline. The reservation 
 
 The separate PowerCRUD selection, `PYTEST_ADDOPTS="--no-cov -rs --tb=short" ./runtests --pytest --suite powercrud src/tests/test_c5_bulk_reservations.py`, passed eight tests with no skips in dev Compose. The Redis and PostgreSQL DatabaseCache renewal race now checks that the first read can observe the expired snapshot and that a fresh read sees the committed renewal.
 
+#### Guarded handover and operator release
+
+Set `TASK_COORDINATOR_GUARDED_HANDOVER = {"powercrud:conflict:model:": "default"}` in Django settings to require guarded handover for PowerCRUD's default shared resource prefix and the `default` PostgreSQL write alias. The optional WriteGuard table must be installed on that alias. Apply the same setting and database routing to all launchers, workers and reconciliation processes in the deployment. Resolve in-flight attempts before changing the policy, routing or code version.
+
+The launcher and worker accept the built-in update and delete paths with their default persistence implementation in this mode. Custom bulk persistence and the synchronous bulk view fallback cannot participate. The worker records which resource guards it acquired while holding the application transaction. Reconciliation releases only if the matching attempt's guard record covers the whole reservation, no acquisition is pending, and the configured alias still matches. This serialises cooperating writers. Direct database writes outside the guarded PowerCRUD paths are outside that guarantee.
+
+A held reservation with unknown effects can be closed without releasing it. To override release through PowerCRUD, run `manage.py pcrud_cleanup_async --force-task TASK --reason REASON --release-despite-unknown-effects --actor ACTOR`. The standalone equivalent is `TaskCoordinator.force_cleanup_task(task_key, reason=reason, release_despite_unknown_effects=True, actor=actor)`. The coordinator records the matching execution, owner, attempt, actor, reason, time and uncertainty before the release, then logs the audit record. A later matching worker report can establish ordinary release or resolve effects without another callback.
+
+#### Retry and reporting
+
+Standalone launch and the PowerCRUD launch wrapper accept `safe_replay=True` for an operation whose database and external effects can safely be repeated after the earlier attempt ends. Built-in PowerCRUD bulk operations can instead establish rollback through their transaction boundary. Deployments with model hooks or custom writers that perform additional external actions must account for those effects before declaring a replay safe. A confirmed commit blocks retry in all cases. Reconciliation can recover a retained result without executing the task again, and status reads leave the stored outcome unchanged.
+
+#### Acceptance results
+
+- The PostgreSQL handover test used two normal PowerCRUD launches on separate connections. It paused the original after its final ownership check. Reconciliation held the reservation with incomplete guard coverage and with an alias mismatch, then released it with the matching proof while effects remained unknown. The replacement waited for the original database transaction and saw the original committed value before writing its own. A late commit resolved the original observation without reopening admission. The same test rejected a custom bulk writer.
+- The Redis and PostgreSQL DatabaseCache checks covered injected renewal failures and both force-close and terminal-admission orders. Unguarded renewal failure kept the reservation until rollback and the matching end report. The coordinator's real q2 test killed a worker and verified that force-close held the resource, with release available through the audited override.
+- The real q2 worker and monitor replayed a proved rollback. A separate write committed and then raised during progress reporting with safe replay declared. The database retained the committed row, the observation reported success with reporting details, and the receipt did not initiate another attempt.
+- The full coordinator run passed 165 tests with no skips through `PYTEST_ADDOPTS="--no-cov -rs --tb=short" ./runtests --pytest --suite coordinator` in dev Compose. This covered simultaneous first claims, both claim and queue-expiry orders, late submission and completion, the read-only polling regression, publication recovery from an admitted result, and worker renewal past the delivery deadline.
+- The separate dev Compose run with `PYTEST_ADDOPTS="--no-cov -rs --tb=short" ./runtests --pytest --suite powercrud` passed 1,197 main server cases, five minimal-settings cases and 32 Bootstrap cases. There were 24 skips in the main settings, all for the Bootstrap overlay, and two minimal-settings skips for cases requiring absent optional dependencies. The server selection deselected 115 cases. The targeted PowerCRUD reservation and management-command selection passed 83 cases with no skips.
+
+The PostgreSQL handover case uses separate connections with q2's synchronous launch path under a controlled checkpoint. This demonstrates transaction ordering and the managed launch and write paths. F3 owns separate-worker broker acceptance, including receipt recovery after cache loss. No production cutover was performed.
+
 ### Phase F3 — Verify q2 duplicate and final delivery
 
 - Pair operator receipt recovery with cache-capacity guidance and validation. Record operator recovery counts and cache configuration for each run, including the case where DatabaseCache culling removes execution identity.

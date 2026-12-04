@@ -6,7 +6,7 @@ from multiprocessing import Value, get_context
 import os
 from queue import Queue
 from threading import Event, current_thread
-from time import monotonic, sleep
+from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
@@ -188,12 +188,21 @@ def test_sustained_lease_renewal_failure_prevents_stale_bulk_writes(
                 outage.clear()
 
                 reservations.prepare(replacement_task, replacement_execution)
-                handover_deadline = monotonic() + 8
-                while not manager.add_conflict_ids(replacement_task, resource_ids):
-                    assert monotonic() < handover_deadline, (
-                        "The replacement must acquire the rows after the old reservation expires"
-                    )
-                    sleep(0.1)
+                assert not manager.add_conflict_ids(replacement_task, resource_ids), (
+                    "The replacement must wait while the unguarded writer can still commit"
+                )
+                continue_old.set()
+                old_result = old_future.result(timeout=10)
+                assert old_result["success"] is False and old_result["success_records"] == 0, (
+                    "The stale bulk update must report failure after rolling back"
+                )
+                assert old_result["errors"] == [
+                    ("general", ["The background task lost its reservation."]),
+                ], "The old bulk update must fail because it lost its lease"
+                assert old_progress == [(1, 2)], "The old worker must stop after its first save"
+                reservations.stop(old_task, old_attempt, retryable=False)
+                assert reservations.close(old_task, execution=old_execution), "The matching end report permits release"
+                assert manager.add_conflict_ids(replacement_task, resource_ids), "The replacement may now acquire the resources"
                 replacement_state, replacement_attempt = reservations.claim(
                     replacement_task, replacement_execution, retry=False, max_attempts=0
                 )
@@ -215,15 +224,6 @@ def test_sustained_lease_renewal_failure_prevents_stale_bulk_writes(
                 manager.remove_conflict_ids(old_task)
                 assert replacement_owns_both_rows(), "Closing the old task must preserve both reservations"
 
-                continue_old.set()
-                old_result = old_future.result(timeout=10)
-                assert old_result["success"] is False and old_result["success_records"] == 0, (
-                    "The stale bulk update must report failure after rolling back"
-                )
-                assert old_result["errors"] == [
-                    ("general", ["The background task lost its reservation."]),
-                ], "The old bulk update must fail because it lost its lease"
-                assert old_progress == [(1, 2)], "The old worker must stop after its first save"
                 assert list(
                     Genre.objects.filter(pk__in=resource_ids["sample.genre"])
                     .order_by("pk").values_list("name", flat=True)
@@ -335,19 +335,27 @@ def test_force_close_and_terminal_admission_are_ordered_on_supported_backends(
             resource_key = reservations.resource_key("app.Book", "lease-resource")
             owner = (lease_task, lease_job["owner"], lease_job["resources"][resource_key])
             stale_expiry_read, renewed = Event(), Event()
+            original_get = reservations.store.get
             original_live = Reservations._live
 
-            def pause_expiry_transform(job):
+            def pause_expiry_read(key):
                 """Let renewal commit after a read has captured the old deadline."""
-                if current_thread().name.endswith("_0") and job and job.get("deadline", 0) <= 0:
+                job = original_get(key)
+                if key == lease_key and current_thread().name.endswith("_0"):
                     stale_expiry_read.set()
                     assert renewed.wait(5), "Renewal must commit before the stale read returns"
-                    return False
+                return job
+
+            def allow_controlled_renewal(job):
+                """Allow only the competing renewal to proceed from the injected deadline."""
                 if current_thread().name.endswith("_1"):
                     return bool(job and job.get("state") == "running")
                 return original_live(job)
 
-            with patch.object(Reservations, "_live", staticmethod(pause_expiry_transform)):
+            with (
+                patch.object(reservations.store, "get", side_effect=pause_expiry_read),
+                patch.object(Reservations, "_live", staticmethod(allow_controlled_renewal)),
+            ):
                 def expire_observed_owner():
                     """Observe ownership from a snapshot taken before renewal commits."""
                     from django.db import connections
@@ -372,7 +380,7 @@ def test_force_close_and_terminal_admission_are_ordered_on_supported_backends(
                     expiry_future = pool.submit(expire_observed_owner)
                     renewal_future = pool.submit(renew_before_expiry_write)
                     assert renewal_future.result(timeout=8), "The live attempt's renewal must commit"
-                    assert not expiry_future.result(timeout=8), "The first read uses the expired snapshot"
+                    assert expiry_future.result(timeout=8), "A stale lease snapshot cannot release a managed resource"
             assert reservations._owner_live(owner), "A fresh read must see the renewed owner"
             renewed_job = reservations.store.get(lease_key)
             assert renewed_job["state"] == "running" and renewed_job["deadline"] > 0, (
@@ -613,6 +621,179 @@ def test_two_books_share_a_genre_in_one_q2_job(blocked):
         broker.purge_queue()
         if blocked:
             manager.remove_conflict_ids(blocker)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_guarded_handover_orders_two_powercrud_workers(settings, monkeypatch):
+    """Release a guarded reservation while an old worker still holds the database lock."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from django.db import connections
+    from powercrud.async_manager import AsyncConfigurationError, AsyncManager
+    from sample.models import Genre
+    from task_coordinator import write_protection
+    from task_coordinator.context import get_current_task
+    from task_coordinator.reservations import Reservations
+
+    if connection.vendor != "postgresql":
+        pytest.skip("Guarded handover requires PostgreSQL")
+    settings.INSTALLED_APPS = [*settings.INSTALLED_APPS, write_protection.APP_NAME]
+    from task_coordinator.write_guard.models import WriteGuard
+
+    manager = AsyncManager()
+    settings.TASK_COORDINATOR_GUARDED_HANDOVER = {manager.conflict_model_prefix: "default"}
+    with pytest.raises(AsyncConfigurationError, match="built-in PowerCRUD"):
+        manager.launch_async_task("sample.tasks.custom_bulk_writer", sync=True)
+    with connection.schema_editor() as editor:
+        editor.create_model(WriteGuard)
+    genre = Genre.objects.create(name="Original")
+    old_key, new_key = uuid4().hex, uuid4().hex
+    old_ready, old_continue, new_waiting, new_guarded = Event(), Event(), Event(), Event()
+    original_check = write_protection.check_task_ownership
+    original_guard = write_protection._guard_resources
+
+    def check(*, all_resources=False):
+        """Pause the old attempt after its final ownership checkpoint."""
+        original_check(all_resources=all_resources)
+        if all_resources and get_current_task().task_name == old_key:
+            old_ready.set()
+            assert old_continue.wait(10), "The test must let the old transaction commit"
+
+    def guard(alias, lease, model, ids):
+        """Observe the replacement enter database guard acquisition."""
+        if get_current_task().task_name == new_key:
+            new_waiting.set()
+        original_guard(alias, lease, model, ids)
+        if get_current_task().task_name == new_key:
+            name = Genre.objects.using(alias).get(pk=genre.pk).name
+            assert name == "Old worker", "The old transaction must have committed before the replacement gets its guard"
+            new_guarded.set()
+
+    def run(task_key, value):
+        """Launch the normal guarded PowerCRUD worker on a separate connection."""
+        try:
+            return AsyncManager().launch_async_task(
+                "powercrud.tasks.bulk_update_task", "sample.Genre", [genre.pk], None, ["name"], ["name"],
+                [{"field": "name", "value": value, "info": {"is_m2m": False}}],
+                task_key=task_key, conflict_ids={"sample.genre": {genre.pk}}, sync=True,
+            )
+        finally:
+            connections.close_all()
+
+    monkeypatch.setattr(write_protection, "check_task_ownership", check)
+    monkeypatch.setattr(write_protection, "_guard_resources", guard)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            old = pool.submit(run, old_key, "Old worker")
+            try:
+                assert old_ready.wait(8), "The old worker must hold the database guard before handover"
+                reservations = Reservations(manager)
+                reservation_key = reservations._task_key(old_key)
+                guarded = reservations.store.get(reservation_key)["write_guards"]
+                reservations.store.change(reservation_key, lambda job: ({
+                    **job, "deadline": 0, "write_guards": {**guarded, "resources": set()},
+                }, None))
+                incomplete = manager.cleanup_completed_tasks()
+                assert old_key in incomplete["uncertain"], "Incomplete guard coverage must retain the reservation"
+                assert manager.check_conflict({"sample.genre": [genre.pk]}), "The old reservation must remain held"
+                reservations.store.change(reservation_key, lambda job: ({**job, "write_guards": guarded}, None))
+                settings.TASK_COORDINATOR_GUARDED_HANDOVER = {manager.conflict_model_prefix: "another_alias"}
+                wrong_alias = manager.cleanup_completed_tasks()
+                assert old_key in wrong_alias["uncertain"], "A different deployment alias cannot authorize handover"
+                settings.TASK_COORDINATOR_GUARDED_HANDOVER = {manager.conflict_model_prefix: "default"}
+                released = manager.cleanup_completed_tasks()["cleaned"][old_key]
+                assert released["conflict_lock_keys"] == 1, "Matching guard proof must allow release without an override"
+                assert released["execution_unknown"], "Handover must preserve uncertainty about the old commit"
+                replacement = pool.submit(run, new_key, "Replacement")
+                assert new_waiting.wait(8), "The replacement must acquire the same database guard"
+                assert not new_guarded.wait(0.2), "The replacement cannot acquire the guard while the old writer holds it"
+            finally:
+                old_continue.set()
+            old.result(timeout=10)
+            replacement.result(timeout=10)
+        genre.refresh_from_db()
+        assert genre.name == "Replacement", "The replacement must write after the old transaction commits"
+        assert manager.get_task_observation(old_key)["status"] == "success", "Late commit evidence must resolve the closed attempt"
+    finally:
+        with connection.schema_editor() as editor:
+            editor.delete_model(WriteGuard)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("rollback", [False, True])
+def test_bulk_retry_requires_transaction_evidence(monkeypatch, rollback):
+    """Retry a proved rollback and preserve completion after a reporting error."""
+    from django_q.brokers.orm import ORM
+    from django_q.models import OrmQ
+    from django_q.monitor import monitor
+    from django_q.signing import SignedPackage
+    from django_q.worker import worker
+    from django.utils import timezone
+    from powercrud.async_manager import AsyncManager
+    from sample.models import Genre
+
+    update_progress = AsyncManager.update_progress
+    save = Genre.save
+    writes = []
+
+    def report(self, task_name, progress_data):
+        """Fail after the worker's protected transaction has returned."""
+        if not rollback and progress_data.startswith("completed update"):
+            raise RuntimeError("Injected post-commit reporting failure")
+        return update_progress(self, task_name, progress_data)
+
+    def save_then_check(self, *args, **kwargs):
+        """Fail the first application write inside the transaction under test."""
+        save(self, *args, **kwargs)
+        if self.name == "Committed":
+            writes.append(self.pk)
+            if rollback and len(writes) == 1:
+                raise RuntimeError("Injected rollback after writing")
+
+    monkeypatch.setattr(AsyncManager, "update_progress", report)
+    monkeypatch.setattr(Genre, "save", save_then_check)
+    manager = AsyncManager()
+    broker = ORM()
+    broker.list_key = uuid4().hex
+    genre = Genre.objects.create(name="Before")
+
+    def deliver(receipt, package):
+        """Pass one receipt through the real q2 worker and monitor."""
+        delivery = SignedPackage.loads(package)
+        delivery["ack_id"] = receipt
+        incoming, outgoing = Queue(), Queue()
+        incoming.put(delivery)
+        incoming.put("STOP")
+        worker(incoming, outgoing, Value("d", 0))
+        outgoing.put("STOP")
+        monitor(outgoing, broker)
+
+    try:
+        task_key = manager.launch_async_task(
+            "powercrud.tasks.bulk_update_task", "sample.Genre", [genre.pk], None, ["name"], ["name"],
+            [{"field": "name", "value": "Committed", "info": {"is_m2m": False}}],
+            conflict_ids={"sample.genre": {genre.pk}}, broker=broker, sync=False,
+            ack_failure=False, safe_replay=not rollback,
+        )
+        receipt, package = broker.dequeue()[0]
+        deliver(receipt, package)
+        if rollback:
+            genre.refresh_from_db()
+            assert genre.name == "Before", "The first attempt must actually roll back the write"
+            assert OrmQ.objects.filter(pk=receipt).exists(), "Confirmed rollback permits another delivery"
+            OrmQ.objects.filter(pk=receipt).update(lock=timezone.now())
+            deliver(*broker.dequeue()[0])
+        genre.refresh_from_db()
+        assert genre.name == "Committed", "The reporting failure must preserve the committed changes"
+        observation = manager.get_task_observation(task_key)
+        assert observation["status"] == "success", "A confirmed commit must report completion"
+        if not rollback:
+            assert "Injected post-commit reporting failure" in str(observation["details"]), "Keep the reporting error visible"
+        assert len(writes) == (2 if rollback else 1), "Only the rolled back attempt may be repeated"
+        assert not OrmQ.objects.filter(pk=receipt).exists(), "The committed attempt must not be retried"
+    finally:
+        broker.purge_queue()
 
 
 @pytest.mark.django_db(transaction=True)

@@ -31,6 +31,9 @@ class TaskCall:
     coordination: dict[str, Any] = field(default_factory=dict)
     execution_options: dict[str, Any] = field(default_factory=dict)
     display_title: str | None = None
+    guarded_alias: str | None = None
+    safe_replay: bool = False
+    supports_rollback_evidence: bool = False
 
 
 @dataclass(frozen=True)
@@ -140,6 +143,7 @@ class Completion:
     finality_reason: str | None = None
     q2_attempt_count: int | None = None
     q2_result_saved: bool = False
+    attempt: str | None = None
 
 
 @dataclass(frozen=True)

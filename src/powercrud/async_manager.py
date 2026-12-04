@@ -131,6 +131,7 @@ class AsyncManager(TaskCoordinator):
         broker=None,
         q_options=None,
         ack_failure=None,
+        safe_replay=False,
         **kwargs,
     ) -> str:
         """Launch using the established PowerCRUD signature and UUID convention."""
@@ -194,14 +195,14 @@ class AsyncManager(TaskCoordinator):
             "_coordinator_config": coordinator_snapshot,
         })
         from .async_write_protection import APP_NAME, validate_write_protection
+        from .tasks import bulk_delete_task, bulk_update_task
 
+        builtin = func in (
+            bulk_delete_task, bulk_update_task,
+            "powercrud.tasks.bulk_delete_task", "powercrud.tasks.bulk_update_task",
+        )
         if apps.is_installed(APP_NAME):
-            from .tasks import bulk_delete_task, bulk_update_task
-
-            if func in (
-                bulk_delete_task, bulk_update_task,
-                "powercrud.tasks.bulk_delete_task", "powercrud.tasks.bulk_update_task",
-            ):
+            if builtin:
                 model_path = worker_args[0] if worker_args else worker_kwargs.get("model_path")
                 if model_path:
                     validate_write_protection(apps.get_model(model_path))
@@ -220,9 +221,27 @@ class AsyncManager(TaskCoordinator):
                 manager=manager_spec,
                 coordination=coordinator_snapshot,
                 execution_options=options,
+                safe_replay=safe_replay,
+                supports_rollback_evidence=builtin and not worker_kwargs.get("bulk_update_persistence_backend_path"),
             ),
             options=options,
         )
+
+    def validate_guarded_callable(self, func, args, kwargs, alias):
+        """Allow only built-in workers that take guards on the configured database."""
+        from django.db import connections, router
+        from .async_write_protection import validate_write_protection
+        from .tasks import bulk_delete_task, bulk_update_task
+
+        if func not in (
+            bulk_delete_task, bulk_update_task,
+            "powercrud.tasks.bulk_delete_task", "powercrud.tasks.bulk_update_task",
+        ) or kwargs.get("bulk_update_persistence_backend_path"):
+            raise AsyncConfigurationError("Guarded handover requires the built-in PowerCRUD bulk write path.")
+        model = apps.get_model(args[0] if args else kwargs.get("model_path"))
+        if router.db_for_write(model) != alias or connections[alias].vendor != "postgresql":
+            raise AsyncConfigurationError("Guarded handover requires the configured PostgreSQL write alias.")
+        validate_write_protection(model, required=True)
 
     @classmethod
     def resolve_manager(cls, manager_class_path, config=None):

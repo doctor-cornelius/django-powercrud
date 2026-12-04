@@ -4,6 +4,7 @@ from typing import Any, Dict, List, Optional
 from django.http import HttpResponse, HttpResponseBadRequest, HttpResponseForbidden
 from django.shortcuts import render
 from django.core.exceptions import SuspiciousOperation
+from django.conf import settings
 from django.db import models
 
 from powercrud.conf import get_powercrud_setting
@@ -18,6 +19,14 @@ class ViewMixin:
     Provides view handling functionality for bulk operations.
     Handles context preparation, bulk edit form display, and form processing.
     """
+
+    def _bulk_requires_guarded_worker(self):
+        """Keep synchronous fallback from bypassing a deployed write guard policy."""
+        if not getattr(settings, "TASK_COORDINATOR_GUARDED_HANDOVER", {}):
+            return False
+        from task_coordinator.write_protection import guarded_handover_alias
+
+        return guarded_handover_alias(self.get_async_manager().get_coordination_config()) is not None
 
     def get_context_data(self, **kwargs: Any) -> Dict[str, Any]:
         """
@@ -423,6 +432,8 @@ class ViewMixin:
                 )
 
             # Synchronous processing
+            if self._bulk_requires_guarded_worker():
+                return self._render_bulk_edit_error(request, template_errors, "This bulk operation requires a guarded background worker.")
             result = self._perform_bulk_delete(queryset)
             errors = result.get("errors", [])
             deleted_count = result.get("success_records", 0)
@@ -511,6 +522,8 @@ class ViewMixin:
                 fields_to_update,
                 field_data,
             )
+        if self._bulk_requires_guarded_worker():
+            return self._render_bulk_edit_error(request, template_errors, "This bulk operation requires a guarded background worker.")
         result = self.persist_bulk_update(
             queryset=queryset,
             fields_to_update=fields_to_update,

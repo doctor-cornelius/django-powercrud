@@ -306,8 +306,10 @@ class TestCleanupUtilities(AsyncManagerTestMixin, TestCase):
                 self.assertIsNone(get_terminal_record(config, identity), "The losing publisher must write no result")
                 self.assertEqual(reservations.owner("app.Book", resource), replacement, "The replacement must keep ownership")
 
-    def test_polling_publishes_first_admitted_result(self):
-        """A second final result cannot replace the admitted result before publication."""
+    def test_polling_reads_first_admitted_result_without_publishing(self):
+        """An admitted result is observable before publication without changing state."""
+        from task_coordinator.state import get_terminal_record
+
         manager = self.async_manager
         task = "first-admitted-result"
         identity = self._retain_identity(task, f"{task}-execution")
@@ -322,8 +324,14 @@ class TestCleanupUtilities(AsyncManagerTestMixin, TestCase):
         with patch.object(manager._q2_adapter, "lookup", return_value=ResultLookup(kind="found", completion=second)):
             observed = manager.get_task_observation(task, cache_only=False)
 
-        self.assertEqual(observed["details"]["value"], first.result, "Publication must use the first admitted result")
-        self.assertEqual(observed["finished_at"], first.finished_at, "Publication must use the admitted timestamp")
+        self.assertEqual(observed["details"]["value"], first.result, "Polling must use the first admitted result")
+        self.assertEqual(observed["finished_at"], first.finished_at, "Polling must use the admitted timestamp")
+        self.assertIsNone(get_terminal_record(manager.get_coordination_config(), identity))
+        with patch.object(manager._q2_adapter, "lookup", side_effect=AssertionError("Reconciliation should use admitted evidence")):
+            cleaned = manager.cleanup_completed_tasks()
+        self.assertIn(task, cleaned["cleaned"], "Reconciliation must finish cleanup after a missed publication")
+        published = get_terminal_record(manager.get_coordination_config(), identity)
+        self.assertEqual(published["details"]["value"], first.result, "Recover the existing outcome without another delivery")
 
     def test_repeated_force_cleanup_keeps_original_reason(self):
         task_name = "force-cleanup-repeat"
@@ -1164,8 +1172,8 @@ class TestTask3StatusMethods(AsyncManagerTestMixin, TestCase):
             status_blocking = self.async_manager.get_task_status(task_id)
             status_nowait = self.async_manager.get_task_status_nowait(task_id)
 
-            self.assertEqual(status_blocking, "success")
-            self.assertEqual(status_nowait, "success")
+            self.assertEqual(status_blocking, "unknown", "A previous lookup must not publish legacy results")
+            self.assertEqual(status_nowait, "unknown", "Observational lookup leaves no cached result")
 
     def test_terminal_observation_outranks_late_progress_events(self):
         """Late pending/progress writes cannot hide a retained terminal outcome."""

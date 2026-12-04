@@ -4,12 +4,20 @@ from contextlib import contextmanager
 from hashlib import sha256
 
 from django.apps import apps
+from django.conf import settings
 from django.db import connections, router, transaction
 
 from .context import check_task_ownership, get_current_task
 from .exceptions import AsyncConfigurationError
 
 APP_NAME = "task_coordinator.write_guard"
+
+
+def guarded_handover_alias(config):
+    """Resolve the live deployment policy for the shared resource key prefix."""
+    policies = getattr(settings, "TASK_COORDINATOR_GUARDED_HANDOVER", {})
+    prefix = config.resolved_key_prefixes()["conflict_model_prefix"]
+    return policies.get(prefix)
 
 
 def validate_write_protection(model, *, required=False):
@@ -58,21 +66,50 @@ def bulk_write_transaction(model, ids, *, using):
         return
 
     guard_enabled = apps.is_installed(APP_NAME)
+    handover_alias = guarded_handover_alias(context.coordination_config) if context.coordination_config else None
+    if handover_alias is not None and (not guard_enabled or handover_alias != using):
+        raise AsyncConfigurationError("The write transaction cannot enforce the configured handover guards.")
     previous = context.protect_resources
+    connection = connections[using]
+    outermost = connection.get_autocommit()
+    body_error = None
+
+    def record_effects(effects):
+        """Record the transaction outcome before worker-side reporting runs."""
+        if not context.coordination_config:
+            return
+        if context.effects != "committed":
+            context.effects = effects
+            context.lease.reservations.record_effects(context.task_name, context.lease.attempt, effects)
+
     try:
         with transaction.atomic(using=using):
-            check_task_ownership()
-            if guard_enabled:
-                def protect(label, resource_ids):
-                    """Extend the same transaction to declared descendant resources."""
-                    related_model = apps.get_model(label)
-                    if router.db_for_write(related_model) != using:
-                        raise AsyncConfigurationError("Protected bulk writes must use a single database.")
-                    _guard_resources(using, context.lease, label, resource_ids)
+            try:
+                check_task_ownership()
+                if guard_enabled:
+                    def protect(label, resource_ids):
+                        """Extend the same transaction to declared descendant resources."""
+                        related_model = apps.get_model(label)
+                        if router.db_for_write(related_model) != using:
+                            raise AsyncConfigurationError("Protected bulk writes must use a single database.")
+                        resource_ids = tuple(resource_ids)
+                        _guard_resources(using, context.lease, label, resource_ids)
+                        if handover_alias is not None:
+                            reservations = context.lease.reservations
+                            keys = [reservations.resource_key(label, pk) for pk in resource_ids]
+                            reservations.record_write_guards(context.task_name, context.lease.attempt, using, keys)
 
-                context.protect_resources = protect
-                protect(model._meta.label_lower, ids() if callable(ids) else ids)
-            yield
-            check_task_ownership(all_resources=True)
+                    context.protect_resources = protect
+                    protect(model._meta.label_lower, ids() if callable(ids) else ids)
+                yield
+                check_task_ownership(all_resources=True)
+            except BaseException as exc:
+                body_error = exc
+                raise
+            transaction.on_commit(lambda: record_effects("committed"), using=using)
+    except BaseException as exc:
+        if outermost and exc is body_error and connection.connection is not None and not connection.needs_rollback:
+            record_effects("rolled_back")
+        raise
     finally:
         context.protect_resources = previous

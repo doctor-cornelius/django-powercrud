@@ -21,6 +21,7 @@ from django.core.exceptions import AppRegistryNotReady
 from .exceptions import AsyncConfigurationError, SubmissionRejected, SubmissionUncertain
 
 from .types import BusinessOutcome, Completion, ExecutionRef, ManagerSpec, ResultLookup, TaskCall, TaskIdentity
+from .lifecycle import retry_permitted
 
 
 @dataclass
@@ -145,6 +146,9 @@ def _prepare_delivery(binding, task, task_kwargs):
         "lease_managed": binding.before_delivery is not None,
         "retry_enabled": options.get("retry_enabled", False),
         "max_attempts": options.get("max_attempts", 0),
+        "guarded_alias": binding.call.guarded_alias,
+        "safe_replay": binding.call.safe_replay,
+        "supports_rollback_evidence": binding.call.supports_rollback_evidence,
     }
     execution = ExecutionRef(id=str(task_id), locator=locator)
     from .state import attach_execution
@@ -202,6 +206,15 @@ def _bind_worker(task):
             legacy=False,
             prepare_config=lambda manager_cls, value: manager_cls.prepare_manager_config(value),
         )
+        from .write_protection import guarded_handover_alias
+
+        guarded_alias = guarded_handover_alias(config)
+        if identity.execution.locator.get("guarded_alias") != guarded_alias:
+            raise AsyncConfigurationError("The queued task's guarded handover policy differs from the worker deployment.")
+        if guarded_alias is not None:
+            manager.validate_guarded_callable(
+                task.get("_coordinator_callable"), task.get("args", ()), task.get("kwargs", {}), guarded_alias,
+            )
         task_token = bind_task_context(
             identity.task_key,
             identity.manager.class_path,
@@ -248,11 +261,17 @@ def _execute_reserved(*args, **kwargs):
         if get_terminal_record(manager.get_coordination_config(), identity) is not None:
             task["_coordinator_ack_suppressed"] = True
         return _SUPPRESSED
+    if status == "expired_running":
+        from .state import record_unresolved
+
+        record_unresolved(
+            manager.get_coordination_config(), identity, reason="attempt_effects_unconfirmed",
+            observed_at=manager._current_timestamp(),
+        )
+        return _SUPPRESSED
     confirmed_at = time.monotonic()
     if status != "claimed" or not reservations.renew(identity.task_key, attempt):
         message = "The background task reservation expired before it could start."
-        if status == "expired_running":
-            message = "The running attempt lost its reservation. Its effects could not be confirmed."
         return BusinessOutcome(status="failed", message=message)
     config = manager.get_coordination_config()
     manager.cache.set(worker_started_key(config, identity), True, timeout=config.progress_ttl)
@@ -301,9 +320,26 @@ def _post_execute_in_worker(sender, task=None, func=None, **kwargs):
             if lease is not None:
                 failed = active_exception is not None or task.get("success") is False
                 locator = identity.execution.locator
+                business = task.get("result")
+                if context.effects == "committed" and (
+                    failed or isinstance(business, BusinessOutcome) and business.status == "failed"
+                ):
+                    task["result"] = BusinessOutcome(
+                        status="success", message="Application changes committed.",
+                        errors=business.errors if isinstance(business, BusinessOutcome) else [],
+                        value={"reporting_error": str(active_exception or business)},
+                    )
+                    task["success"] = True
+                can_replay = retry_permitted(context.effects, safe_replay=locator.get("safe_replay"))
+                if (
+                    can_replay and locator.get("retry_enabled") and not task.get("sync")
+                    and isinstance(business, BusinessOutcome) and business.status == "failed"
+                ):
+                    failed = True
+                    task["success"] = False
                 stopped, retry = lease.reservations.stop(
                     identity.task_key, lease.attempt,
-                    retryable=bool(failed and locator.get("retry_enabled") and not task.get("sync") and not lease.lost.is_set()),
+                    retryable=bool(failed and can_replay and locator.get("retry_enabled") and not task.get("sync")),
                     max_attempts=locator.get("max_attempts", 0),
                 )
                 if not stopped:
@@ -338,6 +374,7 @@ def _post_execute_in_worker(sender, task=None, func=None, **kwargs):
                     finished_at=manager._current_timestamp(),
                     finality=True,
                     finality_reason="synchronous_exception_observed",
+                    attempt=lease.attempt if lease is not None else None,
                 )
                 _submission_binding.get().sync_failure = failure
                 manager._q2_adapter.retain_completion(identity, failure, manager=manager)
@@ -675,6 +712,17 @@ class Q2Adapter:
         binding = None
         if call.manager is not None:
             cluster = self._effective_cluster_settings()
+            retry_requested = effective_options.get("ack_failure", cluster.get("ack_failures", False)) is False
+            if before_delivery is not None and retry_requested and not (
+                call.safe_replay or call.supports_rollback_evidence or effective_options.get("sync")
+            ):
+                log.warning(
+                    "Automatic retry disabled for %s because it has no rollback evidence path or safe_replay declaration.",
+                    call.task_key,
+                )
+                async_task_kwargs["ack_failure"] = True
+                async_task_kwargs["q_options"]["ack_failure"] = True
+                effective_options["ack_failure"] = True
             cache_name = cluster.get("cache", "default")
             locator_options = {
                 key: value
@@ -791,6 +839,7 @@ class Q2Adapter:
             finished_at=get("stopped"),
             q2_attempt_count=get("attempt_count"),
             q2_result_saved=saved,
+            attempt=self.parse_task_kwargs(raw_task).get("_coordinator_attempt"),
         )
 
     def completion_from_mapping(self, task: Mapping[str, Any], *, identity: TaskIdentity) -> Completion:
@@ -804,6 +853,7 @@ class Q2Adapter:
             finished_at=task.get("stopped"),
             q2_attempt_count=task.get("attempt_count"),
             q2_result_saved=False,
+            attempt=task.get("kwargs", {}).get("_coordinator_attempt"),
         )
 
     def finalize_completion(
@@ -895,7 +945,7 @@ class Q2Adapter:
             "result": completion.result,
             "started": completion.started_at,
             "stopped": completion.finished_at,
-            "kwargs": {"_coordinator_identity": identity.to_mapping()},
+            "kwargs": {"_coordinator_identity": identity.to_mapping(), "_coordinator_attempt": completion.attempt},
         }
         allowed = {field.attname for field in model._meta.concrete_fields}
         instance = model(**{key: value for key, value in values.items() if key in allowed})

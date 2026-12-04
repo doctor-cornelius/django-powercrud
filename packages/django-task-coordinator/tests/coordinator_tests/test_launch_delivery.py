@@ -27,6 +27,25 @@ from task_coordinator.tracking import AsyncDashboardConfig
 class TestLaunchDelivery(TransactionTestCase):
     """Use the real ORM broker and run q2 worker and monitor in a child process."""
 
+    def test_unproved_replay_is_disabled_at_launch(self):
+        """A q2 retry request needs rollback support or a safe-replay declaration."""
+        from django_q.brokers.orm import ORM
+
+        manager = CoordinatorAsyncManager()
+        task_key = uuid.uuid4().hex
+        broker = ORM()
+        broker.list_key = task_key
+        self.addCleanup(broker.purge_queue)
+        with self.assertLogs("task_coordinator.q2", level="WARNING") as logged:
+            manager.launch(
+                "coordinator_tests.workers.raise_task_exception", "No replay declaration",
+                task_key=task_key, execution_options={"broker": broker, "sync": False, "ack_failure": False},
+            )
+        self.assertIn("Automatic retry disabled", "\n".join(logged.output))
+        locator = manager.get_task_identity(task_key).execution.locator
+        self.assertFalse(locator["retry_enabled"], "The delivery must retain the effective no-retry policy")
+        self.assertTrue(locator["options"]["ack_failure"], "q2 must acknowledge failure instead of requesting retry")
+
     def test_running_lease_can_outlive_delivery_deadline(self):
         """The envelope limits admission while the current attempt can keep renewing."""
         from task_coordinator.reservations import Reservations
@@ -51,6 +70,16 @@ class TestLaunchDelivery(TransactionTestCase):
             reservations.allow_retry(task_key, attempt)
             status, new_attempt = reservations.claim(task_key, execution, True, 2, envelope_deadline=expiry)
             self.assertIsNone(new_attempt, "An expired envelope cannot admit a retry")
+            job = reservations.store.get(reservations._task_key(task_key))
+            self.assertIsNone(
+                reservations.close_unresolved(task_key, execution, job["owner"]),
+                "A late-finishing worker must retain its own publication and reconciliation window",
+            )
+            clock.return_value += 2 * reservations.ttl
+            self.assertIsNotNone(
+                reservations.close_unresolved(task_key, execution, job["owner"]),
+                "Unresolved work must close when its reconciliation window ends",
+            )
 
     def test_reconciliation_distinguishes_ended_attempt_from_unclaimed_expiry(self):
         """An elapsed deadline cannot erase a successful claim."""
@@ -354,6 +383,7 @@ class TestLaunchDelivery(TransactionTestCase):
                     "coordinator_tests.workers.receipt_retry_worker", directory, task_key=task_key,
                     conflict_ids=conflicts,
                     execution_options={"broker": broker, "sync": False, "ack_failure": False},
+                    safe_replay=True,
                 )
                 delivery = broker.dequeue()[0]
                 first = next_worker(delivery)
@@ -376,10 +406,19 @@ class TestLaunchDelivery(TransactionTestCase):
                     expired_delivery = next_worker(redeliver(receipt), advance_clock=True).get(timeout=12)
                     save_result(expired_delivery)
                     observed = manager.get_task_observation(task_key)
-                    self.assertEqual(observed["status"], "failed")
-                    self.assertIn("effects could not be confirmed", observed["details"]["message"])
-                    self.assertFalse(OrmQ.objects.filter(pk=receipt).exists(), "Expired work must not be delivered again")
-                    self.assertFalse(manager.check_conflict(conflicts), "A crashed attempt must not hold a live lock after expiry")
+                    self.assertEqual(observed["status"], "unknown")
+                    self.assertEqual(observed["reason"], "attempt_effects_unconfirmed")
+                    self.assertTrue(OrmQ.objects.filter(pk=receipt).exists(), "An uncertain receipt must remain available for recovery")
+                    self.assertEqual(manager.check_conflict(conflicts), {resource}, "An expired lease does not prove safe release")
+                    held = manager.force_cleanup_task(task_key, reason="Close admission")
+                    self.assertEqual(held["status"], "uncertain")
+                    self.assertEqual(manager.check_conflict(conflicts), {resource}, "Closure does not release uncertain work")
+                    released = manager.force_cleanup_task(
+                        task_key, reason="Worker terminated in controlled test",
+                        release_despite_unknown_effects=True, actor="test operator",
+                    )
+                    self.assertEqual(released["release_override"]["actor"], "test operator")
+                    self.assertFalse(manager.check_conflict(conflicts), "The audited override must release the matching resource")
                     return
 
                 (Path(directory) / "release").touch()

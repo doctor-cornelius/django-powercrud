@@ -3,11 +3,12 @@
 ## Status
 
 - ✅ F1 complete. The [lifecycle contract](phase_F_lifecycle_contract.md) was approved on 2 December 2026.
-- 🔳 F2–F6 implementation and verification pending. [Phase F notes](phase_F_notes.md)
+- ✅ F2 implementation and verification complete. External review pending. [F2 evidence](phase_F_notes.md#acceptance-results)
+- 🔳 F3–F6 implementation and verification pending. [Phase F notes](phase_F_notes.md)
 
 ## Next
 
-- 🔳 Start F2 from the approved lifecycle contract.
+- 🔳 Hand F2 to the external reviewer.
 
 ## ✅ Phase F1 — Agree the lifecycle contract
 
@@ -15,10 +16,10 @@
 2. ✅ Define queue, lease and publication deadlines, and agree which delivery dispositions are safe to acknowledge. Define commit and rollback evidence and what the system reports while the outcome is uncertain.
 3. ✅ Record the approved transition table and state diagram with an acceptance case for each material race and missing-evidence path.
 
-## Phase F2 — Enforce transitions and expiry rules
+## ✅ Phase F2 — Enforce transitions and expiry rules
 
-1. 🔳 Enforce guarded transitions in the existing store and make lifecycle reads observational. Verify claim versus expiry, expiry after a started attempt, concurrent claims, and reconciliation versus late completion or force-close.
-2. 🔳 Verify enforced guard coverage on both sides of automatic handover, audited override for unresolved unguarded attempts, and retry eligibility including the safe-replay opt-in and launch warning.
+1. ✅ Enforce guarded transitions in the existing store and make lifecycle reads observational. Verify claim versus expiry, expiry after a started attempt, concurrent claims, and reconciliation versus late completion or force-close.
+2. ✅ Verify enforced guard coverage on both sides of automatic handover, audited override for unresolved unguarded attempts, and retry eligibility including the safe-replay opt-in and launch warning.
 
 ## Phase F3 — Verify q2 duplicate and final delivery
 

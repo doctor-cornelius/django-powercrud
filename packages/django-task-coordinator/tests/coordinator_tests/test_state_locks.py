@@ -298,8 +298,8 @@ class TestAttemptLeases(AsyncManagerTestMixin, TestCase):
             (True, False), "The configured attempt limit must be respected",
         )
 
-    def test_expiry_ends_a_previously_renewed_reservation(self):
-        """Renewal extends the running lease and expiration still allows a new owner."""
+    def test_expiry_of_a_renewed_lease_requires_release_evidence(self):
+        """The expired lease blocks old writes while the resource remains reserved."""
         reservations = Reservations(self.async_manager)
         reservations.prepare("task", "execution")
         self.assertTrue(
@@ -316,15 +316,67 @@ class TestAttemptLeases(AsyncManagerTestMixin, TestCase):
                 "The running lease must survive the original queue deadline",
             )
         with patch("task_coordinator.reservations.time", return_value=now + ttl * 2):
-            self.assertTrue(
+            self.assertFalse(
                 self.async_manager.add_conflict_ids("challenger", {"test.Book": {1}}),
-                "A new submission can claim after running lease expiry",
+                "The expired lease cannot release the old attempt's reservation",
             )
             self.assertFalse(reservations.renew("task", first), "A stale attempt cannot revive the reservation")
             self.assertEqual(
                 reservations.claim("task", "execution", retry=True, max_attempts=0)[0],
                 "expired_running", "A crashed or stale attempt cannot replay its old submission",
             )
+            reservations.begin_close("task", execution="execution", mode="force")
+            reservations.stop("task", first, retryable=False)
+            self.assertEqual(
+                reservations.release_closed("task", execution="execution")["released"], 1,
+                "A late matching end report permits ordinary release without reopening admission",
+            )
+            self.assertTrue(
+                self.async_manager.add_conflict_ids("challenger", {"test.Book": {1}}),
+                "A replacement can acquire a resource safely released by its former owner",
+            )
+
+    def test_first_claim_and_unclaimed_expiry_have_one_order(self):
+        """Whichever operation wins prevents the incompatible transition."""
+        reservations = Reservations(self.async_manager)
+        reservations.prepare("claim-first", "execution")
+        reservations.prepare("expiry-first", "execution")
+        status, _ = reservations.claim("claim-first", "execution", False, 0)
+        self.assertEqual(status, "claimed", "A valid first claim must be admitted")
+        with patch("task_coordinator.reservations.time", return_value=time() + 2 * self.async_manager.conflict_ttl):
+            self.assertIsNone(
+                reservations.invalidate_expired_queued("claim-first", "execution"),
+                "After a claim, expiry can no longer report zero attempts",
+            )
+            self.assertIsNotNone(
+                reservations.invalidate_expired_queued("expiry-first", "execution"),
+                "An expired reservation with zero claims closes admission",
+            )
+            self.assertEqual(
+                reservations.claim("expiry-first", "execution", False, 0), ("suppressed", None),
+                "A first claim cannot reopen expired admission",
+            )
+
+    def test_simultaneous_first_claims_admit_one_attempt(self):
+        """Two deliveries racing on the same reservation get one worker token."""
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        reservations = Reservations(self.async_manager)
+        reservations.prepare("concurrent-claims", "execution")
+        start = Barrier(2)
+
+        def claim():
+            """Align two deliveries immediately before their conditional update."""
+            start.wait(timeout=5)
+            return reservations.claim("concurrent-claims", "execution", False, 0)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            attempts = [pool.submit(claim) for _ in range(2)]
+            statuses = [attempt.result(timeout=8)[0] for attempt in attempts]
+        self.assertCountEqual(statuses, ["claimed", "suppressed"])
+        job = reservations.store.get(reservations._task_key("concurrent-claims"))
+        self.assertEqual(job["attempt_count"], 1, "The losing delivery cannot increment claim evidence")
 
     def test_transient_renewal_failure_recovers_the_same_attempt(self):
         """Retry an interrupted renewal inside the last confirmed lease."""
