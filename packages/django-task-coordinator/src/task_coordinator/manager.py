@@ -410,7 +410,27 @@ class TaskCoordinator:
 
         if call is not None:
             self._validate_launch_call(call)
+        self._validate_cache_capacity()
         self._q2_adapter.validate_configuration(call=call, options=options)
+
+    def _validate_cache_capacity(self):
+        """Validate DatabaseCache limits before creating coordination records."""
+        from django.core.cache.backends.db import DatabaseCache
+
+        if not isinstance(self.cache, DatabaseCache):
+            return
+        cache_settings = settings.CACHES[self.cache_name]
+        options = cache_settings.get("OPTIONS", {})
+        for name, default in (("MAX_ENTRIES", 300), ("CULL_FREQUENCY", 3)):
+            value = cache_settings.get(name.lower(), options.get(name, default))
+            try:
+                valid = type(value) in (int, str) and int(value) > 0
+            except ValueError:
+                valid = False
+            if not valid:
+                raise AsyncConfigurationError(
+                    f"DatabaseCache alias {self.cache_name!r} requires a positive {name} for coordination."
+                )
 
     def _validate_launch_call(self, call):
         """Validate launch-owned identifiers before cache reservations occur."""

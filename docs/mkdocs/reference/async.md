@@ -69,6 +69,39 @@ The coordinator keeps a shared active registry and a record of the resources hel
 
 Set `CACHE_NAME` to a shared Redis or Django `DatabaseCache` alias for async coordination.
 
+Give coordination its own cache. For `DatabaseCache`, set `MAX_ENTRIES` above
+the measured peak number of live and retained coordination records. Include task
+identities, attempts, resource reservations, handover markers, progress and
+retained outcomes in the measurement. Leave room for bursts and check table
+usage as concurrency and retention change. Both `MAX_ENTRIES` and
+`CULL_FREQUENCY` must be positive. Django defaults to 300 and 3 respectively
+when omitted. A positive cull frequency can still evict live records when the
+table fills. For Redis, provision enough memory to avoid evicting coordination
+records and monitor eviction and write failures.
+
+#### Recovering an unclassifiable ORM broker receipt
+
+When q2 logs that a coordinator delivery requires receipt recovery, record the
+queue and database alias, receipt ID, task key, execution ID, and reason for
+review. A missing identity, expired envelope, or elapsed broker lock may leave
+an entry eligible for repeated redelivery.
+
+1. Pause all q2 consumers of the affected queue. Drain or stop their workers,
+    pushers and monitors. Check for prefetched deliveries and still-running
+    workers before proceeding. Keep the receipt if in-flight use is uncertain.
+2. In the affected cluster's Django environment, look up the single
+    `django_q.models.OrmQ` row by queue key and primary key on the broker
+    database alias. Inspect its signed package using q2's `SignedPackage.loads`
+    and confirm its execution and task identifiers against the incident.
+3. Record the operator, time, reason, and evidence that the receipt is safe to
+    remove. While consumers remain quiesced, delete only the verified row,
+    matching the queue key, primary key and inspected payload. Verify the row
+    is gone before resuming the consumers. Check that it no longer redelivers.
+
+Use the existing lifecycle recovery procedures to review unknown application
+effects and outstanding write protection. Broker receipt removal only changes
+the broker queue.
+
 Drain queued and running jobs before deploying the C5 coordination format to every launcher and worker. Keep their clocks synchronized. Running jobs renew their leases independently of the q2 broker receipt timeout. A repeated delivery can run the callable only when retries were explicitly enabled, the previous attempt has stopped and failed, and the reservation remains valid.
 
 ---
