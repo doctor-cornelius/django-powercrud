@@ -81,6 +81,30 @@ class TestLaunchDelivery(TransactionTestCase):
                 "Unresolved work must close when its reconciliation window ends",
             )
 
+    def test_delivery_deadline_integrity_at_the_exact_boundary(self):
+        """An epoch deadline is exclusive and independent of Django's active timezone."""
+        from task_coordinator.reservations import Reservations
+
+        reservations = Reservations(CoordinatorAsyncManager())
+        for zone in ("UTC", "Australia/Sydney"):
+            with self.subTest(zone=zone), timezone.override(zone):
+                task = uuid.uuid4().hex
+                execution = uuid.uuid4().hex
+                with patch("task_coordinator.reservations.time", return_value=100) as clock:
+                    reservations.prepare(task, execution, envelope_deadline=150)
+                    for invalid in (None, True, "150", float("nan"), float("inf"), 151):
+                        result = reservations.claim(
+                            task, execution, False, 0, envelope_deadline=invalid, classify_delivery=True,
+                        )
+                        self.assertEqual(result, ("recovery", None), "Invalid deadlines must not grant a claim")
+                    clock.return_value = 150
+                    self.assertEqual(
+                        reservations.claim(task, execution, False, 0, envelope_deadline=150, classify_delivery=True),
+                        ("expired", None), "The exact UTC epoch boundary must reject a fresh claim",
+                    )
+                    job = reservations.store.get(reservations._task_key(task))
+                    self.assertEqual(job["attempt_count"], 0, "Expiry must leave positive never-started evidence")
+
     def test_reconciliation_distinguishes_ended_attempt_from_unclaimed_expiry(self):
         """An elapsed deadline cannot erase a successful claim."""
         from django_q.brokers.orm import ORM
