@@ -317,6 +317,12 @@ accepted stop blocks retry admission, and the result follows transaction,
 attempt-end and release evidence. The review was read-only. The suite results
 above are the separate implementation verification.
 
+The optional modal follow-up now explains when the task has already started
+and asks for a fresh stop request. The Chromium rollback case in both template
+packs makes first claim win after the browser submits its queued target,
+checks the notice and confirms the first click did not stop the new attempt.
+The second click targets that attempt and the test verifies rollback and release.
+
 ### Phase F6 — Document the lifecycle and storage handoff
 
 - Map the acquisition journal, registry, release checks, retirement and cleanup flags to the properties they protect. Keep exact ownership protection when the mechanism changes. Track result publication and external cleanup as separate failure and retry obligations. Preserve the existing completion hook's at-most-one callback-attempt contract unless retry and idempotency semantics are agreed explicitly.
@@ -347,11 +353,6 @@ first-claim and retry races, stale and repeated targets, stop-caused rollback
 and unrelated failure, commit winning, worker loss and safe release. Record the
 PowerCRUD endpoint, q2 delivery and modal checks that need to run against G's
 store. Keep each backend's concurrency evidence identifiable.
-
-One optional modal follow-up remains. When a queued cancellation loses to
-first claim, the modal offers a fresh attempt-scoped action. Consider explaining
-that the task already started and a new request is needed. The reviewer
-accepted the current behaviour for F5.
 
 If a reservation disappears while its handover marker survives, the marker
 can keep blocking writes. Existing cleanup and override require the matching

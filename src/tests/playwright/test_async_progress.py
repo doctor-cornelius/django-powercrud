@@ -326,9 +326,30 @@ def test_request_stop_reports_the_transaction_result(page, books_url, sample_boo
     manager.put_task_identity(identity)
     reservations.prepare(task, execution.id)
     assert reservations.add(task, {resource: {pk}}), "Reserve the sample book before claiming"
-    _, attempt = reservations.claim(task, execution.id, True, 0)
+    if outcome == "rollback":
+        def claim_before_cancel(route):
+            """Let first claim win after the browser submits its queued target."""
+            nonlocal attempt
+            if route.request.method == "POST":
+                assert parse_qs(route.request.post_data, keep_blank_values=True)["attempt"] == [""], (
+                    "The first click must send the queued target"
+                )
+                _, attempt = reservations.claim(task, execution.id, True, 0)
+            route.continue_()
+
+        attempt = None
+        pattern = f"**{endpoint}**"
+        page.route(pattern, claim_before_cancel)
+        modal.get_by_role("button", name="Apply Changes").click()
+        modal.get_by_role("button", name="Request stop").click()
+        notice = modal.get_by_text("The task had already started. Select Request stop again to stop it.")
+        expect(notice).to_be_visible()
+        page.unroute(pattern, claim_before_cancel)
+        assert not reservations.stop_requested(task, attempt), "The queued click must not stop the claimed attempt"
+    else:
+        _, attempt = reservations.claim(task, execution.id, True, 0)
+        modal.get_by_role("button", name="Apply Changes").click()
     lease = SimpleNamespace(attempt=attempt, reservations=reservations, check=lambda **kwargs: None)
-    modal.get_by_role("button", name="Apply Changes").click()
     with ThreadPoolExecutor(max_workers=1) as pool:
         work = pool.submit(write)
         try:

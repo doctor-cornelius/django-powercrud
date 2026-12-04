@@ -84,6 +84,7 @@
         button.textContent = 'Request stop';
         button.addEventListener('click', async function () {
             state.stopBusy = button.disabled = true;
+            state.stopNotice = null;
             const body = new URLSearchParams({
                 action: 'request_stop',
                 task_name: data.task_name,
@@ -94,13 +95,25 @@
             try {
                 const response = await fetch(element.getAttribute('hx-get'), { method: 'POST', body });
                 if (!response.ok) throw new Error('Stop request failed');
-                consume(element, await response.json());
+                const result = await response.json();
+                if (result.stop_disposition === 'stale' && data.stop_target.attempt === null
+                    && result.stop_target?.attempt) {
+                    state.stopNotice = 'The task had already started. Select Request stop again to stop it.';
+                }
+                consume(element, result);
             } catch (error) {
                 write(element, 'Could not confirm the stop request. Checking task status…');
             } finally {
                 state.stopBusy = false;
             }
         });
+        if (state.stopNotice && data.stop_target.attempt !== null) {
+            const notice = document.createElement('p');
+            notice.className = 'mt-2 mb-0';
+            notice.setAttribute('role', 'status');
+            notice.textContent = state.stopNotice;
+            element.append(notice);
+        }
         element.append(button);
     }
 
