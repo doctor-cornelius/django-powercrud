@@ -338,10 +338,10 @@ def test_force_close_and_terminal_admission_are_ordered_on_supported_backends(
             original_live = Reservations._live
 
             def pause_expiry_transform(job):
-                """Let renewal commit after an expiry read but before its conditional write."""
+                """Let renewal commit after a read has captured the old deadline."""
                 if current_thread().name.endswith("_0") and job and job.get("deadline", 0) <= 0:
                     stale_expiry_read.set()
-                    assert renewed.wait(5), "Renewal must commit before the expiry compare-and-set"
+                    assert renewed.wait(5), "Renewal must commit before the stale read returns"
                     return False
                 if current_thread().name.endswith("_1"):
                     return bool(job and job.get("state") == "running")
@@ -349,7 +349,7 @@ def test_force_close_and_terminal_admission_are_ordered_on_supported_backends(
 
             with patch.object(Reservations, "_live", staticmethod(pause_expiry_transform)):
                 def expire_observed_owner():
-                    """Attempt to expire the stale snapshot after the renewal commits."""
+                    """Observe ownership from a snapshot taken before renewal commits."""
                     from django.db import connections
 
                     try:
@@ -358,7 +358,7 @@ def test_force_close_and_terminal_admission_are_ordered_on_supported_backends(
                         connections.close_all()
 
                 def renew_before_expiry_write():
-                    """Commit the real reservation renewal before expiry retries its write."""
+                    """Commit renewal before the earlier read returns."""
                     from django.db import connections
 
                     assert stale_expiry_read.wait(5), "Expiry must first observe the old deadline"
@@ -372,7 +372,8 @@ def test_force_close_and_terminal_admission_are_ordered_on_supported_backends(
                     expiry_future = pool.submit(expire_observed_owner)
                     renewal_future = pool.submit(renew_before_expiry_write)
                     assert renewal_future.result(timeout=8), "The live attempt's renewal must commit"
-                    assert expiry_future.result(timeout=8), "The conditional expiry write must preserve the renewed owner"
+                    assert not expiry_future.result(timeout=8), "The first read uses the expired snapshot"
+            assert reservations._owner_live(owner), "A fresh read must see the renewed owner"
             renewed_job = reservations.store.get(lease_key)
             assert renewed_job["state"] == "running" and renewed_job["deadline"] > 0, (
                 "A renewal committed before expiration must leave the reservation running"

@@ -75,7 +75,7 @@ class Reservations:
             and not job.get("was_running")
         )
 
-    def _create(self, task, execution=None):
+    def _create(self, task, execution=None, *, envelope_deadline=None):
         """Create a reservation or reuse the current explicit direct reservation."""
         from .state import retired_key
 
@@ -83,11 +83,15 @@ class Reservations:
             raise ReservationError("The task key has already been retired and cannot be reserved again.")
         if not self.ttl or self.ttl < 0:
             raise ReservationError("CONFLICT_TTL must be positive for managed reservations.")
+        now = time()
         fresh = {
             "owner": uuid4().hex, "execution": execution, "state": "queued",
-            "deadline": time() + self.ttl, "resources": {}, "pending": None,
+            "deadline": now + self.ttl, "resources": {}, "pending": None,
             "attempt": None, "attempt_count": 0,
         }
+        if envelope_deadline is not None:
+            fresh["envelope_deadline"] = envelope_deadline
+            fresh["deadline"] = min(fresh["deadline"], envelope_deadline)
 
         def create(old):
             if self._live(old):
@@ -100,9 +104,9 @@ class Reservations:
 
         return self.store.change(self._task_key(task), create)
 
-    def prepare(self, task, execution):
+    def prepare(self, task, execution, *, envelope_deadline=None):
         """Reserve a task identity before queue delivery."""
-        return self._create(task, execution)
+        return self._create(task, execution, envelope_deadline=envelope_deadline)
 
     def _owner_live(self, owner):
         """Read whether a resource record still blocks another acquisition."""
@@ -303,14 +307,19 @@ class Reservations:
         owner = self.store.get(self.resource_key(model, pk))
         return owner[0] if owner is not None and self._owner_live(owner) else None
 
-    def claim(self, task, execution, retry, max_attempts):
+    def claim(self, task, execution, retry, max_attempts, *, envelope_deadline=None):
         """Claim one current attempt before the q2 callable can run."""
         attempt = uuid4().hex
 
         def claim(job):
             if not job or job["execution"] != execution or job["state"] in {"closed", "rejected", "terminal"}:
                 return job, ("suppressed", None)
-            if not self._live(job):
+            if job.get("envelope_deadline") != envelope_deadline:
+                return job, ("suppressed", None)
+            now = time()
+            if job["state"] == "running" and self._live(job):
+                return job, ("suppressed", None)
+            if not self._live(job) or (envelope_deadline is not None and now >= envelope_deadline):
                 disposition = "expired" if self._unclaimed(job) else "expired_running"
                 return {**job, "state": "rejected"}, (disposition, None)
             if job["state"] == "running" or (job["state"] == "stopped" and (
@@ -319,6 +328,7 @@ class Reservations:
                 return job, ("suppressed", None)
             return {
                 **job, "state": "running", "attempt": attempt, "attempt_count": job["attempt_count"] + 1,
+                "deadline": now + self.ttl,
             }, ("claimed", attempt)
 
         return self.store.change(self._task_key(task), claim)
@@ -366,8 +376,12 @@ class Reservations:
         def stop(job):
             if job and job["state"] == "running" and job["attempt"] == attempt:
                 can_retry = retryable and (not max_attempts or job["attempt_count"] < max_attempts)
+                deadline = job["deadline"]
+                if job.get("envelope_deadline") is not None:
+                    deadline = min(time() + self.ttl, job["envelope_deadline"])
                 return {
                     **job, "state": "stopped", "retry_eligible": can_retry, "retryable": False,
+                    "deadline": deadline,
                 }, (True, can_retry)
             return job, (False, False)
 

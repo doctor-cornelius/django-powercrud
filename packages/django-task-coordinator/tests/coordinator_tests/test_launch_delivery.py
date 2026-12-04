@@ -27,6 +27,31 @@ from task_coordinator.tracking import AsyncDashboardConfig
 class TestLaunchDelivery(TransactionTestCase):
     """Use the real ORM broker and run q2 worker and monitor in a child process."""
 
+    def test_running_lease_can_outlive_delivery_deadline(self):
+        """The envelope limits admission while the current attempt can keep renewing."""
+        from task_coordinator.reservations import Reservations
+
+        reservations = Reservations(CoordinatorAsyncManager())
+        task_key = uuid.uuid4().hex
+        execution = uuid.uuid4().hex
+        expiry = 100 + 2 * reservations.ttl
+        with patch("task_coordinator.reservations.time", return_value=100) as clock:
+            reservations.prepare(task_key, execution, envelope_deadline=expiry)
+            clock.return_value += reservations.ttl / 2
+            status, attempt = reservations.claim(task_key, execution, True, 2, envelope_deadline=expiry)
+            self.assertEqual(status, "claimed", "A delivery inside the first claim window should run")
+            for _ in range(4):
+                clock.return_value += reservations.ttl / 2
+                self.assertTrue(reservations.renew(task_key, attempt), "A live lease can renew past envelope expiry")
+            self.assertGreater(clock.return_value, expiry)
+            duplicate = reservations.claim(task_key, execution, True, 2, envelope_deadline=expiry)
+            self.assertEqual(duplicate, ("suppressed", None), "An expired duplicate cannot take the live attempt")
+            self.assertTrue(reservations.owns(task_key, attempt), "The current attempt still owns its lease")
+            reservations.stop(task_key, attempt, retryable=True, max_attempts=2)
+            reservations.allow_retry(task_key, attempt)
+            status, new_attempt = reservations.claim(task_key, execution, True, 2, envelope_deadline=expiry)
+            self.assertIsNone(new_attempt, "An expired envelope cannot admit a retry")
+
     def test_reconciliation_distinguishes_ended_attempt_from_unclaimed_expiry(self):
         """An elapsed deadline cannot erase a successful claim."""
         from django_q.brokers.orm import ORM
@@ -50,7 +75,10 @@ class TestLaunchDelivery(TransactionTestCase):
             )
             identity = manager.get_task_identity(task_key)
             if started:
-                status, attempt = reservations.claim(task_key, identity.execution.id, False, 0)
+                status, attempt = reservations.claim(
+                    task_key, identity.execution.id, False, 0,
+                    envelope_deadline=identity.execution.locator["claim_deadline"],
+                )
                 self.assertEqual(status, "claimed", "The worker must acquire an attempt before reporting its end")
                 self.assertEqual(reservations.stop(task_key, attempt, retryable=False), (True, False))
             key = reservations._task_key(task_key)

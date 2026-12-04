@@ -41,6 +41,10 @@ Conflict reads now leave the record unchanged. The queue expiry and delivery adm
 
 In dev Compose, `./runtests --pytest --suite coordinator packages/django-task-coordinator/tests/coordinator_tests/test_launch_delivery.py` passed all seven tests with no skips. This selection used the coordinator test settings, file-based coordination cache, and ORM broker.
 
+The managed q2 identity now carries an absolute claim deadline. The reservation verifies that deadline before first claim or retry. A controlled clock test renews a running lease past the envelope deadline and verifies that another delivery cannot claim. The full coordinator suite passed 162 tests with no skips in dev Compose through `./runtests --pytest --suite coordinator`.
+
+The separate PowerCRUD selection, `PYTEST_ADDOPTS="--no-cov -rs --tb=short" ./runtests --pytest --suite powercrud src/tests/test_c5_bulk_reservations.py`, passed eight tests with no skips in dev Compose. The Redis and PostgreSQL DatabaseCache renewal race now checks that the first read can observe the expired snapshot and that a fresh read sees the committed renewal.
+
 ### Phase F3 — Verify q2 duplicate and final delivery
 
 - Pair operator receipt recovery with cache-capacity guidance and validation. Record operator recovery counts and cache configuration for each run, including the case where DatabaseCache culling removes execution identity.

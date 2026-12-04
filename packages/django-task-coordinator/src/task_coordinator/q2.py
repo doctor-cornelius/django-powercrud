@@ -159,6 +159,8 @@ def _prepare_delivery(binding, task, task_kwargs):
     from .state import put_identity
 
     config = CoordinatorConfig.from_snapshot(identity.coordination)
+    if binding.before_delivery is not None:
+        locator["claim_deadline"] = time.time() + 2 * config.conflict_ttl
     put_identity(config, identity, require_new=binding.before_delivery is not None)
     binding.identity = identity
     task["_coordinator_identity"] = identity.to_mapping()
@@ -240,6 +242,7 @@ def _execute_reserved(*args, **kwargs):
     locator = identity.execution.locator
     status, attempt = reservations.claim(
         identity.task_key, identity.execution.id, locator.get("retry_enabled"), locator.get("max_attempts", 0),
+        envelope_deadline=locator.get("claim_deadline"),
     )
     if status == "suppressed":
         if get_terminal_record(manager.get_coordination_config(), identity) is not None:

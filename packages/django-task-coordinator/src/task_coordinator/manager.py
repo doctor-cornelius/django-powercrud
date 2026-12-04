@@ -578,7 +578,10 @@ class TaskCoordinator:
             """Publish initial launch state before q2 can deliver the task."""
             nonlocal prepared_identity
             reservations = Reservations(self)
-            reservations.prepare(task_name, identity.execution.id)
+            reservations.prepare(
+                task_name, identity.execution.id,
+                envelope_deadline=identity.execution.locator.get("claim_deadline"),
+            )
             try:
                 if conflict_ids and not self.add_conflict_ids(task_name, conflict_ids):
                     raise SubmissionRejected(
