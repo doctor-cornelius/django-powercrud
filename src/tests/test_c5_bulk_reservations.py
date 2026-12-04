@@ -513,7 +513,7 @@ def test_force_close_and_terminal_admission_are_ordered_on_supported_backends(
             with connection.cursor() as cursor:
                 cursor.execute(f"DROP TABLE IF EXISTS {connection.ops.quote_name(cache_table)}")
 
-def _exercise_routed_write(path, app_name, results, *, rollback=False):
+def _exercise_routed_write(path, app_name, results, *, rollback=False, sync_view=False):
     """Exercise the optional app on a separate configured Django database."""
     import django
     from django.conf import settings
@@ -531,6 +531,10 @@ def _exercise_routed_write(path, app_name, results, *, rollback=False):
         def db_for_write(self, model, **hints):
             """Select the non-default alias regardless of the default database."""
             return "protected_writes"
+
+        def db_for_read(self, model, **hints):
+            """Route the view's response rendering to the isolated test database."""
+            return "protected_writes" if sync_view else None
 
     connections.databases["protected_writes"] = {
         **connections.databases["default"],
@@ -558,6 +562,9 @@ def _exercise_routed_write(path, app_name, results, *, rollback=False):
 
             with connections[alias].schema_editor() as editor:
                 editor.create_model(RoutedRecord)
+            if sync_view:
+                _exercise_sync_bulk_views(RoutedRecord, alias, results)
+                return
             RoutedRecord.objects.using(alias).bulk_create([RoutedRecord(name="First"), RoutedRecord(name="Second")])
             queryset = RoutedRecord.objects.order_by("pk")
             effects = []
@@ -611,6 +618,68 @@ def _exercise_routed_write(path, app_name, results, *, rollback=False):
         genre.refresh_from_db(using=alias)
         results.put((genre.name, WriteGuard.objects.using(alias).get().attempt == attempt))
         connections[alias].close()
+
+
+def _exercise_sync_bulk_views(model, alias, results):
+    """Exercise normal synchronous update and delete responses on the routed alias."""
+    from django.db import connections
+    from django.test import RequestFactory
+    from tests.test_bulk_view_mixin import DummyResponse, HarnessView
+
+    class RoutedView(HarnessView):
+        """Use the test model and built-in persistence."""
+
+        bulk_fields = ["name"]
+
+    RoutedView.model = model
+    outcomes = []
+    for delete, fail in ((False, True), (True, True), (False, False), (True, False)):
+        model.objects.using(alias).all().delete()
+        rows = model.objects.using(alias).bulk_create([model(name="First"), model(name="Second")])
+        data = {"bulk_submit": "1", "selected_ids[]": [row.pk for row in rows]}
+        data.update({"delete_selected": "1"} if delete else {"fields_to_update": ["name"], "name": "Changed"})
+        request = RequestFactory().post("/", data)
+        request.session = {}
+        request.htmx = SimpleNamespace(target=None)
+        request._dont_enforce_csrf_checks = True
+        view = RoutedView(request)
+        method = "delete" if delete else "save"
+        original = getattr(model, method)
+        observed = []
+        before_failure = []
+
+        def write(instance, *args, **kwargs):
+            """Observe one successful statement before failing the next."""
+            if fail and observed:
+                before_failure.extend(model.objects.using(alias).values_list("name", flat=True))
+                raise ValueError("Injected failure after the first routed write")
+            result = original(instance, *args, **kwargs)
+            observed.append(kwargs.get("using"))
+            return result
+
+        def render(request, template_name, context):
+            """Expose the normal view error context without template fixtures."""
+            return DummyResponse(template_name, context)
+
+        def forbid_default_write(execute, sql, params, many, context):
+            """Detect a write on the default connection."""
+            assert not sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")), sql
+            return execute(sql, params, many, context)
+
+        with (
+            connections["default"].execute_wrapper(forbid_default_write),
+            patch.object(model, method, write),
+            patch("powercrud.mixins.bulk_mixin.view_mixin.render", render),
+        ):
+            response = view.bulk_edit(request)
+        connections[alias].close()
+        names = list(model.objects.using(alias).order_by("pk").values_list("name", flat=True))
+        if fail and delete:
+            assert len(before_failure) == 1, "One deletion must be visible before the second fails"
+        elif fail:
+            assert before_failure.count("Changed") == 1, "One update must be visible before the second fails"
+        outcomes.append((observed, "formError" in response.get("HX-Trigger", ""), names))
+    results.put(outcomes)
 
 
 @pytest.mark.django_db(transaction=True)
@@ -994,6 +1063,32 @@ def test_unguarded_bulk_operations_roll_back_on_the_write_alias(tmp_path):
         assert effects == ["rolled_back", "rolled_back", "committed", "committed", "committed"], (
             "Each routed operation must record its actual transaction outcome"
         )
+    finally:
+        child.join(timeout=2)
+        if child.is_alive():
+            child.terminate()
+            child.join(timeout=2)
+
+
+def test_synchronous_bulk_views_use_the_routed_write_transaction(tmp_path):
+    """The ordinary view must roll back a successful first statement on failure."""
+    from powercrud.async_write_protection import APP_NAME
+
+    context = get_context("spawn")
+    results = context.Queue()
+    child = context.Process(
+        target=_exercise_routed_write, args=(str(tmp_path / "sync.sqlite3"), APP_NAME, results),
+        kwargs={"rollback": True, "sync_view": True},
+    )
+    child.start()
+    try:
+        routed = "protected_writes"
+        assert results.get(timeout=15) == [
+            ([routed], True, ["First", "Second"]),
+            ([routed], True, ["First", "Second"]),
+            ([routed, routed], False, ["Changed", "Changed"]),
+            ([routed, routed], False, []),
+        ], "Both synchronous views must roll back failures and commit successful writes on the routed alias"
     finally:
         child.join(timeout=2)
         if child.is_alive():
