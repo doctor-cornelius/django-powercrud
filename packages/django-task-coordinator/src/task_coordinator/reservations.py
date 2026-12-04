@@ -454,27 +454,40 @@ class Reservations:
         owner = self.store.get(self.resource_key(model, pk))
         return owner[0] if owner is not None and self._owner_live(owner) else None
 
-    def claim(self, task, execution, retry, max_attempts, *, envelope_deadline=None):
-        """Claim one current attempt before the q2 callable can run."""
+    def claim(self, task, execution, retry, max_attempts, *, envelope_deadline=None, classify_delivery=False):
+        """Classify and claim using the same revision of the reservation."""
         attempt = uuid4().hex
 
         def claim(job):
-            if not job or job["execution"] != execution or job["state"] in {"closed", "rejected", "terminal"}:
-                return job, ("suppressed", None)
-            if job.get("envelope_deadline") != envelope_deadline:
-                return job, ("suppressed", None)
-            now = time()
+            """Decide against the current revision before changing admission."""
+            if not job or job["execution"] != execution:
+                return job, ("recovery" if classify_delivery else "suppressed", None)
             if job["state"] == "running" and self._live(job):
                 return job, ("suppressed", None)
+            if (
+                job.get("envelope_deadline") != envelope_deadline
+                or classify_delivery and (
+                    type(envelope_deadline) not in (float, int)
+                    or not 0 < envelope_deadline < float("inf")
+                )
+            ):
+                return job, ("recovery" if classify_delivery else "suppressed", None)
+            if job["state"] == "running":
+                return job, ("expired_running", None)
+            if job["state"] in {"closed", "rejected", "terminal"}:
+                if classify_delivery and (safely_ended(job) or unclaimed(job)):
+                    return job, ("receipt_safe", None)
+                return job, ("suppressed", None)
+            now = time()
             if not self._live(job) or (envelope_deadline is not None and now >= envelope_deadline):
                 disposition = "expired" if unclaimed(job) else "expired_running"
                 if disposition == "expired_running":
                     return job, (disposition, None)
                 return {**job, "state": "rejected"}, (disposition, None)
-            if job["state"] == "running" or (job["state"] == "stopped" and (
+            if job["state"] == "stopped" and (
                 not retry or not job["retryable"] or (max_attempts and job["attempt_count"] >= max_attempts)
                 or job.get("effects", {}).get(job.get("attempt")) == "committed"
-            )):
+            ):
                 return job, ("suppressed", None)
             history = job.get("admitted_attempts", ())
             if not history and job.get("attempt") is not None:
