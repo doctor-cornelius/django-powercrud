@@ -8,10 +8,11 @@
 - ✅ F1 lifecycle contract approved on 2 December 2026. [Lifecycle contract](phase_F/phase_F_lifecycle_contract.md)
 - ✅ F2 and F3 implementation and verification complete. The F2 reviewer cleared the handover blocker.
 - ✅ F4 complete. The external reviewer confirmed both follow-up fixes at `9a36f6ce`. [Phase F plan](phase_F/phase_F_plan.md)
+- ✅ F5 implementation and verification complete. [F5 evidence](phase_F/phase_F_notes.md#f5-verification)
 
 ## Next
 
-- 🔳 Start F5 authorised stop implementation and verification. [Phase F plan](phase_F/phase_F_plan.md#phase-f5--verify-authorised-request-stop)
+- 🔳 External review of F5, then the F6 documentation and storage handoff. [Phase F plan](phase_F/phase_F_plan.md)
 
 ## ✅ Phase A: Define ownership and behavior
 
@@ -67,7 +68,7 @@ Detailed work: [Phase C plan](phase_C/phase_C_plan.md) and [notes](phase_C/phase
 2. ✅ **F2 — Enforce transitions and expiry rules.** Correct expiry after start, make lifecycle reads observational, and verify claim and reconciliation races.
 3. ✅ **F3 — Verify q2 duplicate and final delivery.** Prove live suppression, final acknowledgement and operator recovery through a separate q2 worker.
 4. ✅ **F4 — Approve access and verify transaction boundaries.** Complete external review of task delegation and rollback on the actual write alias.
-5. 🔳 **F5 — Verify authorised Request stop.** Block retries after an accepted stop and prove rollback, commit precedence and safe release on supported bulk writes. [Stop-request acceptance](0_async_hardening-notes.md#stop-request-acceptance)
+5. ✅ **F5 — Verify authorised Request stop.** Block retries after an accepted stop and prove rollback, commit precedence and safe release on supported bulk writes. [Stop-request acceptance](0_async_hardening-notes.md#stop-request-acceptance)
 6. 🔳 **F6 — Document the lifecycle and storage handoff.** Map cache recovery and external obligations, reconcile the specification and diagram with test evidence, and record the Phase G proof requirements.
 
 ## Phase G — Replace authoritative cache storage

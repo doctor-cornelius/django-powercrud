@@ -259,6 +259,55 @@ that owns them.
 - Bind a request to the active execution and attempt. Verify that an accepted stop cannot result in a retry even with retries enabled, and that a stale request aimed at a previous attempt has no effect. Exercise stop before commit, commit winning the race, and an interrupted worker whose outcome is still uncertain. Verify that losing progress data cannot change confirmed status.
 - Show **Stop requested** while the outcome is pending. Show **Stopped** after confirmed rollback, recorded outcome and safe release, and **Completed** when commit wins. Use synchronised automated checks for transaction ordering and run a browser walkthrough of both outcomes in each maintained template pack. Record the saved rows, reservation reuse or retention as applicable, and modal outcomes. [Shared stop acceptance](../0_async_hardening-notes.md#stop-request-acceptance)
 
+#### F5 verification
+
+The stop request uses the manager-bound progress URL and requires a separate
+task-level grant. The reservation update orders stop against first claim and
+retry. The worker stores matching rollback evidence and its cause, and release
+has its own evidence. The PowerCRUD async reference documents the user action.
+
+The automated Chromium selection passed eight tests each under
+`tests.settings` (DaisyUI) and `tests.settings_bootstrap`. The stop scenarios
+use the actual progress endpoint and write transaction. The test supplies the
+queued modal and controls worker timing instead of starting a separate
+cluster. It checks pending status, rollback after stop, commit winning after
+the final checkpoint, and unrelated rollback. It checks the resulting book
+and whether the matching reservation was released in all three cases.
+
+The separate q2 delivery test runs the signed bulk update through the real ORM
+broker, worker and monitor in the test process. It accepts stop after a save
+inside the transaction, then verifies the original row, **Stopped**, released
+ownership and receipt acknowledgement with retries configured.
+
+Commands ran sequentially in dev Compose:
+
+```bash
+./runproj exec --command 'PYTEST_ADDOPTS="--no-cov -rs --tb=short" ./runtests --pytest --suite coordinator'
+./runproj exec --command 'PYTEST_ADDOPTS="--no-cov -rs --tb=short" ./runtests --pytest --suite powercrud'
+./runproj exec --command 'PYTEST_ADDOPTS="--no-cov -rs --tb=short" ./runtests --pytest src/tests/test_c5_bulk_reservations.py::test_bulk_retry_requires_transaction_evidence'
+./runproj exec --command 'PYTEST_ADDOPTS="--no-cov -rs --tb=short -x" ./runtests --playwright src/tests/playwright/test_async_progress.py'
+./runproj exec --command 'DJANGO_SETTINGS_MODULE=tests.settings_bootstrap PYTEST_ADDOPTS="--no-cov -rs --tb=short -x" ./runtests --playwright src/tests/playwright/test_async_progress.py'
+```
+
+The coordinator passed 185 tests with no skips. Both conditional admission
+races assert the compatible result pairs. The worker-loss test advances the
+lease and reconciliation deadlines, confirms unknown effects and checks that
+the original reservation stays held and retry stays closed. In the F3
+identity-only cluster test the replacement did not invoke its callable on one run with
+a five-second claim window. The log timestamps straddled that window at
+startup. Giving that case a 30-second window kept startup timing out of its
+identity assertions, and the coordinator rerun passed.
+
+PowerCRUD passed 1,246 server tests across the main (1,209), minimal (5)
+and Bootstrap (32) selections. The main selection deselected 118 items and
+skipped 24 Bootstrap-only cases. The minimal settings skipped two cases that
+require missing or blocked optional dependencies. The focused ORM delivery
+selection passed all three transaction cases.
+
+Implementation commits are `8d4eea55` (coordinator) and `9dfebf2e`
+(PowerCRUD and its stable documentation). The F5 review range starts at
+`2922870a`.
+
 ### Phase F6 — Document the lifecycle and storage handoff
 
 - Map the acquisition journal, registry, release checks, retirement and cleanup flags to the properties they protect. Keep exact ownership protection when the mechanism changes. Track result publication and external cleanup as separate failure and retry obligations. Preserve the existing completion hook's at-most-one callback-attempt contract unless retry and idempotency semantics are agreed explicitly.

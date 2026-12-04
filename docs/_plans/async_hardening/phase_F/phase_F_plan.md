@@ -6,11 +6,12 @@
 - ✅ F2 implementation and verification complete. The reviewer cleared the single-record handover blocker at `0d7c7ada`. [F2 review follow-up](phase_F_notes.md#external-review-follow-up)
 - ✅ F3 implementation and verification complete. [F3 evidence](phase_F_notes.md#phase-f3--verify-q2-duplicate-and-final-delivery)
 - ✅ F4 complete. The external reviewer confirmed both follow-up fixes at `9a36f6ce`. [F4 review follow-up](phase_F_notes.md#f4-review-follow-up)
-- 🔳 F5–F6 implementation and verification pending. [Phase F notes](phase_F_notes.md)
+- ✅ F5 implementation and verification complete. [F5 evidence](phase_F_notes.md#f5-verification)
+- 🔳 F6 pending.
 
 ## Next
 
-- 🔳 Start F5 authorised stop implementation and verification.
+- 🔳 External review of F5, then the F6 documentation and storage handoff.
 
 ## ✅ Phase F1 — Agree the lifecycle contract
 
@@ -35,11 +36,11 @@
 3. ✅ Record the trusted task subject and document per-action delegation.
 4. ✅ Obtain external confirmation that both review findings are resolved.
 
-## Phase F5 — Verify authorised Request stop
+## ✅ Phase F5 — Verify authorised Request stop
 
-1. 🔳 Implement store-independent stop acceptance, target matching, commit precedence, retry blocking and reported status. Verify these decisions with reusable lifecycle tests and verify the cache adapter's conditional updates separately.
-2. 🔳 Verify attempt-scoped stop, retry suppression and safe release. Distinguish stop-caused rollback from unrelated failure and preserve commit precedence and uncertainty.
-3. 🔳 Verify queued cancellation and the first-claim race. In DaisyUI and Bootstrap verify stop, including a pending request that resolves to **Completed** when commit wins. Cover authorised progress and POST handling and denial cases in the PowerCRUD suite.
+1. ✅ Implement store-independent stop acceptance, target matching, commit precedence, retry blocking and reported status. Verify these decisions with reusable lifecycle tests and verify the cache adapter's conditional updates separately.
+2. ✅ Verify attempt-scoped stop, retry suppression and safe release. Distinguish stop-caused rollback from unrelated failure and preserve commit precedence and uncertainty.
+3. ✅ Verify queued cancellation and the first-claim race. In DaisyUI and Bootstrap verify stop, including a pending request that resolves to **Completed** when commit wins. Cover authorised progress and POST handling and denial cases in the PowerCRUD suite.
 
 ## Phase F6 — Document the lifecycle and storage handoff
 
