@@ -570,7 +570,10 @@ def _exercise_routed_write(path, app_name, results, *, rollback=False, sync_view
             effects = []
             lease = SimpleNamespace(
                 attempt=uuid4().hex, check=lambda **kwargs: None,
-                reservations=SimpleNamespace(record_effects=lambda *args: effects.append(args[-1])),
+                reservations=SimpleNamespace(
+                    record_effects=lambda *args, **kwargs: effects.append(args[-1]),
+                    stop_requested=lambda *args: False,
+                ),
             )
 
             def fail_after_first(current, total):
@@ -865,8 +868,8 @@ def test_guarded_handover_orders_two_powercrud_workers(settings, monkeypatch, cl
 
 
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize("rollback", [False, True])
-def test_bulk_retry_requires_transaction_evidence(monkeypatch, rollback):
+@pytest.mark.parametrize("outcome", ["commit", "rollback", "stop"])
+def test_bulk_retry_requires_transaction_evidence(monkeypatch, outcome):
     """Retry a proved rollback and preserve completion after a reporting error."""
     from django_q.brokers.orm import ORM
     from django_q.models import OrmQ
@@ -880,10 +883,11 @@ def test_bulk_retry_requires_transaction_evidence(monkeypatch, rollback):
     update_progress = AsyncManager.update_progress
     save = Genre.save
     writes = []
+    manager = AsyncManager()
 
     def report(self, task_name, progress_data):
         """Fail after the worker's protected transaction has returned."""
-        if not rollback and progress_data.startswith("completed update"):
+        if outcome == "commit" and progress_data.startswith("completed update"):
             raise RuntimeError("Injected post-commit reporting failure")
         return update_progress(self, task_name, progress_data)
 
@@ -892,12 +896,17 @@ def test_bulk_retry_requires_transaction_evidence(monkeypatch, rollback):
         save(self, *args, **kwargs)
         if self.name == "Committed":
             writes.append(self.pk)
-            if rollback and len(writes) == 1:
+            if outcome == "rollback" and len(writes) == 1:
                 raise RuntimeError("Injected rollback after writing")
+            if outcome == "stop":
+                target = manager.get_task_observation(task_key)["stop_target"]
+                identity = manager.get_task_identity(task_key)
+                assert manager.request_task_stop(identity, target["execution"], target["attempt"]) == "accepted", (
+                    "Accept the matching stop while the real q2 worker has uncommitted writes"
+                )
 
     monkeypatch.setattr(AsyncManager, "update_progress", report)
     monkeypatch.setattr(Genre, "save", save_then_check)
-    manager = AsyncManager()
     broker = ORM()
     broker.list_key = uuid4().hex
     genre = Genre.objects.create(name="Before")
@@ -918,11 +927,19 @@ def test_bulk_retry_requires_transaction_evidence(monkeypatch, rollback):
             "powercrud.tasks.bulk_update_task", "sample.Genre", [genre.pk], None, ["name"], ["name"],
             [{"field": "name", "value": "Committed", "info": {"is_m2m": False}}],
             conflict_ids={"sample.genre": {genre.pk}}, broker=broker, sync=False,
-            ack_failure=False, safe_replay=not rollback,
+            ack_failure=False, safe_replay=outcome == "commit",
         )
         receipt, package = broker.dequeue()[0]
         deliver(receipt, package)
-        if rollback:
+        if outcome == "stop":
+            genre.refresh_from_db()
+            assert genre.name == "Before", "The real worker must roll back its write"
+            manager.remove_progress_key(task_key)
+            assert manager.get_task_observation(task_key)["lifecycle_status"] == "stopped", "Report a safely released stop"
+            assert not manager.check_conflict({"sample.genre": [genre.pk]}), "Release the stopped worker's resource"
+            assert not OrmQ.objects.filter(pk=receipt).exists(), "Accepted stop must prevent a retry"
+            return
+        if outcome == "rollback":
             genre.refresh_from_db()
             assert genre.name == "Before", "The first attempt must actually roll back the write"
             assert OrmQ.objects.filter(pk=receipt).exists(), "Confirmed rollback permits another delivery"
@@ -932,9 +949,9 @@ def test_bulk_retry_requires_transaction_evidence(monkeypatch, rollback):
         assert genre.name == "Committed", "The reporting failure must preserve the committed changes"
         observation = manager.get_task_observation(task_key)
         assert observation["status"] == "success", "A confirmed commit must report completion"
-        if not rollback:
+        if outcome == "commit":
             assert "Injected post-commit reporting failure" in str(observation["details"]), "Keep the reporting error visible"
-        assert len(writes) == (2 if rollback else 1), "Only the rolled back attempt may be repeated"
+        assert len(writes) == (2 if outcome == "rollback" else 1), "Only the rolled back attempt may be repeated"
         assert not OrmQ.objects.filter(pk=receipt).exists(), "The committed attempt must not be retried"
     finally:
         broker.purge_queue()

@@ -4,8 +4,8 @@ from django.db import models, router, transaction
 from django.core.exceptions import ValidationError, ObjectDoesNotExist
 
 from powercrud.logging import get_logger
-from powercrud.async_context import check_task_ownership, get_current_task
-from powercrud.async_write_protection import bulk_write_transaction
+from powercrud.async_context import get_current_task
+from powercrud.async_write_protection import bulk_write_transaction, check_write_checkpoint
 from powercrud.bulk_persistence import (
     BulkUpdateExecutionContext,
     resolve_bulk_update_persistence_backend,
@@ -325,7 +325,7 @@ class OperationMixin:
             with write_transaction:
                 for obj in queryset:
                     try:
-                        check_task_ownership()
+                        check_write_checkpoint()
                         obj.delete(using=alias)
                         deleted_count += 1
                         current += 1
@@ -451,7 +451,7 @@ class OperationMixin:
             )
             with write_transaction:
                 for update in updates_to_apply:
-                    check_task_ownership()
+                    check_write_checkpoint()
                     obj = update["object"]
                     changes = update["changes"]
 

@@ -90,7 +90,8 @@ same rule.
 Built-in bulk tasks carry a trusted `subject` with the Django model label and
 operation. For example, this policy grants authenticated superusers progress
 access and lets other users watch or request a stop based on model permissions.
-The stop endpoint must check the stop grant separately.
+The progress endpoint checks the stop grant separately when it receives a
+CSRF-protected POST with `action=request_stop`.
 
 ```python
 from powercrud.async_manager import AsyncManager
@@ -212,6 +213,23 @@ manager.validate_async_system()    # cache + qcluster
 ## Progress & HTMX endpoint
 
 The polling endpoint uses `AsyncManager.as_view()` (exposed via `AsyncManager.get_url()` or the namespaced `get_urlpatterns()`). Responses include `status`, `terminal`, `reason`, and bounded `outcome` details. Missing or uncertain evidence reports `unknown`; it is not interpreted as success. The built-in modal and dashboard views poll once per second and stop after 30 seconds of continuous uncertainty, offering a manual refresh. A terminal observation or exhausted viewing budget returns HTTP 286.
+
+### Requesting a stop
+
+The bulk modal offers **Request stop** for supported built-in updates and
+deletes when the current user has permission. The request targets the
+execution and attempt from the latest poll. A queued request targets the
+execution before first claim. If first claim or a retry wins, the modal
+refreshes the target and the user can make a new request.
+
+An accepted request prevents further attempts. The modal reports **Cancelled**
+when the request wins before first claim. For running work it keeps polling
+while **Stop requested** is visible, including when effects remain uncertain.
+It reports **Stopped** after the request causes a confirmed rollback and the
+matching reservations have been safely released. If commit wins, the result
+is **Completed**. An unrelated rollback error remains **Failed**. The
+cooperative rollback applies to writes covered by the managed transaction on
+the write database.
 
 ```json
 {

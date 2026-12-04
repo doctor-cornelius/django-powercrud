@@ -38,7 +38,7 @@ class AsyncManagerTestMixin:
         self.async_manager = AsyncManager()
         self.async_manager.cache.clear()
 
-    def _retain_identity(self, task_name, execution_id):
+    def _retain_identity(self, task_name, execution_id, **locator):
         """Retain a task-to-q2 reference for polling and cleanup contracts."""
         identity = TaskIdentity(
             task_name,
@@ -48,7 +48,7 @@ class AsyncManagerTestMixin:
                 "q2",
                 execution_id,
                 {"cached": False, "result_cache": "default", "options": {"ack_failure": True},
-                 "requester": [self.user._meta.label_lower, str(self.user.pk)]},
+                 "requester": [self.user._meta.label_lower, str(self.user.pk)], **locator},
             ),
         )
         self.async_manager.put_task_identity(identity)
@@ -238,6 +238,66 @@ class TestProgressPolling(AsyncManagerTestMixin, TestCase):
         self.assertEqual(client.get(url, {"task_name": self.task_name}).status_code, 200)
         self.assertEqual(client.post(url, {"task_name": self.task_name}).status_code, 403)
         self.assertEqual(self.client.put(url).status_code, 405)
+
+    def test_stop_post_cancels_only_for_an_authorised_request_with_csrf(self):
+        """A polling grant and a missing CSRF token both leave admission open."""
+        from django.middleware.csrf import get_token
+        from django.urls import reverse
+        from task_coordinator.reservations import Reservations
+
+        identity = self._retain_identity(
+            self.task_name, "queued", lease_managed=True,
+            supports_rollback_evidence=True, subject={"operation": "update"},
+        )
+        reservations = Reservations(self.async_manager)
+        reservations.prepare(self.task_name, identity.execution.id)
+        url = reverse("powercrud:async_progress")
+        client = Client(enforce_csrf_checks=True)
+        client.force_login(self.user)
+        post = {"action": "request_stop", "task_name": self.task_name, "execution": "queued", "attempt": ""}
+        self.assertEqual(client.post(url, post).status_code, 403)
+        request = RequestFactory().get(url)
+        post["csrfmiddlewaretoken"] = get_token(request)
+        client.cookies["csrftoken"] = request.META["CSRF_COOKIE"]
+        client.force_login(get_user_model().objects.create_user(username="poll-only"))
+        with patch.object(AsyncManager, "grant_async_task_access", side_effect=lambda r, i, a: a == "view_progress"):
+            self.assertEqual(client.post(url, post).status_code, 404)
+        client.force_login(self.user)
+        response = client.post(url, post)
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["lifecycle_status"], "cancelled")
+        self.assertEqual(reservations.claim(self.task_name, "queued", False, 0), ("suppressed", None))
+
+    def test_stop_only_delegate_receives_status_without_progress_details(self):
+        """A stop grant can cancel the task while its progress remains private."""
+        from task_coordinator.reservations import Reservations
+
+        self._retain_identity(
+            self.task_name, "queued", lease_managed=True,
+            supports_rollback_evidence=True, subject={"operation": "delete"},
+        )
+        Reservations(self.async_manager).prepare(self.task_name, "queued")
+        delegate = get_user_model().objects.create_user(username="stop-only")
+        request = AuthenticatedFactory(delegate).post("/progress/", {
+            "action": "request_stop", "task_name": self.task_name, "execution": "queued", "attempt": "",
+        })
+        with patch.object(AsyncManager, "grant_async_task_access", side_effect=lambda r, i, a: a == "request_stop"):
+            response = AsyncManager.as_view()(request)
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(json.loads(response.content), {"lifecycle_status": "cancelled", "stop_disposition": "accepted"})
+
+    def test_stop_cannot_act_on_a_reservation_replaced_after_identity_lookup(self):
+        """Authorising a task's prior identity cannot grant access to its replacement."""
+        from task_coordinator.reservations import Reservations
+
+        identity = self._retain_identity(
+            self.task_name, "old", lease_managed=True,
+            supports_rollback_evidence=True, subject={"operation": "update"},
+        )
+        reservations = Reservations(self.async_manager)
+        reservations.prepare(self.task_name, "replacement")
+        self.assertEqual(self.async_manager.request_task_stop(identity, "replacement", None), "stale")
+        self.assertEqual(reservations.claim(self.task_name, "replacement", False, 0)[0], "claimed")
 
     def test_delegation_and_approved_details(self):
         """Grant access independently for each action and filter raw worker output."""

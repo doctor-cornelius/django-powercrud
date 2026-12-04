@@ -216,6 +216,140 @@ def test_bulk_success_stays_visible_until_dismissed(page, books_url, sample_book
     expect(modal).to_be_hidden()
 
 
+@pytest.mark.parametrize("outcome", ["rollback", "commit", "failure"])
+def test_request_stop_reports_the_transaction_result(page, books_url, sample_books, client, outcome):
+    """Use the actual modal, stop endpoint, reservation and database transaction."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from uuid import uuid4
+
+    from django.conf import settings
+    from django.contrib.auth import get_user_model
+    from django.db import DEFAULT_DB_ALIAS, connections
+    from django.middleware.csrf import get_token
+    from django.test import RequestFactory
+
+    from powercrud.async_manager import AsyncManager
+    from powercrud.async_progress import requester
+    from task_coordinator.context import get_current_task, task_context
+    from task_coordinator.reservations import Reservations
+    from task_coordinator.types import BusinessOutcome, Completion, ExecutionRef, TaskIdentity
+    from task_coordinator.write_protection import StopRequested, bulk_write_transaction
+
+    manager = AsyncManager()
+    config = manager.get_coordination_config()
+    reservations = Reservations(manager)
+    commit_wins = outcome == "commit"
+    task = uuid4().hex
+    user = get_user_model().objects.get(pk=client.session["_auth_user_id"])
+    execution = ExecutionRef(id=uuid4().hex, locator={
+        "requester": requester(user), "lease_managed": True,
+        "supports_rollback_evidence": True, "subject": {"operation": "update"},
+    })
+    identity = TaskIdentity(task, manager.get_manager_spec(), config.to_snapshot(), execution)
+    model = type(sample_books[0])
+    resource = model._meta.label_lower
+    pk = sample_books[0].pk
+    ready, resume = Event(), Event()
+
+    def wait_for_post():
+        """Hold the transaction until the browser has accepted the stop."""
+        ready.set()
+        assert resume.wait(15), "Browser did not request stop before the transaction deadline"
+
+    def write():
+        """Run the real transaction wrapper with a controlled before-commit pause."""
+        connection = connections[DEFAULT_DB_ALIAS]
+        commit = connection.commit
+
+        def commit_after_post():
+            """Pause after the wrapper's final checkpoint and before database commit."""
+            wait_for_post()
+            commit()
+
+        success = True
+        result = None
+        failure = RuntimeError("Unrelated write failure")
+        try:
+            with task_context(task, coordination_config=config):
+                get_current_task().lease = lease
+                with patch.object(connection, "commit", side_effect=commit_after_post if commit_wins else commit):
+                    with bulk_write_transaction(model, [pk], using=DEFAULT_DB_ALIAS):
+                        model.objects.filter(pk=pk).update(bestseller=True)
+                        if not commit_wins:
+                            wait_for_post()
+                        if outcome == "failure":
+                            raise failure
+        except StopRequested:
+            success = False
+        except RuntimeError as error:
+            if error is not failure:
+                raise
+            success = False
+            result = BusinessOutcome("failed", errors=[str(error)])
+        finally:
+            connection.close()
+        reservations.stop(task, attempt, retryable=not success)
+        manager.complete(Completion(task, execution, success, result, finality=True, attempt=attempt))
+
+    endpoint = reverse("powercrud:async_progress")
+    request = RequestFactory().get(books_url)
+    get_token(request)
+    location = urlparse(books_url)
+    page.context.add_cookies([{
+        "name": settings.CSRF_COOKIE_NAME, "value": request.META["CSRF_COOKIE"],
+        "url": f"{location.scheme}://{location.netloc}/",
+    }])
+    pack = get_configured_template_pack()
+    queued = render_to_string(
+        f"{pack.template_namespace}/partial/bulk_outcomes.html",
+        {"bulk_outcome": "queued", "task_name": task, "progress_url": endpoint},
+        request=request,
+    )
+
+    def bulk_form(route):
+        """Insert the real queued template for the controlled worker."""
+        if route.request.method == "POST":
+            route.fulfill(body=queued, content_type="text/html")
+        else:
+            route.continue_()
+
+    page.route("**/bulk-edit/", bulk_form)
+    page.goto(books_url)
+    page.locator("input.row-select-checkbox").first.click()
+    page.get_by_role("link", name="Bulk Edit", exact=False).click()
+    modal = page.locator("#powercrudBaseModal")
+    modal.locator("input.field-toggle[value='bestseller']").check()
+    modal.locator("select[name='bestseller']").select_option("true")
+    manager.put_task_identity(identity)
+    reservations.prepare(task, execution.id)
+    assert reservations.add(task, {resource: {pk}}), "Reserve the sample book before claiming"
+    _, attempt = reservations.claim(task, execution.id, True, 0)
+    lease = SimpleNamespace(attempt=attempt, reservations=reservations, check=lambda **kwargs: None)
+    modal.get_by_role("button", name="Apply Changes").click()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        work = pool.submit(write)
+        try:
+            assert ready.wait(8), "Worker must reach the selected transaction checkpoint"
+            with page.expect_response(lambda response: endpoint in response.url and response.request.method == "POST") as post:
+                modal.get_by_role("button", name="Request stop").click()
+            assert post.value.status == 200, "The real stop endpoint must accept the browser POST"
+            expect(modal.get_by_text("Stop requested", exact=True)).to_be_visible()
+        finally:
+            resume.set()
+        work.result(timeout=10)
+    heading = {"rollback": "Stopped", "commit": "Bulk Operation Completed", "failure": "Bulk Operation Failed"}
+    expect(modal.get_by_role("heading", name=heading[outcome])).to_be_visible()
+    assert model.objects.get(pk=pk).bestseller == commit_wins, "Saved rows must match the reported operation"
+    assert reservations.owner(resource, pk) is None, "Both outcomes must release the matching reservation"
+    assert reservations.claim(task, execution.id, True, 0) == ("suppressed", None), "Stop must block retries"
+    if outcome == "failure":
+        observation = manager.get_task_observation(task)
+        assert observation["details"]["errors"] == ["Unrelated write failure"], "Keep the failure evidence"
+
+
 def test_bulk_delete_recovers_disappearing_dashboard_page(page, async_task_records_url):
     """Refresh the dashboard after a cross-page deletion removes the current page."""
     records = AsyncTaskRecord.objects.bulk_create(

@@ -8,9 +8,13 @@ if coordinator_available:
     from task_coordinator.write_protection import (
         APP_NAME,
         bulk_write_transaction,
+        check_write_checkpoint,
         validate_write_protection,
     )
 else:
+    def check_write_checkpoint():
+        """Allow synchronous writes without an installed coordinator."""
+
     def bulk_write_transaction(model, ids, *, using):
         """Wrap ordinary synchronous CRUD in its application transaction."""
         return transaction.atomic(using=using)

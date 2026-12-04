@@ -1,3 +1,4 @@
+<span hidden data-powercrud-stop-csrf>{% csrf_token %}</span>
 <script>
 (function () {
     if (window.PowerCRUDAsyncProgress) return;
@@ -70,9 +71,61 @@
         return parts.join(' — ') || data.progress || data.message || (data.status === 'success' ? 'Completed successfully.' : 'Task failed.');
     }
 
+    function addStopButton(element, state, data) {
+        if (!data.stop_target || element.dataset.powercrudAsyncProgress !== 'bulk') return;
+        const container = element.closest('[data-powercrud-bulk-outcome="queued"]');
+        const token = container?.nextElementSibling?.querySelector('[name="csrfmiddlewaretoken"]');
+        if (!token) return;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = element.dataset.powercrudPack === 'bootstrap5'
+            ? 'btn btn-outline-danger btn-sm mt-2'
+            : 'btn btn-outline btn-error btn-sm mt-2';
+        button.textContent = 'Request stop';
+        button.addEventListener('click', async function () {
+            state.stopBusy = button.disabled = true;
+            const body = new URLSearchParams({
+                action: 'request_stop',
+                task_name: data.task_name,
+                execution: data.stop_target.execution,
+                attempt: data.stop_target.attempt ?? '',
+                csrfmiddlewaretoken: token.value,
+            });
+            try {
+                const response = await fetch(element.getAttribute('hx-get'), { method: 'POST', body });
+                if (!response.ok) throw new Error('Stop request failed');
+                consume(element, await response.json());
+            } catch (error) {
+                write(element, 'Could not confirm the stop request. Checking task status…');
+            } finally {
+                state.stopBusy = false;
+            }
+        });
+        element.append(button);
+    }
+
     function consume(element, data) {
         const state = stateFor(element);
         if (state.terminal) return;
+        if (state.acceptedStop && data.stop_target) return;
+        if (data.stop_disposition === 'accepted' || data.lifecycle_status === 'stop_requested') {
+            state.acceptedStop = true;
+        }
+        const heading = element.closest('[data-powercrud-bulk-outcome="queued"]')?.querySelector('#async-status-heading');
+        if (data.lifecycle_status === 'stop_requested') {
+            state.unknownSince = null;
+            if (state.timer) window.clearTimeout(state.timer);
+            state.timer = null;
+            write(element, data.outcome_unknown ? 'Stop requested. Outcome unknown.' : 'Stop requested');
+            return;
+        }
+        if (data.lifecycle_status === 'cancelled' || data.lifecycle_status === 'stopped') {
+            state.terminal = true;
+            const label = data.lifecycle_status === 'cancelled' ? 'Cancelled' : 'Stopped';
+            if (heading) heading.textContent = label;
+            write(element, label);
+            return;
+        }
         if (data.reason === 'submission_rejected') {
             state.stopped = true;
             if (state.timer) window.clearTimeout(state.timer);
@@ -85,6 +138,7 @@
                 showUnknown(element, state, data);
             } else {
                 write(element, data.message || data.progress || 'Checking task status…');
+                addStopButton(element, state, data);
             }
             return;
         }
@@ -129,10 +183,12 @@
         if (data.status === 'pending') {
             state.terminal = false;
             write(element, data.message || data.progress || 'Preparing asynchronous job…');
+            addStopButton(element, state, data);
             return;
         }
         write(element, data.progress || data.message || 'In progress…');
         state.terminal = false;
+        addStopButton(element, state, data);
     }
 
     function elapsed(state) {
@@ -147,7 +203,7 @@
 
     document.body.addEventListener('htmx:afterRequest', function (event) {
         const element = event.detail.elt;
-        if (!element || !element.matches('[data-powercrud-async-progress]')) return;
+        if (!element || !element.matches('[data-powercrud-async-progress]') || stateFor(element).stopBusy) return;
         try {
             consume(element, JSON.parse(event.detail.xhr.responseText));
         } catch (error) {

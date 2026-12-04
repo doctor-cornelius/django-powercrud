@@ -42,7 +42,8 @@ def progress_view(*, manager_factory, template_name=None):
             """Prevent shared caches from retaining task responses."""
             return JsonResponse(data, status=status, headers={"Cache-Control": "no-store"})
 
-        task_name = request.GET.get("task_name") or request.POST.get("task_name")
+        stopping = request.method == "POST" and request.POST.get("action") == "request_stop"
+        task_name = request.POST.get("task_name") if stopping else request.GET.get("task_name") or request.POST.get("task_name")
         if not task_name:
             return respond({"error": "task_name required"}, status=400)
         try:
@@ -52,10 +53,24 @@ def progress_view(*, manager_factory, template_name=None):
                 return respond(denied, status=404)
             manager = manager_factory()
             identity = manager.get_task_identity(task_name)
+            disposition = None
+            if stopping:
+                if not can_access_task(manager, request, identity, "request_stop"):
+                    return respond(denied, status=404)
+                execution = request.POST.get("execution")
+                attempt = request.POST.get("attempt")
+                if not execution or attempt is None:
+                    return respond({"error": "Stop target required"}, status=400)
+                disposition = manager.request_task_stop(identity, execution, attempt or None)
             if identity is None:
                 if manager.cache.get(submission_access_key(manager, task_name)) != actor:
                     return respond(denied, status=404)
             elif not can_access_task(manager, request, identity, "view_progress"):
+                if stopping:
+                    observation = manager.get_task_observation(task_name, expected_identity=identity)
+                    if manager.get_task_identity(task_name) != identity:
+                        return respond(denied, status=404)
+                    return respond({"stop_disposition": disposition, "lifecycle_status": observation.get("lifecycle_status")})
                 return respond(denied, status=404)
             observation = manager.get_task_observation(task_name, cache_only=True, expected_identity=identity)
             if manager.get_task_identity(task_name) != identity:
@@ -65,7 +80,8 @@ def progress_view(*, manager_factory, template_name=None):
             except (TypeError, ValueError):
                 unknown_elapsed = 0
             unknown_elapsed = max(0, min(unknown_elapsed, 30_000))
-            unknown_exhausted = observation["status"] == manager.STATUSES.UNKNOWN and unknown_elapsed >= 30_000
+            lifecycle = observation.get("lifecycle_status")
+            unknown_exhausted = lifecycle != "stop_requested" and observation["status"] == manager.STATUSES.UNKNOWN and unknown_elapsed >= 30_000
             submission_rejected = observation["reason"] == "submission_rejected"
             details = observation["details"] or {}
             safe_details = {
@@ -116,6 +132,15 @@ def progress_view(*, manager_factory, template_name=None):
                 "poll_interval": 1000,
                 "polling_stopped": unknown_exhausted or submission_rejected,
             }
+            target = observation.get("stop_target")
+            if target and can_access_task(manager, request, identity, "request_stop"):
+                response["stop_target"] = target
+            if lifecycle:
+                response["lifecycle_status"] = lifecycle
+                response["outcome_unknown"] = observation.get("outcome_unknown", False)
+            if stopping:
+                response["stop_disposition"] = disposition
+                return respond(response)
             if submission_rejected:
                 return respond(response, status=286)
             if unknown_exhausted:
