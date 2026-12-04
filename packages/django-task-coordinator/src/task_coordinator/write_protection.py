@@ -13,6 +13,20 @@ from .exceptions import AsyncConfigurationError
 APP_NAME = "task_coordinator.write_guard"
 
 
+class StopRequested(Exception):
+    """Abort a covered write transaction at a cooperative checkpoint."""
+
+
+def check_write_checkpoint(*, all_resources=False):
+    """Check ownership and cooperative stop before writing or committing."""
+    check_task_ownership(all_resources=all_resources)
+    context = get_current_task()
+    if context and context.coordination_config and context.lease and context.lease.reservations.stop_requested(
+        context.task_name, context.lease.attempt
+    ):
+        raise StopRequested("Stop requested.")
+
+
 def guarded_handover_alias(config):
     """Resolve the live deployment policy for the shared resource key prefix."""
     policies = getattr(settings, "TASK_COORDINATOR_GUARDED_HANDOVER", {})
@@ -74,18 +88,20 @@ def bulk_write_transaction(model, ids, *, using):
     outermost = connection.get_autocommit()
     body_error = None
 
-    def record_effects(effects):
+    def record_effects(effects, *, stopped=False):
         """Record the transaction outcome before worker-side reporting runs."""
         if not context.coordination_config:
             return
         if context.effects != "committed":
             context.effects = effects
-            context.lease.reservations.record_effects(context.task_name, context.lease.attempt, effects)
+            context.lease.reservations.record_effects(
+                context.task_name, context.lease.attempt, effects, stopped=stopped,
+            )
 
     try:
         with transaction.atomic(using=using):
             try:
-                check_task_ownership()
+                check_write_checkpoint()
                 if guard_enabled:
                     def protect(label, resource_ids):
                         """Extend the same transaction to declared descendant resources."""
@@ -102,14 +118,14 @@ def bulk_write_transaction(model, ids, *, using):
                     context.protect_resources = protect
                     protect(model._meta.label_lower, ids() if callable(ids) else ids)
                 yield
-                check_task_ownership(all_resources=True)
+                check_write_checkpoint(all_resources=True)
             except BaseException as exc:
                 body_error = exc
                 raise
             transaction.on_commit(lambda: record_effects("committed"), using=using)
     except BaseException as exc:
         if outermost and exc is body_error and connection.connection is not None and not connection.needs_rollback:
-            record_effects("rolled_back")
+            record_effects("rolled_back", stopped=isinstance(exc, StopRequested))
         raise
     finally:
         context.protect_resources = previous

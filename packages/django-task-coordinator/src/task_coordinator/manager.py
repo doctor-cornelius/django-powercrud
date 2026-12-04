@@ -16,7 +16,7 @@ from django.utils import timezone
 from .config import CoordinatorConfig
 from .cache_operations import ConditionalCache
 from .exceptions import AsyncConfigurationError, AsyncDisabledError, SubmissionRejected, SubmissionUncertain
-from .lifecycle import unclaimed
+from .lifecycle import stop_status, stop_target, unclaimed
 from .q2 import Q2Adapter
 from .reservations import ReservationError, Reservations
 from .reconstruction import current_binding
@@ -773,6 +773,28 @@ class TaskCoordinator:
         """
         return self.get_task_observation(task_name, cache_only=True)["terminal"]
 
+    def request_task_stop(self, identity, execution, attempt):
+        """Request a stop for a retained, supported execution and exact target."""
+        task_key = identity.task_key
+        retained, manager = self.reconstruct_task_manager(task_key)
+        if execution != identity.execution.id or retained != identity or not self._supports_stop(identity):
+            return "stale"
+        reservations = Reservations(manager)
+        disposition = reservations.request_stop(task_key, execution, attempt)
+        if disposition == "accepted":
+            reservations.release_closed(task_key, execution=execution)
+        return disposition
+
+    @staticmethod
+    def _supports_stop(identity):
+        """Use trusted launch metadata to recognise covered PowerCRUD writes."""
+        locator = identity.execution.locator
+        return (
+            locator.get("lease_managed") is True
+            and locator.get("supports_rollback_evidence") is True
+            and (locator.get("subject") or {}).get("operation") in {"update", "delete"}
+        )
+
     def get_task_observation(self, task_key: str, *, cache_only: bool = True, wait_ms: int = 0, expected_identity=...):
         """Return the canonical terminal-first observation for one task."""
         base = {
@@ -811,6 +833,23 @@ class TaskCoordinator:
                 job = None
             if terminal_record is None and job and (admitted := job.get("terminal_completion")):
                 terminal_record = terminal_snapshot(config, identity, admitted)
+            display, uncertain = stop_status(
+                job, terminal_record, ownership_lost=bool(job and reservations.running_lease_expired(job)),
+            ) if self._supports_stop(identity) else (None, False)
+            if self._supports_stop(identity) and not terminal_record:
+                target = stop_target(job)
+                if target is not None:
+                    base["stop_target"] = {"execution": identity.execution.id, **target}
+            if display:
+                base.update(lifecycle_status=display, outcome_unknown=uncertain)
+                if display == "stop_requested":
+                    return base
+                if display in {"cancelled", "stopped"}:
+                    base.update(status=self.STATUSES.FAILED, terminal=True, reason=display)
+                    return base
+                if display == "completed" and (not terminal_record or terminal_record["status"] != self.STATUSES.SUCCESS):
+                    base.update(status=self.STATUSES.SUCCESS, terminal=True, reason="confirmed_commit")
+                    return base
             if terminal_record is not None:
                 base.update({
                     "status": terminal_record["status"],

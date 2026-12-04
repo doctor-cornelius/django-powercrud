@@ -30,7 +30,7 @@ class TestF3ClusterDelivery(TransactionTestCase):
     """Observe real monitor decisions on isolated receipts in dev Compose."""
 
     @contextmanager
-    def isolated_queue(self, cache):
+    def isolated_queue(self, cache, *, conflict_ttl=5):
         """Give one test its own marker files, ORM queue and coordination namespace."""
         with TemporaryDirectory(prefix="f3-q2-") as directory:
             self.directory = Path(directory)
@@ -38,7 +38,7 @@ class TestF3ClusterDelivery(TransactionTestCase):
             self.broker = ORM(list_key=f"f3-{uuid4().hex}")
             self.config = replace(
                 COORDINATOR_CONFIG, cache_name="f3", key_namespace=self.broker.list_key,
-                conflict_ttl=5, terminal_result_ttl=1,
+                conflict_ttl=conflict_ttl, terminal_result_ttl=1,
             )
             self.cluster_config = {
                 "directory": directory, "database": str(connection.settings_dict["NAME"]),
@@ -277,7 +277,8 @@ class TestF3ClusterDelivery(TransactionTestCase):
 
     def test_legacy_missing_and_reused_identity_cannot_claim(self):
         """Recognise older coordinator deliveries without touching unrelated jobs."""
-        with self.isolated_queue(self.file_cache()):
+        # This case tests identity, so cluster startup must fit within the claim window.
+        with self.isolated_queue(self.file_cache(), conflict_ttl=30):
             pending = []
             for key in ("f3-missing", "f3-legacy", "f3-deadline", "f3-old"):
                 receipt, identity = self.launch(key)

@@ -385,6 +385,91 @@ class TestAttemptLeases(AsyncManagerTestMixin, TestCase):
                 "A first claim cannot reopen expired admission",
             )
 
+    def test_stop_and_claim_contend_on_the_queued_record(self):
+        """The queued target can cancel or lose to claim without stopping the worker."""
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        reservations = Reservations(self.async_manager)
+        reservations.prepare("stop-race", "execution")
+        start = Barrier(2)
+
+        def run(operation, *args):
+            """Align both operations before the conditional update."""
+            start.wait(timeout=5)
+            return operation(*args)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            stop = pool.submit(run, reservations.request_stop, "stop-race", "execution", None)
+            claim = pool.submit(run, reservations.claim, "stop-race", "execution", False, 0)
+            pair = stop.result(timeout=8), claim.result(timeout=8)[0]
+        self.assertIn(pair, [("accepted", "suppressed"), ("stale", "claimed")])
+
+    def test_stop_blocks_retry_before_monitor_admission(self):
+        """A matching stop closes retry admission and a stale stop cannot close it."""
+        reservations = Reservations(self.async_manager)
+        reservations.prepare("retry-stop", "execution")
+        _, attempt = reservations.claim("retry-stop", "execution", True, 0)
+        self.assertEqual(reservations.stop("retry-stop", attempt, retryable=True), (True, True))
+        self.assertEqual(reservations.request_stop("retry-stop", "execution", "old"), "stale")
+        self.assertEqual(reservations.request_stop("retry-stop", "execution", attempt), "accepted")
+        reservations.allow_retry("retry-stop", attempt)
+        self.assertEqual(reservations.claim("retry-stop", "execution", True, 0), ("suppressed", None))
+
+    def test_retry_claim_makes_previous_stop_target_stale(self):
+        """A retry that wins admission keeps its own attempt and resources."""
+        reservations = Reservations(self.async_manager)
+        reservations.prepare("retry-claim", "execution")
+        _, first = reservations.claim("retry-claim", "execution", True, 0)
+        reservations.stop("retry-claim", first, retryable=True)
+        reservations.allow_retry("retry-claim", first)
+        status, second = reservations.claim("retry-claim", "execution", True, 0)
+        self.assertEqual(status, "claimed")
+        self.assertEqual(reservations.request_stop("retry-claim", "execution", first), "stale")
+        self.assertFalse(reservations.stop_requested("retry-claim", second))
+
+    def test_stop_and_retry_claim_contend_on_the_same_record(self):
+        """Stop wins admission or returns stale after the new attempt claims."""
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        reservations = Reservations(self.async_manager)
+        task = "stop-retry-race"
+        reservations.prepare(task, "execution")
+        _, first = reservations.claim(task, "execution", True, 0)
+        reservations.stop(task, first, retryable=True)
+        reservations.allow_retry(task, first)
+        start = Barrier(2)
+
+        def run(operation, *args):
+            """Align the stop and the retry at the admission boundary."""
+            start.wait(timeout=5)
+            return operation(*args)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            stop = pool.submit(run, reservations.request_stop, task, "execution", first)
+            claim = pool.submit(run, reservations.claim, task, "execution", True, 0)
+            pair = stop.result(timeout=8), claim.result(timeout=8)[0]
+        self.assertIn(pair, [("accepted", "suppressed"), ("stale", "claimed")])
+
+    def test_worker_loss_after_stop_retains_the_reservation(self):
+        """An expired lease cannot establish rollback or safe handover."""
+        from task_coordinator.lifecycle import stop_status
+
+        reservations = Reservations(self.async_manager)
+        task = "stop-lost-worker"
+        reservations.prepare(task, "execution")
+        self.assertTrue(reservations.add(task, {"test.Book": {1}}))
+        _, attempt = reservations.claim(task, "execution", True, 0)
+        self.assertEqual(reservations.request_stop(task, "execution", attempt), "accepted")
+        job = reservations.store.get(reservations._task_key(task))
+        with patch("task_coordinator.reservations.time", return_value=job["deadline"] + 2 * reservations.ttl):
+            closed = reservations.close_unresolved(task, "execution", job["owner"])
+            self.assertEqual(stop_status(closed, None), ("stop_requested", True))
+            self.assertEqual(reservations.release_closed(task, execution="execution")["released"], 0)
+            self.assertIsNotNone(reservations.owner("test.Book", 1))
+            self.assertEqual(reservations.claim(task, "execution", True, 0), ("suppressed", None))
+
     def test_simultaneous_first_claims_admit_one_attempt(self):
         """Two deliveries racing on the same reservation get one worker token."""
         from concurrent.futures import ThreadPoolExecutor

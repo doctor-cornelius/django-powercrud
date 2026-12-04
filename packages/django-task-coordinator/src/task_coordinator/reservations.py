@@ -5,7 +5,7 @@ from time import time
 from uuid import uuid4
 
 from .cache_operations import ConditionalCache
-from .lifecycle import safely_ended, unclaimed
+from .lifecycle import request_stop, retry_admission_open, safely_ended, unclaimed
 
 
 class ReservationError(RuntimeError):
@@ -329,7 +329,16 @@ class Reservations:
 
         return self.store.change(self._task_key(task), accept)
 
-    def record_effects(self, task, attempt, effects):
+    def request_stop(self, task, execution, attempt):
+        """Order a user request against admission and return its disposition."""
+        return self.store.change(self._task_key(task), lambda job: request_stop(job, execution, attempt))
+
+    def stop_requested(self, task, attempt):
+        """Check for a stop scoped to the current worker attempt."""
+        job = self.store.get(self._task_key(task))
+        return bool(job and job.get("attempt") == attempt and job.get("stop_request") == {"attempt": attempt})
+
+    def record_effects(self, task, attempt, effects, *, stopped=False):
         """Store matching evidence without replacing previously confirmed effects."""
         def record(job):
             if not job or (job.get("attempt") != attempt and attempt not in job.get("admitted_attempts", ())):
@@ -337,7 +346,10 @@ class Reservations:
             previous = job.get("effects", {}).get(attempt)
             if previous and previous != effects:
                 return {**job, "conflicting_effects": (attempt, previous, effects)}, False
-            return {**job, "effects": {**job.get("effects", {}), attempt: effects}}, True
+            updated = {**job, "effects": {**job.get("effects", {}), attempt: effects}}
+            if stopped and job.get("stop_request") == {"attempt": attempt}:
+                updated["stop_rollback"] = attempt
+            return updated, True
 
         return self.store.change(self._task_key(task), record)
 
@@ -379,6 +391,14 @@ class Reservations:
                 pending_count += bool(self._release(key, (task, job["owner"], operation)))
         if remove_member:
             self._membership(task, job["owner"], False)
+        if job.get("stop_rollback") is not None and safely_ended(job) and not pending:
+            def remember_release(current):
+                """Record release only for the same closed reservation."""
+                if current and current["owner"] == job["owner"] and current["state"] == "closed":
+                    return {**current, "released": True}, None
+                return current, None
+
+            self.store.change(self._task_key(task), remember_release)
         return {"released": released, "pending": pending_count}
 
     def close(self, task, *, execution=None, remove_member=True, reason=None, mode="terminal"):
@@ -478,6 +498,8 @@ class Reservations:
                 if classify_delivery and (safely_ended(job) or unclaimed(job)):
                     return job, ("receipt_safe", None)
                 return job, ("suppressed", None)
+            if job.get("stop_request"):
+                return job, ("suppressed", None)
             now = time()
             if not self._live(job) or (envelope_deadline is not None and now >= envelope_deadline):
                 disposition = "expired" if unclaimed(job) else "expired_running"
@@ -486,7 +508,7 @@ class Reservations:
                 return {**job, "state": "rejected"}, (disposition, None)
             if job["state"] == "stopped" and (
                 not retry or not job["retryable"] or (max_attempts and job["attempt_count"] >= max_attempts)
-                or job.get("effects", {}).get(job.get("attempt")) == "committed"
+                or not retry_admission_open(job)
             ):
                 return job, ("suppressed", None)
             history = job.get("admitted_attempts", ())
@@ -495,6 +517,7 @@ class Reservations:
             return {
                 **job, "state": "running", "attempt": attempt, "attempt_count": job["attempt_count"] + 1,
                 "deadline": now + self.ttl, "attempt_ended": None, "ended_at": None,
+                "retry_failure": None,
                 "admitted_attempts": (*history, attempt),
             }, ("claimed", attempt)
 
@@ -538,15 +561,15 @@ class Reservations:
             and (execution is None or job.get("execution") == execution)
         )
 
-    def stop(self, task, attempt, *, retryable, max_attempts=0):
+    def stop(self, task, attempt, *, retryable, max_attempts=0, failure=None):
         """Record a confirmed stop without changing a different running attempt."""
         def stop(job):
             if job and attempt is not None and job["state"] in {"closed", "terminal"} and job["attempt"] == attempt:
                 return {**job, "attempt_ended": attempt}, (False, False)
             if job and job["state"] == "running" and job["attempt"] == attempt:
                 can_retry = (
-                    retryable and (not max_attempts or job["attempt_count"] < max_attempts)
-                    and job.get("effects", {}).get(attempt) != "committed"
+                    retryable and retry_admission_open(job)
+                    and (not max_attempts or job["attempt_count"] < max_attempts)
                 )
                 deadline = job["deadline"]
                 ended_at = time()
@@ -555,6 +578,7 @@ class Reservations:
                 return {
                     **job, "state": "stopped", "retry_eligible": can_retry, "retryable": False,
                     "deadline": deadline, "attempt_ended": attempt, "ended_at": ended_at,
+                    "retry_failure": failure if can_retry else None,
                 }, (True, can_retry)
             return job, (False, False)
 
@@ -566,7 +590,7 @@ class Reservations:
             if (
                 self._live(job) and job["state"] == "stopped"
                 and job["attempt"] == attempt and job["retry_eligible"]
-                and job.get("effects", {}).get(attempt) != "committed"
+                and retry_admission_open(job)
             ):
                 return {**job, "retryable": True}, None
             return job, None

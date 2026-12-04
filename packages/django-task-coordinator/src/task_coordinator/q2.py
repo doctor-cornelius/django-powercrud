@@ -62,6 +62,7 @@ def replace_completion(completion: Completion, **changes) -> Completion:
     return replace(completion, **changes)
 
 
+
 def _post_execute_monitor(sender, task=None, **kwargs):
     """Repair result retention and callback dispatch from q2 monitor evidence."""
     adapter = Q2Adapter()
@@ -435,10 +436,20 @@ def _post_execute_in_worker(sender, task=None, func=None, **kwargs):
                 ):
                     failed = True
                     task["success"] = False
+                failure = None
+                if failed and can_replay and locator.get("retry_enabled") and not task.get("sync"):
+                    result = business if active_exception is None else BusinessOutcome(
+                        status="failed", message=str(active_exception),
+                    )
+                    failure = replace_completion(
+                        manager._q2_adapter.completion_from_mapping(task, identity=identity),
+                        attempt=lease.attempt, result=result, success=False,
+                    )
                 stopped, retry = lease.reservations.stop(
                     identity.task_key, lease.attempt,
                     retryable=bool(failed and can_replay and locator.get("retry_enabled") and not task.get("sync")),
                     max_attempts=locator.get("max_attempts", 0),
+                    failure=failure,
                 )
                 if not stopped:
                     _suppress_worker_result(task)
