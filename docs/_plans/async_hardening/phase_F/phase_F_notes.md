@@ -308,6 +308,15 @@ Implementation commits are `8d4eea55` (coordinator) and `9dfebf2e`
 (PowerCRUD and its stable documentation). The F5 review range starts at
 `2922870a`.
 
+#### F5 external review
+
+The external reviewer reviewed `2922870a..dcdb1c29` on
+`async_hardening/phase_F` and cleared F5 with no blockers. They verified from
+the code that a stale target leaves a replacement attempt untouched, an
+accepted stop blocks retry admission, and the result follows transaction,
+attempt-end and release evidence. The review was read-only. The suite results
+above are the separate implementation verification.
+
 ### Phase F6 — Document the lifecycle and storage handoff
 
 - Map the acquisition journal, registry, release checks, retirement and cleanup flags to the properties they protect. Keep exact ownership protection when the mechanism changes. Track result publication and external cleanup as separate failure and retry obligations. Preserve the existing completion hook's at-most-one callback-attempt contract unless retry and idempotency semantics are agreed explicitly.
@@ -329,6 +338,20 @@ decision. Add new cache-specific deferrals as they arise.
 | Cache-capacity validation | Reduce coordination record loss from culling | Remove coordination-specific validation. Assess display-only needs separately. |
 | Permanent retirement keys and legacy key readers | Prevent unsafe reuse and read old coordination formats | Replace with durable lifecycle state and retention. Remove legacy readers after the drain. |
 | Cache-backed execution ownership and deferred-submission authorisation | Establish the authorised execution and caller | Keep access decisions independent of cache. |
+| Per-row stop checkpoint | Read the reservation for stop in addition to the ownership check during managed bulk writes | Count both reads in the F6 baseline. Verify G's query cost on representative large batches and preserve checkpoint ordering if the reads are combined. |
+| Lifecycle decisions over the reservation record | Pure decisions read the current dictionary fields, including attempt-end, retry failure, effects, stop-caused rollback and release evidence | Identify the evidence fields G must supply through an equivalent record or a port of the decisions. Keep the pure decision tests and map the cache-backed tests to database fixtures. |
+
+For the F5 coverage map, use `test_stop_decisions.py` for store-free decision
+coverage. Identify the database-fixture counterparts for the cache-backed
+first-claim and retry races, stale and repeated targets, stop-caused rollback
+and unrelated failure, commit winning, worker loss and safe release. Record the
+PowerCRUD endpoint, q2 delivery and modal checks that need to run against G's
+store. Keep each backend's concurrency evidence identifiable.
+
+One optional modal follow-up remains. When a queued cancellation loses to
+first claim, the modal offers a fresh attempt-scoped action. Consider explaining
+that the task already started and a new request is needed. The reviewer
+accepted the current behaviour for F5.
 
 If a reservation disappears while its handover marker survives, the marker
 can keep blocking writes. Existing cleanup and override require the matching

@@ -6,12 +6,12 @@
 - ✅ F2 implementation and verification complete. The reviewer cleared the single-record handover blocker at `0d7c7ada`. [F2 review follow-up](phase_F_notes.md#external-review-follow-up)
 - ✅ F3 implementation and verification complete. [F3 evidence](phase_F_notes.md#phase-f3--verify-q2-duplicate-and-final-delivery)
 - ✅ F4 complete. The external reviewer confirmed both follow-up fixes at `9a36f6ce`. [F4 review follow-up](phase_F_notes.md#f4-review-follow-up)
-- ✅ F5 implementation and verification complete. [F5 evidence](phase_F_notes.md#f5-verification)
+- ✅ F5 complete. The external reviewer cleared `dcdb1c29` with no blockers. [F5 review](phase_F_notes.md#f5-external-review)
 - 🔳 F6 pending.
 
 ## Next
 
-- 🔳 External review of F5, then the F6 documentation and storage handoff.
+- 🔳 F6 documentation and storage handoff.
 
 ## ✅ Phase F1 — Agree the lifecycle contract
 

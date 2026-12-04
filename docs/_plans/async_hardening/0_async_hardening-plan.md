@@ -8,11 +8,11 @@
 - ✅ F1 lifecycle contract approved on 2 December 2026. [Lifecycle contract](phase_F/phase_F_lifecycle_contract.md)
 - ✅ F2 and F3 implementation and verification complete. The F2 reviewer cleared the handover blocker.
 - ✅ F4 complete. The external reviewer confirmed both follow-up fixes at `9a36f6ce`. [Phase F plan](phase_F/phase_F_plan.md)
-- ✅ F5 implementation and verification complete. [F5 evidence](phase_F/phase_F_notes.md#f5-verification)
+- ✅ F5 complete. The external reviewer cleared `dcdb1c29` with no blockers. [F5 review](phase_F/phase_F_notes.md#f5-external-review)
 
 ## Next
 
-- 🔳 External review of F5, then the F6 documentation and storage handoff. [Phase F plan](phase_F/phase_F_plan.md)
+- 🔳 F6 documentation and storage handoff. [Phase F plan](phase_F/phase_F_plan.md)
 
 ## ✅ Phase A: Define ownership and behavior
 
