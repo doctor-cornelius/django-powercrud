@@ -6,10 +6,11 @@
 - ✅ Post-D technical audit and pre-extraction baseline complete. [Audit](review_post_D/review_1_audit_results.md) · [Baseline](review_post_D/review_2_baseline_results.md)
 - ✅ Review 3.3 approved the revised roadmap and Phase E acceptance. [Review decisions](review_post_D/review_decisions.md)
 - ✅ F1 lifecycle contract approved on 2 December 2026. [Lifecycle contract](phase_F/phase_F_lifecycle_contract.md)
+- ✅ F2 and F3 implementation and verification complete. F2 external review pending. [Phase F plan](phase_F/phase_F_plan.md)
 
 ## Next
 
-- 🔳 Start F2 and enforce the approved lifecycle transitions and expiry rules. [Phase F plan](phase_F/phase_F_plan.md#phase-f2--enforce-transitions-and-expiry-rules)
+- 🔳 Start F4 access policy and routed transaction verification. [Phase F plan](phase_F/phase_F_plan.md#phase-f4--approve-access-and-verify-transaction-boundaries)
 
 ## ✅ Phase A: Define ownership and behavior
 
@@ -62,8 +63,8 @@ Detailed work: [Phase C plan](phase_C/phase_C_plan.md) and [notes](phase_C/phase
 ## Phase F — Formalise and enforce the lifecycle
 
 1. ✅ **F1 — Agree the lifecycle contract.** Define transition guards, start and outcome evidence, deadline meanings, acknowledgement rules and permitted status changes.
-2. 🔳 **F2 — Enforce transitions and expiry rules.** Correct expiry after start, make lifecycle reads observational, and verify claim and reconciliation races.
-3. 🔳 **F3 — Verify q2 duplicate and final delivery.** Prove live suppression and final acknowledgement through a separate q2 worker, including late delivery without a visible result.
+2. ✅ **F2 — Enforce transitions and expiry rules.** Correct expiry after start, make lifecycle reads observational, and verify claim and reconciliation races.
+3. ✅ **F3 — Verify q2 duplicate and final delivery.** Prove live suppression, final acknowledgement and operator recovery through a separate q2 worker.
 4. 🔳 **F4 — Approve access and verify transaction boundaries.** Agree the PowerCRUD progress and stop access policy and prove rollback on the actual write alias.
 5. 🔳 **F5 — Verify authorised Request stop.** Block retries after an accepted stop and prove rollback, commit precedence and safe release on supported bulk writes. [Stop-request acceptance](0_async_hardening-notes.md#stop-request-acceptance)
 6. 🔳 **F6 — Document the lifecycle and storage handoff.** Map cache recovery and external obligations, reconcile the specification and diagram with test evidence, and record the Phase G proof requirements.

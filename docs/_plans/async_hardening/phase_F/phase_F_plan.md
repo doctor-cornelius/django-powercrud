@@ -4,11 +4,13 @@
 
 - ✅ F1 complete. The [lifecycle contract](phase_F_lifecycle_contract.md) was approved on 2 December 2026.
 - ✅ F2 implementation and verification complete. External review pending. [F2 evidence](phase_F_notes.md#acceptance-results)
-- 🔳 F3–F6 implementation and verification pending. [Phase F notes](phase_F_notes.md)
+- ✅ F3 implementation and verification complete. [F3 evidence](phase_F_notes.md#phase-f3--verify-q2-duplicate-and-final-delivery)
+- 🔳 F4–F6 implementation and verification pending. [Phase F notes](phase_F_notes.md)
 
 ## Next
 
 - 🔳 Hand F2 to the external reviewer.
+- 🔳 Start F4 access policy and routed transaction verification.
 
 ## ✅ Phase F1 — Agree the lifecycle contract
 
@@ -21,10 +23,10 @@
 1. ✅ Enforce guarded transitions in the existing store and make lifecycle reads observational. Verify claim versus expiry, expiry after a started attempt, concurrent claims, and reconciliation versus late completion or force-close.
 2. ✅ Verify enforced guard coverage on both sides of automatic handover, audited override for unresolved unguarded attempts, and retry eligibility including the safe-replay opt-in and launch warning.
 
-## Phase F3 — Verify q2 duplicate and final delivery
+## ✅ Phase F3 — Verify q2 duplicate and final delivery
 
-1. 🔳 Verify that active duplicates cannot disturb the live attempt and that known-final deliveries can be acknowledged after result visibility ends or publication fails. Exercise acknowledgements through a separate q2 worker.
-2. 🔳 Exercise and document operator recovery for unclassifiable receipts. Pair it with cache-capacity guidance and validation, and record recovery counts by configuration.
+1. ✅ Verify that active duplicates cannot disturb the live attempt and that known-final deliveries can be acknowledged after result visibility ends or publication fails. Exercise acknowledgements through a separate q2 worker.
+2. ✅ Exercise and document operator recovery for unclassifiable receipts. Pair it with cache-capacity guidance and validation, and record recovery counts by configuration.
 
 ## Phase F4 — Approve access and verify transaction boundaries
 

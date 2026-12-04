@@ -81,9 +81,81 @@ Dev Compose reran `./runtests --pytest --suite coordinator` and `./runtests --py
 
 ### Phase F3 — Verify q2 duplicate and final delivery
 
-- Pair operator receipt recovery with cache-capacity guidance and validation. Record operator recovery counts and cache configuration for each run, including the case where DatabaseCache culling removes execution identity.
-- Verify exactly one claim for concurrent duplicates. A live duplicate must leave the live attempt and its receipt intact. Known-final acknowledgement must survive result expiry and failed publication after force-close. A late delivery must never claim a different execution that reuses the task key. Verify broker acknowledgement and redelivery separately from worker return values.
-- Run the delivery cases through a separate q2 worker in Compose. Record commands, backend settings, skips and observed outcomes.
+The worker classifies T13 using the same reservation revision as claim. A
+live or possibly live attempt keeps its broker receipt. Automatic acknowledgement
+of a suppressed ORM delivery requires a matching signed broker row and positive
+evidence from the reservation. An expired public result and failed publication
+leave that decision available while the execution evidence is retained.
+Compacted or missing evidence can still require operator recovery. G owns
+retention through the disposal window.
+
+#### Separate-worker acceptance
+
+The [cluster delivery tests](../../../../packages/django-task-coordinator/tests/coordinator_tests/test_f3_cluster_delivery.py)
+start an isolated qcluster from the dev Compose Django container. The cluster
+runs two workers, its pusher and its monitor against the ORM broker in the
+coordinator suite's SQLite test database. q2 1.11.1 uses a 30-second worker
+timeout, 60-second broker retry and 50-millisecond polling in this selection.
+The coordinator uses a five-second conflict TTL and a one-second public terminal
+result TTL. The test changes the lock timestamp on the exact ORM row to advance
+redelivery. It observes the row and the monitor boundary, and uses a one-shot
+lost acknowledgement to keep a completed job's real original receipt for replay.
+
+The two workers receive the same receipt before either claims. Exactly one
+attempt enters business logic. The receipt survives redelivery during the live
+lease, after the envelope's claim deadline, after lease loss, and after force-close
+while the original worker is suspended. The monitor acknowledges a later
+delivery once the original reports its end. An unresolved handover marker still
+blocks writes. Result expiry, injected publication failure, never-started queue
+expiry and never-started force-close also permit safe acknowledgement. A token
+for a different ORM row leaves both receipts intact until they are processed
+with their own identities. Suppressed deliveries skip result saving, callback
+dispatch and cleanup.
+
+#### Cache capacity and recovery rehearsal
+
+| Coordination cache | Receipts needing recovery | Removed in rehearsal | Outstanding after rehearsal |
+| --- | ---: | ---: | ---: |
+| Redis, isolated key prefix, database 15 | 0 | 0 | 0 |
+| DatabaseCache, `MAX_ENTRIES=300`, `CULL_FREQUENCY=2` | 0 | 0 | 0 |
+| DatabaseCache, `MAX_ENTRIES=20`, `CULL_FREQUENCY=2` | 1 | 1 | 0 |
+
+Each capacity run applies 35 ordinary cache writes. In the pressured DatabaseCache
+run, Django's own culling removes the launch identity. The original receipt
+redelivers and remains after the monitor processes it again. The test stops and
+joins the isolated cluster, checks the signed execution identifier against the
+queue row, and deletes that one row with a matching queue, primary key and
+payload. After restart, a control job is acknowledged and the removed row stays
+gone. The normal file-cache cases leave zero receipts needing operator recovery.
+The file-cache identity controls deliberately leave four before fixture teardown.
+They cover missing identity, a legacy stamp, a changed claim deadline, and an
+old delivery for a reused key. Those four are counted separately from the
+capacity comparison.
+
+The operator steps and sizing guidance are in the
+[async reference](../../../mkdocs/reference/async.md#recovering-an-unclassifiable-orm-broker-receipt).
+The rehearsal uses isolated test queues. Automatic suppressed-receipt
+acknowledgement was exercised with the ORM broker.
+
+#### Verification commands
+
+The coordinator and PowerCRUD suites ran separately inside dev Compose:
+
+```bash
+./runproj exec --command 'PYTEST_ADDOPTS="--no-cov -rs --tb=short -s" ./runtests --pytest --suite coordinator'
+./runproj exec --command 'PYTEST_ADDOPTS="--no-cov -rs --tb=short" ./runtests --pytest --suite powercrud'
+```
+
+The coordinator suite passed 173 tests with no skips, including five qcluster
+tests. The deadline check uses UTC and Australia/Sydney and probes the exact
+deadline as well as missing, malformed and mismatched values. Python's resource
+tracker reported one leaked test semaphore at suite shutdown.
+
+PowerCRUD passed 1,234 tests in total, including the PostgreSQL guarded-handover
+and single-record write checks. The main selection passed 1,197, skipped 24
+Bootstrap-only cases and deselected 115 cases. The minimal selection passed
+five and skipped two cases requiring a different optional-dependency
+environment. The Bootstrap selection passed all 32 cases.
 
 ### Phase F4 — Approve access and verify transaction boundaries
 
