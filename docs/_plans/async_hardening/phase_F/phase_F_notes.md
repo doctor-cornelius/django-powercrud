@@ -69,6 +69,10 @@ The PostgreSQL handover case uses separate connections with q2's synchronous lau
 
 #### External review follow-up
 
+The external reviewer cleared the single-record handover blocker at
+`0d7c7ada` in Part A of the F4 review. The orphaned-marker limitation is
+tracked in the [F6 inventory](#cache-compensation-inventory).
+
 The reviewer identified a gap for single-record form updates, inline saves and deletes. Those paths use conflict checks and can write without taking WriteGuard rows. Guarded release now installs a separate per-resource marker before releasing the original reservation. Only a managed launch with an enforced matching guard alias can bypass the marker. Other writers see an ordinary conflict. Markers belong to the original reservation and survive replacement cleanup. Matching commit or rollback evidence, or an audited override, clears the conflict.
 
 In a guarded namespace the managed single-record view paths check conflicts even when the view disables async bulk or ordinary conflict checking. Edit POSTs check before loading the instance they may persist. A nested write transaction holds its guard locks until the outer transaction ends.
@@ -206,7 +210,30 @@ There were 24 Bootstrap-only skips under the main settings and two
 optional-dependency skips in the minimal selection. The main selection
 deselected 115 tests.
 
+#### F4 review follow-up
+
+The reviewer accepted the task-access design and identified a synchronous
+rollback gap. Bind built-in synchronous bulk reads, writes and transactions
+to the same write alias. For update and delete through the normal views,
+observe the first write, inject a failure and verify that all original rows
+remain on a fresh connection.
+
+Stamp the model label and operation into the execution identity from trusted
+launch data. Show how to bind a manager subclass to the launch views and
+progress route, how to grant `view_progress` and `request_stop` separately,
+and what access ownerless tasks and administrators have by default.
+
+#### Cache-specific findings for the rest of Phase F
+
+Fix new cache-specific findings in code when they can cause corruption, lost
+updates, false completion or stop reports, or unauthorised actions. Document
+cache-specific liveness, operator convenience and recovery findings in the
+F6 inventory for G. Continue fixing store-independent defects in the phase
+that owns them.
+
 ### Phase F5 — Verify authorised Request stop
+
+- Lifecycle code decides stop acceptance and target, commit precedence, retry blocking and reported status. The store reads current state and conditionally persists the decision. Reuse the decision and lifecycle scenario tests in G with different store fixtures. Keep backend-specific concurrency tests for each implementation.
 
 - Exercise an unrelated rollback error after an accepted stop and before a stop checkpoint. Verify **Failed**, preserved error details and blocked retry. Verify **Stopped** for rollback caused by acting on the stop, after safe release.
 - Bind a request to the active execution and attempt. Verify that an accepted stop cannot result in a retry even with retries enabled, and that a stale request aimed at a previous attempt has no effect. Exercise stop before commit, commit winning the race, and an interrupted worker whose outcome is still uncertain. Verify that losing progress data cannot change confirmed status.
@@ -217,3 +244,36 @@ deselected 115 tests.
 - Map the acquisition journal, registry, release checks, retirement and cleanup flags to the properties they protect. Keep exact ownership protection when the mechanism changes. Track result publication and external cleanup as separate failure and retry obligations. Preserve the existing completion hook's at-most-one callback-attempt contract unless retry and idempotency semantics are agreed explicitly.
 - Hand off the proof for same-alias commit evidence and fencing. Before inferring rollback from a missing marker, G must show that the previous attempt can no longer commit. Preserve uncertainty for unsupported, external or nontransactional effects. Carry forward the redelivery identity horizon and key reuse decision, including safe handling when there is no finite bound.
 - Record residual q2 callable-envelope coupling for future adapter work. At closeout map the diagram and specification to the implemented rules and test results. Distinguish controlled tests, real broker and worker results, and browser evidence.
+
+#### Cache-compensation inventory
+
+Verify and extend this starting inventory from the code during F6. For each
+item, record the guarantee, replacement proof and final deletion or retention
+decision. Add new cache-specific deferrals as they arise.
+
+| Mechanism | Guarantee today | Planned Phase G disposition |
+| --- | --- | --- |
+| Pending acquisition journal and internal release steps in `cleanup_pending` | Recover interrupted multi-key acquisition or release | Replace with atomic database acquisition and release. Preserve external cleanup obligations. |
+| Task and membership registries, cache compare-and-swap and DatabaseCache raw SQL | Discover tasks and serialize cache record changes | Replace with database queries and conditional transactions. |
+| Handover markers, including orphaned markers | Keep conflicting writes blocked while the original writer's effects are unknown | Replace with durable ownership and prove equivalent guarded handover. |
+| Recovery after cache loss removes execution identity | Preserve uncertain receipts for operator review | Retain identity through the disposal window. Preserve safe handling of receipts unclassifiable for other reasons. |
+| Cache-capacity validation | Reduce coordination record loss from culling | Remove coordination-specific validation. Assess display-only needs separately. |
+| Permanent retirement keys and legacy key readers | Prevent unsafe reuse and read old coordination formats | Replace with durable lifecycle state and retention. Remove legacy readers after the drain. |
+| Cache-backed execution ownership and deferred-submission authorisation | Establish the authorised execution and caller | Keep access decisions independent of cache. |
+
+If a reservation disappears while its handover marker survives, the marker
+can keep blocking writes. Existing cleanup and override require the matching
+reservation. Defer recovery tooling to G. Any manual intervention requires
+evidence that the original writer can no longer write and an audit of the
+exact marker removed. A resource key can contain several markers, so removing
+the whole key can remove another writer's protection.
+
+Record the F6 baseline commit, line counts per coordinator module, lifecycle
+flag count, cache-key kinds and named code paths that depend on cache for
+correctness. Exclude display-only progress. Use the same counting rules in G.
+
+#### Phase G acceptance
+
+1. Resolve every inventory row through deletion or retention with a written justification approved by the user.
+2. Publish the before-and-after measurements and demonstrate zero cache-dependent correctness paths, including authorisation.
+3. Delete the cache-backed coordination store as a fallback. Any exception requires explicit user approval and a stated reason.
