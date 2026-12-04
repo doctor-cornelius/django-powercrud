@@ -236,7 +236,12 @@ The separate dev Compose coordinator and PowerCRUD commands above were
 rerun for the review fixes. Coordinator passed 173 tests with no skips.
 PowerCRUD passed 1,242 tests across the main (1,205), minimal (5) and
 Bootstrap (32) selections, with 26 settings-specific skips and 115 main
-selection deselections. The F4 review remains open for reviewer confirmation.
+selection deselections. The external reviewer confirmed at `9a36f6ce` that
+both findings were resolved and F4 could close.
+
+A future standalone launch API could let callers supply a trusted task
+subject. Today PowerCRUD's built-in bulk jobs populate it through
+`AsyncManager`. The standalone API addition is outside Phase F.
 
 #### Cache-specific findings for the rest of Phase F
 

@@ -5,12 +5,12 @@
 - ✅ F1 complete. The [lifecycle contract](phase_F_lifecycle_contract.md) was approved on 2 December 2026.
 - ✅ F2 implementation and verification complete. The reviewer cleared the single-record handover blocker at `0d7c7ada`. [F2 review follow-up](phase_F_notes.md#external-review-follow-up)
 - ✅ F3 implementation and verification complete. [F3 evidence](phase_F_notes.md#phase-f3--verify-q2-duplicate-and-final-delivery)
-- 🔳 F4 review fixes implemented and verified. External follow-up pending. [F4 findings](phase_F_notes.md#f4-review-follow-up)
+- ✅ F4 complete. The external reviewer confirmed both follow-up fixes at `9a36f6ce`. [F4 review follow-up](phase_F_notes.md#f4-review-follow-up)
 - 🔳 F5–F6 implementation and verification pending. [Phase F notes](phase_F_notes.md)
 
 ## Next
 
-- 🔳 Obtain external review of both F4 fixes before starting F5.
+- 🔳 Start F5 authorised stop implementation and verification.
 
 ## ✅ Phase F1 — Agree the lifecycle contract
 
@@ -28,12 +28,12 @@
 1. ✅ Verify that active duplicates cannot disturb the live attempt and that known-final deliveries can be acknowledged after result visibility ends or publication fails. Exercise acknowledgements through a separate q2 worker.
 2. ✅ Exercise and document operator recovery for unclassifiable receipts. Pair it with cache-capacity guidance and validation, and record recovery counts by configuration.
 
-## Phase F4 — Approve access and verify transaction boundaries
+## ✅ Phase F4 — Approve access and verify transaction boundaries
 
 1. ✅ Approve polling and stop access, safe responses and task-level authorisation. Verify managed bulk rollback on the routed write alias.
 2. ✅ Verify full rollback for synchronous routed bulk update and delete through the normal view paths.
 3. ✅ Record the trusted task subject and document per-action delegation.
-4. 🔳 Obtain external confirmation that both review findings are resolved.
+4. ✅ Obtain external confirmation that both review findings are resolved.
 
 ## Phase F5 — Verify authorised Request stop
 
