@@ -772,7 +772,7 @@ class TaskCoordinator:
         """
         return self.get_task_observation(task_name, cache_only=True)["terminal"]
 
-    def get_task_observation(self, task_key: str, *, cache_only: bool = True, wait_ms: int = 0):
+    def get_task_observation(self, task_key: str, *, cache_only: bool = True, wait_ms: int = 0, expected_identity=...):
         """Return the canonical terminal-first observation for one task."""
         base = {
             "status": self.STATUSES.UNKNOWN,
@@ -788,6 +788,8 @@ class TaskCoordinator:
         }
         try:
             identity = self.get_task_identity(task_key)
+            if expected_identity is not ... and identity != expected_identity:
+                return base
         except Exception as exc:
             log.warning("Could not read task %s identity: %s", task_key, exc)
             base["reason"] = "identity_invalid_or_unavailable"
@@ -851,7 +853,10 @@ class TaskCoordinator:
             base["reason"] = "coordination_state_unavailable_or_invalid"
             return base
 
-        progress = self.get_progress(task_key)
+        if expected_identity is ...:
+            progress = self.get_progress(task_key)
+        else:
+            progress = self.get_progress(task_key, execution_id=identity.execution.id)
         if progress is not None and progress != self.STATUSES.PENDING:
             base.update(status=self.STATUSES.IN_PROGRESS, reason=None, progress=progress, message=progress)
             return base
@@ -1366,10 +1371,15 @@ class TaskCoordinator:
             reservation = reservations.store.get(reservations._task_key(task_name))
             if reservation and reservation.get("state") in {"closed", "terminal"}:
                 return
-            observation = self.get_task_observation(task_name, cache_only=True)
+            identity = self.get_task_identity(task_name)
+            observation = self.get_task_observation(task_name, cache_only=True, expected_identity=identity)
             if observation["terminal"]:
                 return
-            self.cache.set(progress_key, progress_data, self.progress_ttl)
+            if identity is not None and (lease is None or reservation and reservation.get("execution") == identity.execution.id):
+                payload = (identity.execution.id, progress_data)
+            else:
+                payload = progress_data
+            self.cache.set(progress_key, payload, self.progress_ttl)
             if lease is not None:
                 try:
                     lease.check()
@@ -1392,7 +1402,7 @@ class TaskCoordinator:
         except Exception as e:
             log.warning(f"Failed to update progress for {task_name}: {e}")
 
-    def get_progress(self, task_name: str) -> Optional[str]:
+    def get_progress(self, task_name: str, *, execution_id=None) -> Optional[str]:
         """Retrieve current progress payload for a task (if any).
 
         Args:
@@ -1410,7 +1420,12 @@ class TaskCoordinator:
             if self.cache.get(retired_key(self.get_coordination_config(), task_name)) is not None:
                 return None
             result = self.cache.get(progress_key, None)
-            return result
+            if isinstance(result, tuple):
+                stored_execution, payload = result
+                return payload if execution_id in (None, stored_execution) else None
+            if execution_id is None or result == self.STATUSES.PENDING:
+                return result
+            return None
         except Exception as e:
             log.warning(f"Failed to get progress for {task_name}: {e}")
             return None
