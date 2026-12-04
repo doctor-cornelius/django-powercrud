@@ -223,6 +223,21 @@ launch data. Show how to bind a manager subclass to the launch views and
 progress route, how to grant `view_progress` and `request_stop` separately,
 and what access ownerless tasks and administrators have by default.
 
+The synchronous regression exercises the real bulk view's edit and delete
+paths on an isolated routed SQLite alias without a task context. It observes
+the first write inside the transaction, fails the second, checks the form error
+and verifies both original rows on a fresh connection. Successful controls
+verify the same alias for both writes. The subject test checks both built-in
+operations against the retained identity and signed broker package, including
+an attempted worker-argument override. The bound custom manager grants polling
+using the subject and denies stop. [Delegation guide](../../../mkdocs/reference/async.md#access-to-task-progress)
+
+The separate dev Compose coordinator and PowerCRUD commands above were
+rerun for the review fixes. Coordinator passed 173 tests with no skips.
+PowerCRUD passed 1,242 tests across the main (1,205), minimal (5) and
+Bootstrap (32) selections, with 26 settings-specific skips and 115 main
+selection deselections. The F4 review remains open for reviewer confirmation.
+
 #### Cache-specific findings for the rest of Phase F
 
 Fix new cache-specific findings in code when they can cause corruption, lost
