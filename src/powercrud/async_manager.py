@@ -197,15 +197,22 @@ class AsyncManager(TaskCoordinator):
         from .async_write_protection import APP_NAME, validate_write_protection
         from .tasks import bulk_delete_task, bulk_update_task
 
-        builtin = func in (
-            bulk_delete_task, bulk_update_task,
-            "powercrud.tasks.bulk_delete_task", "powercrud.tasks.bulk_update_task",
-        )
-        if apps.is_installed(APP_NAME):
-            if builtin:
-                model_path = worker_args[0] if worker_args else worker_kwargs.get("model_path")
-                if model_path:
-                    validate_write_protection(apps.get_model(model_path))
+        if func in (bulk_delete_task, "powercrud.tasks.bulk_delete_task"):
+            operation = "delete"
+        elif func in (bulk_update_task, "powercrud.tasks.bulk_update_task"):
+            operation = "update"
+        else:
+            operation = None
+        subject = None
+        if operation is not None:
+            model_path = worker_args[0] if worker_args else worker_kwargs.get("model_path")
+            try:
+                model = apps.get_model(model_path)
+            except (AttributeError, LookupError, TypeError, ValueError) as exc:
+                raise AsyncConfigurationError("Built-in bulk tasks require a valid model label.") from exc
+            subject = {"model": model._meta.label_lower, "operation": operation}
+            if apps.is_installed(APP_NAME):
+                validate_write_protection(model)
                 worker_kwargs["_require_write_protection"] = True
         options["task_name"] = key
         return self._launch(
@@ -222,7 +229,8 @@ class AsyncManager(TaskCoordinator):
                 coordination=coordinator_snapshot,
                 execution_options=options,
                 safe_replay=safe_replay,
-                supports_rollback_evidence=builtin and not worker_kwargs.get("bulk_update_persistence_backend_path"),
+                supports_rollback_evidence=operation is not None and not worker_kwargs.get("bulk_update_persistence_backend_path"),
+                subject=subject,
             ),
             options=options,
         )

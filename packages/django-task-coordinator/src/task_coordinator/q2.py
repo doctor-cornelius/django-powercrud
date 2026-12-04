@@ -159,6 +159,8 @@ def _prepare_delivery(binding, task, task_kwargs):
         "supports_rollback_evidence": binding.call.supports_rollback_evidence,
     }
     user = binding.call.user
+    if binding.call.subject is not None:
+        locator["subject"] = dict(binding.call.subject)
     if getattr(user, "is_authenticated", False) and getattr(user, "pk", None) is not None:
         locator["requester"] = [user._meta.label_lower, str(user.pk)]
     execution = ExecutionRef(id=str(task_id), locator=locator)

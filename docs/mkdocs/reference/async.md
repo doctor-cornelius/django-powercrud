@@ -78,6 +78,48 @@ Only return fields the requester is allowed to see. Polling supports GET and
 CSRF-protected POST. A deferred launch gives its owner temporary read-only
 access to the submission status.
 
+For model-based delegation, subclass `AsyncManager`, configure the launch
+views with `async_manager_class_path` (or set `ASYNC_MANAGER_DEFAULT`), and mount
+the subclass's `get_url()` or `as_view()` as the progress route used by those
+views. The default progress route uses the base manager. The hook runs for
+authenticated non-owners and grants access only when it returns exactly
+`True`. Staff, superusers, and ownerless jobs such as scheduled jobs require
+an explicit grant. Existing tasks without a retained requester follow the
+same rule.
+
+Built-in bulk tasks carry a trusted `subject` with the Django model label and
+operation. For example, this policy grants authenticated superusers progress
+access and lets other users watch or request a stop based on model permissions.
+The stop endpoint must check the stop grant separately.
+
+```python
+from powercrud.async_manager import AsyncManager
+
+
+class ModelPermissionAsyncManager(AsyncManager):
+    def grant_async_task_access(self, request, identity, action):
+        """Grant access to eligible users for a known bulk task."""
+        if request.user.is_superuser and action == "view_progress":
+            return True
+        subject = identity.execution.locator.get("subject") or {}
+        model = subject.get("model")
+        operation = subject.get("operation")
+        if not model or operation not in {"update", "delete"}:
+            return False
+        if action == "view_progress":
+            permission = "view"
+        elif action == "request_stop":
+            permission = "delete" if operation == "delete" else "change"
+        else:
+            return False
+        app_label, model_name = model.split(".", 1)
+        return request.user.has_perm(f"{app_label}.{permission}_{model_name}")
+```
+
+Applications with tenant or object-level restrictions should check those
+restrictions before granting access. Custom jobs and older executions may
+have no subject.
+
 ### Cache design
 
 The coordinator keeps a shared active registry and a record of the resources held by each reservation. It releases resources only while the matching reservation still owns them. One task can register overlapping sets of descendant resources. Progress remains available through the existing progress endpoint.

@@ -34,6 +34,7 @@ class TaskCall:
     guarded_alias: str | None = None
     safe_replay: bool = False
     supports_rollback_evidence: bool = False
+    subject: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)

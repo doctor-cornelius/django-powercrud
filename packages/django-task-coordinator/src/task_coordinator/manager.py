@@ -656,6 +656,7 @@ class TaskCoordinator:
                     guarded_alias=guarded_alias,
                     safe_replay=call.safe_replay,
                     supports_rollback_evidence=call.supports_rollback_evidence,
+                    subject=call.subject,
                 ),
                 options=options,
                 before_delivery=register_before_delivery,

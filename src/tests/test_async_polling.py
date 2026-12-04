@@ -270,6 +270,41 @@ class TestProgressPolling(AsyncManagerTestMixin, TestCase):
             response = AsyncManager.as_view()(request)
         self.assertEqual(response.status_code, 404)
 
+    def test_bulk_subject_is_retained_signed_and_available_to_delegation(self):
+        """The launcher supplies a verified model and operation for either bulk task."""
+        from django_q.brokers.orm import ORM
+        from django_q.signing import SignedPackage
+
+        class SubjectManager(AsyncManager):
+            """Grant progress for the configured subject without granting stop."""
+
+            def grant_async_task_access(self, request, identity, action):
+                """Use the subject already bound to the retained execution."""
+                subject = identity.execution.locator.get("subject") or {}
+                return action == "view_progress" and subject.get("model") == "sample.book"
+
+        delegate = get_user_model().objects.create_user(username="subject-delegate")
+        broker = ORM(list_key=uuid.uuid4().hex)
+        self.addCleanup(broker.purge_queue)
+        for operation in ("update", "delete"):
+            with self.subTest(operation=operation):
+                key = self.async_manager.launch_async_task(
+                    f"powercrud.tasks.bulk_{operation}_task", "sample.Book", [], self.user.pk,
+                    user=self.user, sync=False, broker=broker, subject={"model": "auth.user"},
+                )
+                _, payload = broker.dequeue()[0]
+                package = SignedPackage.loads(payload)
+                identity = self.async_manager.get_task_identity(key)
+                expected = {"model": "sample.book", "operation": operation}
+                self.assertEqual(identity.execution.locator["subject"], expected)
+                self.assertEqual(package["_coordinator_identity"]["execution"]["locator"]["subject"], expected)
+                request = AuthenticatedFactory(delegate).get("/progress/", {"task_name": key})
+                self.assertEqual(SubjectManager.get_url().callback(request).status_code, 200)
+                self.assertFalse(can_access_task(SubjectManager(), request, identity, "request_stop"))
+        self._retain_identity(self.task_name, "no-subject")
+        request = AuthenticatedFactory(delegate).get("/progress/", {"task_name": self.task_name})
+        self.assertEqual(SubjectManager.get_url().callback(request).status_code, 404)
+
     def test_temporary_submission_owner_can_poll(self):
         """Owner-bound deferred submission status remains readable before enqueue."""
         self.async_manager.cache.set(submission_access_key(self.async_manager, self.task_name), requester(self.user), 60)
