@@ -472,7 +472,7 @@ class OperationMixin:
                             m2m_action = change_info.get("m2m_action")
                             m2m_values = change_info.get("m2m_values", [])
                             m2m_manager = getattr(obj, field)
-                            if protected and task.protect_resources is not None:
+                            if protected:
                                 if router.db_for_write(m2m_manager.through, instance=obj) != alias:
                                     raise ValidationError("Protected bulk writes must use a single database.")
 

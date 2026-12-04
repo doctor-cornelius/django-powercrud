@@ -513,11 +513,11 @@ def test_force_close_and_terminal_admission_are_ordered_on_supported_backends(
             with connection.cursor() as cursor:
                 cursor.execute(f"DROP TABLE IF EXISTS {connection.ops.quote_name(cache_table)}")
 
-def _exercise_routed_write(path, app_name, results):
+def _exercise_routed_write(path, app_name, results, *, rollback=False):
     """Exercise the optional app on a separate configured Django database."""
     import django
     from django.conf import settings
-    from django.db import connections
+    from django.db import connections, transaction
     from django.test import override_settings
 
     django.setup()
@@ -539,9 +539,63 @@ def _exercise_routed_write(path, app_name, results):
         "OPTIONS": {},
     }
     alias = "protected_writes"
-    with override_settings(
-        INSTALLED_APPS=[*settings.INSTALLED_APPS, app_name], DATABASE_ROUTERS=[RoutedWrites()],
-    ):
+    installed = [name for name in settings.INSTALLED_APPS if name != app_name]
+    if not rollback:
+        installed.append(app_name)
+    with override_settings(INSTALLED_APPS=installed, DATABASE_ROUTERS=[RoutedWrites()]):
+        if rollback:
+            from django.db import models
+            from powercrud.mixins.bulk_mixin import BulkMixin
+            from task_coordinator.config import CoordinatorConfig
+
+            class RoutedRecord(models.Model):
+                """An isolated model for proving the non-default write route."""
+
+                name = models.CharField(max_length=100)
+
+                class Meta:
+                    app_label = "f4_routed_test"
+
+            with connections[alias].schema_editor() as editor:
+                editor.create_model(RoutedRecord)
+            RoutedRecord.objects.using(alias).bulk_create([RoutedRecord(name="First"), RoutedRecord(name="Second")])
+            queryset = RoutedRecord.objects.order_by("pk")
+            effects = []
+            lease = SimpleNamespace(
+                attempt=uuid4().hex, check=lambda **kwargs: None,
+                reservations=SimpleNamespace(record_effects=lambda *args: effects.append(args[-1])),
+            )
+
+            def fail_after_first(current, total):
+                """Fail after confirming the first write took effect within the transaction."""
+                if current == 1:
+                    raise RuntimeError("Injected failure after the first routed write")
+
+            outcomes = []
+            config = CoordinatorConfig()
+            harness = BulkMixin()
+            for delete, fail in ((False, True), (True, True), (False, False), (True, False)):
+                callback = fail_after_first if fail else None
+                with task_context("routed-rollback", coordination_config=config):
+                    get_current_task().lease = lease
+                    if delete:
+                        result = harness._perform_bulk_delete(queryset, progress_callback=callback)
+                    else:
+                        result = harness._perform_bulk_update(
+                            queryset, bulk_fields=["name"], fields_to_update=["name"],
+                            field_data=[{"field": "name", "value": "Changed", "info": {"type": "CharField"}}],
+                            progress_callback=callback,
+                        )
+                connections[alias].close()
+                outcomes.append((result["success_records"], list(queryset.using(alias).values_list("name", flat=True))))
+            with task_context("routed-outer-commit", coordination_config=config):
+                get_current_task().lease = lease
+                with transaction.atomic(using=alias):
+                    with bulk_write_transaction(RoutedRecord, (), using=alias):
+                        RoutedRecord.objects.using(alias).create(name="Outer commit")
+                    assert len(effects) == 4, "Completing the inner write block must not record an outer commit"
+            results.put((outcomes, effects))
+            return
         from task_coordinator.write_guard.models import WriteGuard
 
         with connections[alias].schema_editor() as editor:
@@ -918,3 +972,90 @@ def test_optional_guard_uses_the_non_default_write_database(tmp_path):
         if child.is_alive():
             child.terminate()
             child.join(timeout=2)
+
+
+def test_unguarded_bulk_operations_roll_back_on_the_write_alias(tmp_path):
+    """A mid-operation failure must roll back managed update and delete on the routed database."""
+    from powercrud.async_write_protection import APP_NAME
+
+    context = get_context("spawn")
+    results = context.Queue()
+    child = context.Process(
+        target=_exercise_routed_write,
+        args=(str(tmp_path / "routed-rollback.sqlite3"), APP_NAME, results),
+        kwargs={"rollback": True},
+    )
+    child.start()
+    try:
+        outcomes, effects = results.get(timeout=15)
+        assert outcomes == [(0, ["First", "Second"])] * 2 + [(2, ["Changed", "Changed"]), (2, [])], (
+            "Routed update and delete must roll back after failure and commit on successful runs"
+        )
+        assert effects == ["rolled_back", "rolled_back", "committed", "committed", "committed"], (
+            "Each routed operation must record its actual transaction outcome"
+        )
+    finally:
+        child.join(timeout=2)
+        if child.is_alive():
+            child.terminate()
+            child.join(timeout=2)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_related_bulk_writes_share_the_managed_transaction(monkeypatch):
+    """Roll back through-table updates and cascades, and reject mismatched routing."""
+    from django.db import models, router
+    from powercrud.mixins.bulk_mixin import BulkMixin
+    from sample.models import Author, Book, Genre
+    from task_coordinator.context import get_current_task, task_context
+
+    authors = [Author.objects.create(name=f"Related author {index}") for index in range(2)]
+    genre = Genre.objects.create(name="Related genre")
+    books = [
+        Book.objects.create(
+            title=f"Related book {index}", isbn=str(uuid4().int)[:13], author=author,
+            pages=100, published_date=date(2020, 1, 1),
+        )
+        for index, author in enumerate(authors)
+    ]
+    through = Book.genres.through
+    monkeypatch.setattr(Book, "save", models.Model.save)
+    book_ids = [book.pk for book in books]
+    links = through.objects.filter(book_id__in=book_ids)
+    harness = BulkMixin()
+
+    def fail(current, total):
+        """Abort after the first affected object's related writes."""
+        if current == 1:
+            raise RuntimeError("Injected related-write failure")
+
+    def update(callback=None):
+        """Apply the same managed many-to-many change under the active router."""
+        return harness._perform_bulk_update(
+            Book.objects.filter(pk__in=book_ids).order_by("pk"),
+            bulk_fields=["genres"], fields_to_update=["genres"],
+            field_data=[{
+                "field": "genres", "value": None, "m2m_action": "add", "m2m_values": [genre.pk],
+                "info": {"is_m2m": True},
+            }], progress_callback=callback,
+        )
+
+    with task_context("related-rollback"):
+        get_current_task().lease = SimpleNamespace(attempt=uuid4().hex, check=lambda **kwargs: None)
+        assert update(fail)["success_records"] == 0, "The failed related update must report zero committed rows"
+        assert not links.exists(), "Rollback must remove the first through-table write"
+        route = router.db_for_write
+        with monkeypatch.context() as overrides:
+            overrides.setattr(
+                router, "db_for_write",
+                lambda model, **hints: "outside_write_transaction" if model is through else route(model, **hints),
+            )
+            rejected = update()
+            assert "single database" in str(rejected["errors"]), "The through-table alias must be rejected before writing"
+        assert update()["success_records"] == 2, "The same-alias update must succeed"
+        result = harness._perform_bulk_delete(
+            Author.objects.filter(pk__in=[author.pk for author in authors]).order_by("pk"), progress_callback=fail,
+        )
+        assert result["success_records"] == 0, "A failed cascade must report zero committed deletes"
+        assert Book.objects.filter(pk__in=book_ids).count() == 2, "Rollback must restore both related books"
+        assert links.count() == 2, "Rollback must restore both through-table rows"
