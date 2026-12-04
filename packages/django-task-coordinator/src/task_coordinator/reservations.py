@@ -64,6 +64,17 @@ class Reservations:
         """Treat the reservation deadline as independent of marker retention."""
         return job and job["state"] not in {"closed", "expired", "rejected"} and job["deadline"] > time()
 
+    @staticmethod
+    def _unclaimed(job):
+        """Require positive zero-claim evidence from the matching reservation."""
+        count = job.get("attempt_count")
+        return (
+            type(count) is int
+            and count == 0
+            and job.get("attempt") is None
+            and not job.get("was_running")
+        )
+
     def _create(self, task, execution=None):
         """Create a reservation or reuse the current explicit direct reservation."""
         from .state import retired_key
@@ -94,25 +105,12 @@ class Reservations:
         return self._create(task, execution)
 
     def _owner_live(self, owner):
-        """Resolve the owning reservation for a resource record."""
+        """Read whether a resource record still blocks another acquisition."""
         task, token, operation = owner
         task_key = self._task_key(task)
         job = self.store.get(task_key)
-        if not job or job["owner"] != token or job["state"] in {"closed", "expired"}:
+        if not job or job["owner"] != token or not self._live(job):
             return False
-        if not self._live(job):
-            def expire(current):
-                if current and current["owner"] == token and not self._live(current):
-                    if current["state"] not in {"expired", "closed", "rejected"}:
-                        current = {**current, "state": "expired", "was_running": current["state"] == "running"}
-                    return current, False
-                return current, bool(current and current["owner"] == token)
-
-            if not self.store.change(task_key, expire):
-                return False
-            job = self.store.get(task_key)
-            if not job or job["owner"] != token or job["state"] in {"closed", "expired"}:
-                return False
         pending = job["pending"]
         return operation in job["resources"].values() or bool(pending and pending[0] == operation)
 
@@ -282,7 +280,7 @@ class Reservations:
                 or job.get("execution") != execution
                 or (owner is not None and job["owner"] != owner)
                 or job.get("state") not in {"queued", "expired"}
-                or job.get("was_running", False)
+                or not self._unclaimed(job)
                 or job.get("deadline", 0) > time()
             ):
                 return job, None
@@ -313,8 +311,8 @@ class Reservations:
             if not job or job["execution"] != execution or job["state"] in {"closed", "rejected", "terminal"}:
                 return job, ("suppressed", None)
             if not self._live(job):
-                running = job["state"] == "running" or job.get("was_running")
-                return {**job, "state": "rejected", "was_running": running}, ("expired_running" if running else "expired", None)
+                disposition = "expired" if self._unclaimed(job) else "expired_running"
+                return {**job, "state": "rejected"}, (disposition, None)
             if job["state"] == "running" or (job["state"] == "stopped" and (
                 not retry or not job["retryable"] or (max_attempts and job["attempt_count"] >= max_attempts)
             )):

@@ -11,6 +11,7 @@ from pathlib import Path
 from queue import Queue
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
+from unittest.mock import patch
 
 from django.conf import settings
 from django.db import connection
@@ -25,6 +26,53 @@ from task_coordinator.tracking import AsyncDashboardConfig
 
 class TestLaunchDelivery(TransactionTestCase):
     """Use the real ORM broker and run q2 worker and monitor in a child process."""
+
+    def test_reconciliation_distinguishes_ended_attempt_from_unclaimed_expiry(self):
+        """An elapsed deadline cannot erase a successful claim."""
+        from django_q.brokers.orm import ORM
+
+        from task_coordinator.reservations import Reservations
+
+        manager = CoordinatorAsyncManager()
+        reservations = Reservations(manager)
+        jobs = {}
+        for started in (True, False):
+            task_key = uuid.uuid4().hex
+            resource = uuid.uuid4()
+            conflicts = {"test.Book": {resource}}
+            broker = ORM()
+            broker.list_key = task_key
+            self.addCleanup(broker.purge_queue)
+            manager.launch(
+                "coordinator_tests.workers.raise_task_exception", "Unexpected invocation",
+                task_key=task_key, conflict_ids=conflicts,
+                execution_options={"broker": broker, "sync": False},
+            )
+            identity = manager.get_task_identity(task_key)
+            if started:
+                status, attempt = reservations.claim(task_key, identity.execution.id, False, 0)
+                self.assertEqual(status, "claimed", "The worker must acquire an attempt before reporting its end")
+                self.assertEqual(reservations.stop(task_key, attempt, retryable=False), (True, False))
+            key = reservations._task_key(task_key)
+            jobs[started] = (task_key, conflicts, key, reservations.store.get(key))
+
+        deadline = max(job["deadline"] for _, _, _, job in jobs.values())
+        with patch("task_coordinator.reservations.time", return_value=deadline + 1):
+            for _, conflicts, key, before in jobs.values():
+                manager.check_conflict(conflicts)
+                self.assertEqual(
+                    reservations.store.get(key), before,
+                    "Reading a resource conflict must not modify the reservation",
+                )
+            summary = manager.cleanup_completed_tasks()
+
+        started_key = jobs[True][0]
+        queued_key = jobs[False][0]
+        self.assertNotIn(started_key, summary["cleaned"], "An ended attempt with unknown effects cannot expire as unclaimed")
+        self.assertEqual(
+            summary["cleaned"][queued_key]["reason"], "reservation expired before worker start",
+            "A matching zero-claim reservation must expire normally",
+        )
 
     def test_independent_tracked_job_through_delivery_and_cleanup(self):
         """Follow one coordinator job from reservation through persisted completion."""

@@ -33,6 +33,14 @@ The external reviewer approved commit `6290425a` with no blockers. The user appr
 - Put expiry and reclamation behind explicit guarded operations. Verify that inspection cannot mutate lifecycle state and that renew, claim, expiry and replacement cannot trample a newer owner. Exercise unconfirmed submission and both orderings of force-close and late completion.
 - Keep transition rules inspectable independently of q2 and the cache. Use the coordinator suite for rule and race checks.
 
+#### Started-attempt expiry regression
+
+The dev Compose coordinator test reproduced the original read mutation. A conflict lookup after the deadline rewrote a stopped reservation with one claim to `expired` and set `was_running` to false. The queue expiry predicate used that flag instead of checking the retained claim count.
+
+Conflict reads now leave the record unchanged. The queue expiry and delivery admission paths require positive zero-claim evidence before reporting that a task never started. The regression exercises reconciliation after the read and includes a matching, genuinely unclaimed reservation as the control.
+
+In dev Compose, `./runtests --pytest --suite coordinator packages/django-task-coordinator/tests/coordinator_tests/test_launch_delivery.py` passed all seven tests with no skips. This selection used the coordinator test settings, file-based coordination cache, and ORM broker.
+
 ### Phase F3 — Verify q2 duplicate and final delivery
 
 - Pair operator receipt recovery with cache-capacity guidance and validation. Record operator recovery counts and cache configuration for each run, including the case where DatabaseCache culling removes execution identity.
