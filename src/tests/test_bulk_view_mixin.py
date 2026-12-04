@@ -585,8 +585,10 @@ def test_async_bulk_update_submits_pickle_safe_field_metadata(rf, monkeypatch):
 @pytest.mark.parametrize("outcome", ["commit", "rollback", "savepoint", "rejected", "uncertain"])
 def test_bulk_submission_runs_only_after_commit(rf, monkeypatch, delete_selected, outcome):
     """Exercise real commit and savepoint boundaries with a separate reader connection."""
+    from django.contrib.auth import get_user_model
+
     request = make_htmx_request(rf, method="post")
-    request.user = SimpleNamespace(id=1, is_anonymous=False)
+    request.user = get_user_model().objects.create_user(username=f"bulk-{outcome}")
     view = HarnessView(request)
     manager = AsyncManager()
     task_key = manager.generate_task_name()
@@ -656,7 +658,9 @@ def test_bulk_submission_runs_only_after_commit(rf, monkeypatch, delete_selected
         "The submission must run once and a separate reader must see the committed row."
     )
     if outcome in {"rejected", "uncertain"}:
-        poll = progress_view(manager_factory=lambda: manager)(rf.get("/", {"task_name": task_key}))
+        poll_request = rf.get("/", {"task_name": task_key})
+        poll_request.user = request.user
+        poll = progress_view(manager_factory=lambda: manager)(poll_request)
         result = json.loads(poll.content)
         assert result["reason"] == f"submission_{outcome}", "Deferred errors must reach progress."
         assert result["terminal"] is False, "Submission evidence must not imply an execution outcome."

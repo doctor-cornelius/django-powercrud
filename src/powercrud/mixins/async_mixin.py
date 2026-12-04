@@ -551,6 +551,11 @@ class AsyncMixin:
             database_alias = router.db_for_read(self.model)
             connection = transaction.get_connection(using=database_alias)
             if connection.in_atomic_block:
+                from powercrud.async_progress import requester, submission_access_key
+
+                actor = requester(user)
+                if actor is not None:
+                    async_manager.cache.set(submission_access_key(async_manager, task_name), actor, timeout=60)
                 response = self.async_queue_waiting_for_commit(request, task_name, selected_ids)
                 transaction.on_commit(submit_after_commit, using=database_alias)
                 return response

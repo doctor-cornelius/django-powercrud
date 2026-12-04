@@ -63,6 +63,21 @@ This distinction is intentional: PowerCRUD owns task coordination, progress, and
 3. **Completion hook** – `powercrud.async_hooks.task_completion_hook` resolves the manager again, removes locks/progress, emits lifecycle events (`complete`, `fail`, always followed by `cleanup`), and persists any dashboard data.
 4. **Cleanup** – `AsyncManager.cleanup_completed_tasks()` and the `pcrud_cleanup_async` command reconcile active and indexed entries using terminal evidence and release only the task's own resources. A missing q2 result leaves execution uncertain. Cleanup remains available when new launches are disabled; interrupted cleanup is retried from its retained journal.
 
+### Access to task progress
+
+The authenticated user who launched a task can poll its progress. A task key
+alone grants no access. Applications can explicitly delegate access using
+`AsyncManager.grant_async_task_access(request, identity, action)` on the manager
+bound to their progress URL. Grants for `view_progress` and `request_stop` are
+separate. Existing tasks without a retained launch user require a delegation.
+
+The progress endpoint returns a safe summary by default. Applications may use
+`AsyncManager.get_async_progress_details(request, identity, observation)` to
+select a small JSON object for `outcome.extra` after access has been checked.
+Only return fields the requester is allowed to see. Polling supports GET and
+CSRF-protected POST. A deferred launch gives its owner temporary read-only
+access to the submission status.
+
 ### Cache design
 
 The coordinator keeps a shared active registry and a record of the resources held by each reservation. It releases resources only while the matching reservation still owns them. One task can register overlapping sets of descendant resources. Progress remains available through the existing progress endpoint.

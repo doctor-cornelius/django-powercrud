@@ -286,6 +286,14 @@ class AsyncManager(TaskCoordinator):
                 return AsyncDashboardConfig(**config)
         return config
 
+    def grant_async_task_access(self, request, identity, action):
+        """Allow a host application to grant access to a specific execution and action."""
+        return False
+
+    def get_async_progress_details(self, request, identity, observation):
+        """Select additional client-safe details for an authorised progress response."""
+        return {}
+
     @classmethod
     def as_view(cls, template_name=None):
         """Bind the PowerCRUD manager factory to the reusable progress endpoint."""
