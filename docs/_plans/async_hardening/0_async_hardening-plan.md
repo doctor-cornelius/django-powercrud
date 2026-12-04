@@ -86,5 +86,6 @@ Detailed work: [Phase C plan](phase_C/phase_C_plan.md) and [notes](phase_C/phase
 
 1. 🔳 Run the portable concurrency acceptance on PostgreSQL and exercise large overlapping tasks in a designated SQL Server test environment. Benchmark representative workloads against the cache-based baseline and record the exact backend coverage.
 2. 🔳 Verify built artifacts, real q2 delivery, the standalone example and PowerCRUD integrations, including authorised progress and stop, synchronous dependency-free use and both template packs.
-3. 🔳 Rehearse a drained cutover and rollback with documented queue, schedule, migration and old-process checks. Review the concurrency, compatibility, migration and simplification evidence before publication.
-4. 🔳 Publish the coordinator as 0.x from the monorepo, then release PowerCRUD against the verified artifact with a single production cutover for coordinated users.
+3. 🔳 Rehearse a drained cutover and rollback using a draft downstream upgrade guide. Record the queue, schedule, migration and old-process checks, and carry rehearsal corrections into H4.
+4. 🔳 Update and verify the stable coordinator and PowerCRUD async documentation, including configuration and examples. Finalise the rehearsed upgrade guide and both packages' release notes. Obtain the user's review of the coordinator introduction and upgrade guide before publication. [H4 scope and acceptance](0_async_hardening-notes.md#h4--update-stable-documentation-before-publication)
+5. 🔳 Publish the coordinator as 0.x from the monorepo, then release PowerCRUD against the verified artifact with a single production cutover for coordinated users.
