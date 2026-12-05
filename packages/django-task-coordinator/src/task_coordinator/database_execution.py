@@ -2,13 +2,13 @@
 
 from contextlib import contextmanager
 from datetime import timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from django.db import DatabaseError, transaction
 from django.db.models import DateTimeField, ExpressionWrapper, Q
 from django.db.models.functions import Now
 
-from .database_resources import ResourceContention, initialize_resources, reserve_resources
+from .database_resources import ResourceContention, initialize_resources, release_resources, reserve_resources
 from .models import Attempt, AttemptGate, Execution, PendingAccess, Resource
 
 
@@ -98,6 +98,38 @@ def renew_attempt(alias, execution_id, attempt_id, *, ttl):
         return Attempt.objects.using(alias).filter(
             pk=attempt_id, execution_id=execution_id, lease_expires_at__gt=Now(), ended_at__isnull=True,
         ).update(lease_expires_at=_lease_deadline(ttl)) == 1
+
+
+def request_stop(alias, execution_id, attempt_id):
+    """Order an exact-target Stop against first claim and retry admission."""
+    with transaction.atomic(using=alias):
+        execution = Execution.objects.using(alias).select_for_update().filter(pk=execution_id).first()
+        if execution is None:
+            return "missing"
+        if execution.current_attempt != attempt_id:
+            return "stale"
+        if execution.state in {"closed", "outcome_recorded"}:
+            return "final"
+        if attempt_id is None:
+            if execution.state != "queued" or execution.claim_count:
+                return "stale"
+            release_resources(
+                alias, execution.evidence["initial_resources"], execution.pk,
+                UUID(execution.evidence["resource_generation"]),
+            )
+            execution.state = "closed"
+            execution.evidence = {**execution.evidence, "closure_reason": "cancelled", "released": True}
+            execution.save(using=alias, update_fields=["state", "evidence"])
+            return "cancelled"
+        attempt = Attempt.objects.using(alias).filter(pk=attempt_id, execution_id=execution_id)
+        if not attempt.exists():
+            return "missing"
+        attempt.filter(stopped_at__isnull=True).update(stopped_at=Now())
+        if execution.state == "retry_eligible":
+            execution.state = "closed"
+            execution.evidence = {**execution.evidence, "closure_reason": "retry_stopped"}
+            execution.save(using=alias, update_fields=["state", "evidence"])
+        return "accepted"
 
 
 def _lock_gate(alias, attempt_id):

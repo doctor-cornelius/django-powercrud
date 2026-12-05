@@ -10,7 +10,7 @@ from django.test import TransactionTestCase
 from django.utils import timezone
 
 from task_coordinator.database_execution import (
-    claim_execution, create_attempt, guarded_write, prepare_execution, reconcile_gate, renew_attempt,
+    claim_execution, create_attempt, guarded_write, prepare_execution, reconcile_gate, renew_attempt, request_stop,
 )
 from task_coordinator.database_resources import ResourceContention
 from task_coordinator.models import AttemptGate, CoordinationLock, Execution, PendingAccess, Resource
@@ -103,6 +103,10 @@ class DatabaseExecutionTests(TransactionTestCase):
             try:
                 self.assertTrue(entered.wait(5), "Worker must acquire its gate")
                 self.assertTrue(renew_attempt("default", execution.pk, attempt.pk, ttl=60), "Renewal must proceed")
+                self.assertEqual(
+                    request_stop("default", execution.pk, attempt.pk), "accepted",
+                    "Stop must proceed while the worker holds its gate",
+                )
                 with self.assertRaises(ResourceContention):
                     reconcile_gate("default", attempt.pk, lambda marker: marker)
             finally:
@@ -110,3 +114,10 @@ class DatabaseExecutionTests(TransactionTestCase):
             writer.result(timeout=5)
         self.assertTrue(reconcile_gate("default", attempt.pk, lambda marker: marker), "Recovery must see the commit")
         self.assertTrue(Resource.objects.filter(pk="effect").exists(), "Covered mutation must be committed")
+
+    def test_queued_cancellation_releases_before_claim(self):
+        """Close queued admission and release exact ownership together."""
+        execution = self.prepare("first", {"resource"})
+        self.assertEqual(request_stop("default", execution.pk, None), "cancelled", "Queued execution must cancel")
+        self.assertIsNone(claim_execution("default", execution.pk, ttl=60, max_attempts=1), "Cancelled work must not claim")
+        self.assertIsNone(Resource.objects.get(pk="resource").execution_id, "Cancelled work must release ownership")
