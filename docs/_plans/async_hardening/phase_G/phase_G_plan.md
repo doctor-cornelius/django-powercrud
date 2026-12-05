@@ -1,0 +1,39 @@
+# Phase G — Replace authoritative cache storage
+
+## Status
+
+🔳 Planning drafted. G1–G5 are open. [Phase G parent tasks](../0_async_hardening-plan.md#phase-g--replace-authoritative-cache-storage) · [Phase G notes](phase_G_notes.md)
+
+## Next
+
+Review and approve G1 before implementation. Record design decisions, evidence and the implementation sequence in the [Phase G notes](phase_G_notes.md#plan-phases).
+
+## G1 — Review the guarded-write design before implementation
+
+1. 🔳 **G1.1** Agree the supported write aliases, transaction scope, isolation levels and routed dependent writes. The implementer records the alias and transaction map, supported combinations and rejection or uncertainty rules. The reviewer checks the map against the normal write paths.
+2. 🔳 **G1.2** Show how the covered writes and commit marker commit or roll back together on the actual write alias. Specify how recovery fences out the old attempt before interpreting an absent marker. The implementer supplies the lock, visibility and failure-order traces. The external reviewer checks both sides of handover and the mismatched-alias case.
+3. 🔳 **G1.3** Review the row-lock and state storage candidates, stop and renewal interactions, and the backend proof matrix. The implementer records the proposed schema, field comparison against F6 and evidence requirements. The external reviewer records findings and the user approves the design and support scope before product code starts.
+
+## G2 — Replace authoritative cache records with coordinator-owned database tables
+
+1. 🔳 **G2.1** Implement durable execution, attempt, resource and access records and their conditional transitions. The implementer records database-fixture results for atomic multi-resource acquisition, duplicate and first-claim races, uncertain submission, competing stop and retry, exact-attempt renewal and matching release.
+2. 🔳 **G2.2** Implement and verify commit evidence, reconciliation, replacement and stale-worker rollback. The implementer records separate-connection results on each backend in scope, with the actual write alias, isolation, lock order, committed rows and fence outcome. The external reviewer checks that a stale worker either rolls back or leaves a commit for recovery to discover before replacement.
+3. 🔳 **G2.3** Verify exclusion for overlapping and disjoint batches, dynamically added descendants and competing form, inline and delete writes. The implementer records separate-connection tests and real POST outcomes for both handover orders, matching guard coverage, replacement cleanup, and exact-owner release or audited override for unresolved cases.
+
+## G3 — Set deadlines and retention and verify recovery and replacement
+
+1. 🔳 **G3.1** Set queue, envelope, lease, retry, reconciliation, publication and retention policies and agree delivery identity retention and task-key reuse. The implementer records the proposed values and runs database-clock skew checks and real q2 receipt and reuse cases. The user approves the values, supported broker assumptions and the policy for an unbounded redelivery horizon.
+2. 🔳 **G3.2** Verify retirement with missing and stale progress payloads and block retirement when durable ownership or admission evidence is inconsistent. The implementer records active, uncertain, final and missing-record cases, the drain requirement for legacy work, and an audited recovery procedure for stranded matching ownership.
+3. 🔳 **G3.3** Recover interrupted outcome publication and external cleanup independently, and protect the at-most-one completion callback attempt. The implementer records fault-injection results and real q2 delivery evidence for each obligation, including duplicate receipts and expired public results.
+4. 🔳 **G3.4** Review the replacement protections before consolidating WriteGuard or retiring cache mechanisms. The external reviewer checks G2 and G3 evidence and records the covered configurations and any remaining gaps. The user approves the resulting guard disposition.
+
+## G4 — Measure resource and query costs
+
+1. 🔳 **G4.1** Measure baseline and database-backed runs on representative small, large, mixed-resource and overlapping batches. The implementer records commits, workload, actual queries, timings, lock waits and connections on the tested backends.
+2. 🔳 **G4.2** Address material contention, batching, backend parameter limits and connection-lifetime risks. The implementer records before-and-after measurements and runs the lifecycle and rollback cases again where a cost change affects the write path. The reviewer checks the remaining costs and their effect on stop, renewal and handover.
+
+## G5 — Verify removal of the cache-backed coordination store
+
+1. 🔳 **G5.1** Resolve every F6 inventory item through deletion or retention with a written justification approved by the user. The implementer records the disposition, replacement guarantee, code reference and verification evidence against each F6 row.
+2. 🔳 **G5.2** Publish the measured comparison against the F6 baseline and demonstrate zero cache-dependent correctness paths, including authorisation. The implementer records the source and runtime comparisons and cache-unavailable, cache-evicted and stale-cache results. The external reviewer checks the correctness-path audit and the user reviews the comparison.
+3. 🔳 **G5.3** Delete the cache-backed coordination store as a fallback. Any exception requires explicit user approval and a stated reason. The implementer records the removed entry points, compatibility readers and settings, and the final no-fallback verification. The reviewer confirms the code and configuration match the recorded disposition.
