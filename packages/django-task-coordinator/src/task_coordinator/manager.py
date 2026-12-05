@@ -828,7 +828,7 @@ class TaskCoordinator:
             config = CoordinatorConfig.from_snapshot(identity.coordination)
             terminal_record = get_terminal_record(config, identity)
             reservations = Reservations(self)
-            job = reservations.store.get(reservations._task_key(task_key))
+            job = reservations.read(task_key)
             if job and job.get("execution") != identity.execution.id:
                 job = None
             if terminal_record is None and job and (admitted := job.get("terminal_completion")):
@@ -925,7 +925,7 @@ class TaskCoordinator:
             elif lookup.kind == "found" and lookup.completion is not None:
                 completion = self._q2_adapter.finalize_completion(lookup.completion, identity=identity)
                 if completion.finality:
-                    current = reservations.store.get(reservations._task_key(task_key))
+                    current = reservations.read(task_key)
                     if current and (
                         current.get("execution") != identity.execution.id
                         or current["state"] in {"closed", "expired"}
@@ -1083,7 +1083,7 @@ class TaskCoordinator:
             register_task(config, task_key)
 
         reservations = Reservations(manager)
-        job = reservations.store.get(reservations._task_key(task_key))
+        job = reservations.read(task_key)
         execution = identity.execution.id
         if job and job["execution"] not in (None, execution):
             detail = "matching reservation ownership could not be established"
@@ -1173,7 +1173,7 @@ class TaskCoordinator:
         if completion.execution and completion.execution.id != identity.execution.id:
             raise ValueError("Completion execution does not match retained identity")
         reservations = Reservations(self)
-        job = reservations.store.get(reservations._task_key(identity.task_key))
+        job = reservations.read(identity.task_key)
         managed = identity.execution.locator.get("lease_managed") or (job and job["execution"] is not None)
         if managed:
             if completion.finished_at is None:
@@ -1206,7 +1206,7 @@ class TaskCoordinator:
             return {"status": "uncertain", "reason": "task identity missing or expired"}
 
         reservations = Reservations(manager)
-        job = reservations.store.get(reservations._task_key(task_key))
+        job = reservations.read(task_key)
         execution = identity.execution.id
         if job is None or job.get("execution") != execution:
             return {"status": "uncertain", "reason": "matching reservation ownership could not be established"}
@@ -1413,7 +1413,7 @@ class TaskCoordinator:
             lease = context.lease if context and context.task_name == task_name else None
             if lease is not None:
                 lease.check()
-            reservation = reservations.store.get(reservations._task_key(task_name))
+            reservation = reservations.read(task_name)
             if reservation and reservation.get("state") in {"closed", "terminal"}:
                 return
             identity = self.get_task_identity(task_name)
@@ -1431,7 +1431,7 @@ class TaskCoordinator:
                 except Exception:
                     self.cache.delete(progress_key)
                     return
-            reservation = reservations.store.get(reservations._task_key(task_name))
+            reservation = reservations.read(task_name)
             retired = self.cache.get(retired_key(self.get_coordination_config(), task_name)) is not None
             if retired or (reservation and reservation.get("state") in {"closed", "terminal"}):
                 self.cache.delete(progress_key)

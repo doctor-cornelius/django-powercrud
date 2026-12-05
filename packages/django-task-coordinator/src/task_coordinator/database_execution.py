@@ -12,6 +12,10 @@ from .database_resources import ResourceContention, initialize_resources, releas
 from .models import Attempt, AttemptGate, Execution, PendingAccess, Resource
 
 
+class StopRequested(ResourceContention):
+    """An exact Stop request interrupted the guarded operation."""
+
+
 def prepare_execution(alias, *, namespace, identity, keys, queue_deadline, envelope_deadline):
     """Persist identity and ownership before making a delivery visible."""
     keys = set(keys)
@@ -163,3 +167,101 @@ def reconcile_gate(alias, attempt_id, settle):
         if gate.barred_at is None:
             AttemptGate.objects.using(alias).filter(pk=attempt_id).update(barred_at=Now())
         return settle(gate.committed_at is not None)
+
+
+def check_attempt(alias, execution_id, attempt_id):
+    """Verify admission, ownership and Stop on the writer's own connection."""
+    execution = Execution.objects.using(alias).filter(
+        pk=execution_id, current_attempt=attempt_id, state="running",
+    ).first()
+    attempt = Attempt.objects.using(alias).filter(
+        pk=attempt_id, execution_id=execution_id, lease_expires_at__gt=Now(), ended_at__isnull=True,
+    ).first()
+    if execution is None or attempt is None or not _owns_initial_resources(alias, execution):
+        raise ResourceContention("The attempt no longer owns its covered work.")
+    if attempt.stopped_at is not None:
+        raise StopRequested("Stop was requested for this attempt.")
+
+
+@contextmanager
+def guarded_attempt(alias, execution_id, attempt_id):
+    """Apply the full entry and final checks around covered mutations."""
+    def checkpoint():
+        """Recheck the exact attempt at transaction entry and before commit."""
+        check_attempt(alias, execution_id, attempt_id)
+
+    with guarded_write(alias, attempt_id, checkpoint):
+        yield checkpoint
+
+
+def recover_expired_attempt(alias, execution_id, attempt_id):
+    """Record covered effects after fencing an expired current attempt."""
+    with transaction.atomic(using=alias, durable=True):
+        gate = _lock_gate(alias, attempt_id)
+        execution = Execution.objects.using(alias).select_for_update().filter(
+            pk=execution_id, current_attempt=attempt_id,
+            state__in=("running", "ownership_lost", "ended", "closed"),
+        ).first()
+        if execution is None:
+            return None
+        attempts = Attempt.objects.using(alias).filter(pk=attempt_id, execution_id=execution_id)
+        attempt = attempts.filter(Q(lease_expires_at__lte=Now()) | Q(ended_at__isnull=False)).first()
+        if attempt is None:
+            return None
+        if gate.barred_at is None:
+            AttemptGate.objects.using(alias).filter(pk=attempt_id).update(barred_at=Now())
+        effects = "committed" if gate.committed_at is not None else "rolled_back"
+        previous = attempt.evidence.get("effects")
+        if previous and previous != effects:
+            attempts.update(evidence={**attempt.evidence, "conflicting_effects": [previous, effects]})
+            return None
+        attempts.update(evidence={**attempt.evidence, "effects": effects})
+        if effects == "committed" and execution.state != "closed":
+            execution.state = "outcome_recorded"
+            execution.save(using=alias, update_fields=["state"])
+        elif execution.state == "running":
+            execution.state = "ownership_lost"
+            execution.save(using=alias, update_fields=["state"])
+        return effects
+
+
+def release_fenced_execution(alias, execution_id, attempt_id, *, actor=None, reason=None):
+    """Release exact ownership after covered commit or an audited guarded override."""
+    if (actor is None) != (reason is None) or reason == "":
+        raise ValueError("A guarded override requires an actor and reason.")
+    with transaction.atomic(using=alias, durable=True):
+        gate = _lock_gate(alias, attempt_id)
+        execution = Execution.objects.using(alias).select_for_update().filter(
+            pk=execution_id, current_attempt=attempt_id,
+        ).first()
+        if execution is None or not Attempt.objects.using(alias).filter(
+            pk=attempt_id, execution_id=execution_id,
+        ).exists():
+            return False
+        if execution.evidence.get("released"):
+            return True
+        committed = gate.committed_at is not None
+        if actor is None and (not committed or gate.barred_at is None):
+            return False
+        if not _owns_initial_resources(alias, execution):
+            return False
+        keys = set(Resource.objects.using(alias).filter(execution_id=execution_id).values_list("pk", flat=True))
+        generation = UUID(execution.evidence["resource_generation"])
+        release_resources(alias, keys, execution_id, generation)
+        if gate.barred_at is None:
+            AttemptGate.objects.using(alias).filter(pk=attempt_id).update(barred_at=Now())
+        evidence = {**execution.evidence, "released": True}
+        if actor is not None:
+            from django.utils import timezone
+
+            evidence["release_override"] = {
+                "actor": actor, "reason": reason, "at": timezone.now().isoformat(),
+                "execution": execution_id, "attempt": attempt_id, "generation": str(generation),
+                "resources": sorted(keys), "effects": "committed" if committed else "unconfirmed",
+            }
+        if committed:
+            evidence["covered_effects"] = "committed"
+        execution.state = "closed"
+        execution.evidence = evidence
+        execution.save(using=alias, update_fields=["state", "evidence"])
+        return True

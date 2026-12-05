@@ -10,10 +10,11 @@ from django.test import TransactionTestCase
 from django.utils import timezone
 
 from task_coordinator.database_execution import (
-    claim_execution, create_attempt, guarded_write, prepare_execution, reconcile_gate, renew_attempt, request_stop,
+    claim_execution, create_attempt, guarded_attempt, guarded_write, prepare_execution,
+    reconcile_gate, recover_expired_attempt, release_fenced_execution, renew_attempt, request_stop,
 )
 from task_coordinator.database_resources import ResourceContention, ordinary_write
-from task_coordinator.models import AttemptGate, CoordinationLock, Execution, PendingAccess, Resource
+from task_coordinator.models import Attempt, AttemptGate, CoordinationLock, Execution, PendingAccess, Resource
 
 
 class DatabaseExecutionTests(TransactionTestCase):
@@ -121,6 +122,37 @@ class DatabaseExecutionTests(TransactionTestCase):
         self.assertEqual(request_stop("default", execution.pk, None), "cancelled", "Queued execution must cancel")
         self.assertIsNone(claim_execution("default", execution.pk, ttl=60, max_attempts=1), "Cancelled work must not claim")
         self.assertIsNone(Resource.objects.get(pk="resource").execution_id, "Cancelled work must release ownership")
+
+    def test_expired_attempt_recovery_records_commit_and_bars_return(self):
+        """Recover a commit even when the worker did not report its result."""
+        execution = self.prepare("first", {"resource"})
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=2)
+        with guarded_attempt("default", execution.pk, attempt.pk):
+            Resource.objects.create(pk="effect")
+        self.assertIsNone(
+            recover_expired_attempt("default", execution.pk, attempt.pk),
+            "Recovery must leave a still-admitted attempt alone",
+        )
+        Attempt.objects.filter(pk=attempt.pk).update(lease_expires_at=timezone.now() - timedelta(seconds=1))
+        self.assertEqual(
+            recover_expired_attempt("default", execution.pk, attempt.pk), "committed",
+            "Recovery must read the exact attempt's committed marker",
+        )
+        execution.refresh_from_db()
+        self.assertEqual(execution.state, "outcome_recorded", "A committed execution must close retry admission")
+        self.assertTrue(
+            release_fenced_execution("default", execution.pk, attempt.pk),
+            "A recovered commit can release its exact resources",
+        )
+        replacement = self.prepare("replacement", {"resource"})
+        self.assertTrue(release_fenced_execution("default", execution.pk, attempt.pk), "Old release must be idempotent")
+        self.assertEqual(
+            Resource.objects.get(pk="resource").execution_id, replacement.pk,
+            "Repeated release must preserve replacement ownership",
+        )
+        with self.assertRaises(ResourceContention):
+            with guarded_attempt("default", execution.pk, attempt.pk):
+                self.fail("A recovered attempt cannot enter the writer again")
 
     def test_ordinary_write_excludes_overlapping_preparation(self):
         """Both submission and an ordinary writer use the same resource lock."""
