@@ -1,11 +1,17 @@
 """Verify the atomicity of the durable coordinator primitives."""
 
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from threading import Event
 from types import SimpleNamespace
 
-from django.db import transaction
+from django.db import connection, connections, transaction
 from django.test import TransactionTestCase
+from django.utils import timezone
 
-from task_coordinator.database_execution import create_attempt, guarded_write, prepare_execution, reconcile_gate
+from task_coordinator.database_execution import (
+    claim_execution, create_attempt, guarded_write, prepare_execution, reconcile_gate, renew_attempt,
+)
 from task_coordinator.database_resources import ResourceContention
 from task_coordinator.models import AttemptGate, CoordinationLock, Execution, PendingAccess, Resource
 
@@ -24,9 +30,10 @@ class DatabaseExecutionTests(TransactionTestCase):
             task_key=key,
             to_mapping=lambda: {"task_key": key},
         )
+        deadline = timezone.now() + timedelta(minutes=1)
         return prepare_execution(
             "default", namespace="tests", identity=identity, keys=resources,
-            queue_deadline=None, envelope_deadline=None,
+            queue_deadline=deadline, envelope_deadline=deadline,
         )
 
     def test_conflicting_preparation_leaves_no_partial_ownership(self):
@@ -60,3 +67,46 @@ class DatabaseExecutionTests(TransactionTestCase):
         with self.assertRaises(ResourceContention):
             with guarded_write("default", attempt.pk, lambda: None):
                 self.fail("A reconciled attempt must never re-enter")
+
+    def test_claim_and_renew_require_current_ownership(self):
+        """Suppress duplicate claims and reject renewal after ownership changes."""
+        execution = self.prepare("first", {"resource"})
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=2)
+        self.assertIsNotNone(attempt, "Prepared work must be admissible")
+        self.assertIsNone(claim_execution("default", execution.pk, ttl=60, max_attempts=2), "Duplicate must not claim")
+        self.assertTrue(renew_attempt("default", execution.pk, attempt.pk, ttl=60), "Exact owner must renew")
+        Resource.objects.filter(pk="resource").update(execution_id=None)
+        self.assertFalse(renew_attempt("default", execution.pk, attempt.pk, ttl=60), "Lost ownership must prevent renewal")
+
+    def test_recovery_cannot_fence_a_worker_with_an_open_write(self):
+        """Prove the open gate excludes recovery while permitting lease renewal."""
+        if connection.vendor != "postgresql":
+            self.skipTest("Requires PostgreSQL row locks")
+        execution = self.prepare("first", {"resource"})
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+        entered = Event()
+        finish = Event()
+
+        def write():
+            """Hold the gate on a separate connection until the test releases it."""
+            try:
+                with guarded_write("default", attempt.pk, lambda: None):
+                    Resource.objects.create(pk="effect")
+                    entered.set()
+                    if not finish.wait(10):
+                        raise RuntimeError("Test did not release the writer")
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            writer = executor.submit(write)
+            try:
+                self.assertTrue(entered.wait(5), "Worker must acquire its gate")
+                self.assertTrue(renew_attempt("default", execution.pk, attempt.pk, ttl=60), "Renewal must proceed")
+                with self.assertRaises(ResourceContention):
+                    reconcile_gate("default", attempt.pk, lambda marker: marker)
+            finally:
+                finish.set()
+            writer.result(timeout=5)
+        self.assertTrue(reconcile_gate("default", attempt.pk, lambda marker: marker), "Recovery must see the commit")
+        self.assertTrue(Resource.objects.filter(pk="effect").exists(), "Covered mutation must be committed")

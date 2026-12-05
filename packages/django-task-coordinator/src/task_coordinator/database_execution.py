@@ -1,13 +1,15 @@
 """Atomic preparation and attempt transactions for the database store."""
 
 from contextlib import contextmanager
+from datetime import timedelta
 from uuid import uuid4
 
 from django.db import DatabaseError, transaction
+from django.db.models import DateTimeField, ExpressionWrapper, Q
 from django.db.models.functions import Now
 
 from .database_resources import ResourceContention, initialize_resources, reserve_resources
-from .models import Attempt, AttemptGate, Execution, PendingAccess
+from .models import Attempt, AttemptGate, Execution, PendingAccess, Resource
 
 
 def prepare_execution(alias, *, namespace, identity, keys, queue_deadline, envelope_deadline):
@@ -49,6 +51,53 @@ def create_attempt(alias, execution, *, lease_expires_at):
     execution.state = "running"
     execution.save(using=alias, update_fields=["current_attempt", "claim_count", "state"])
     return attempt
+
+
+def _owns_initial_resources(alias, execution):
+    """Read committed initial ownership without locking resources during renewal."""
+    keys = execution.evidence["initial_resources"]
+    return Resource.objects.using(alias).filter(
+        pk__in=keys,
+        execution_id=execution.pk,
+        generation=execution.evidence["resource_generation"],
+    ).count() == len(keys)
+
+
+def _lease_deadline(ttl):
+    """Compute a lease deadline using database time."""
+    if ttl <= 0:
+        raise ValueError("The lease duration must be positive.")
+    return ExpressionWrapper(Now() + timedelta(seconds=ttl), output_field=DateTimeField())
+
+
+def claim_execution(alias, execution_id, *, ttl, max_attempts):
+    """Admit one attempt against current state, deadlines and ownership."""
+    executions = Execution.objects.using(alias)
+    with transaction.atomic(using=alias):
+        execution = executions.select_for_update().filter(pk=execution_id).first()
+        if execution is None or execution.claim_count >= max_attempts:
+            return None
+        admission = (
+            Q(state="queued", queue_deadline__gt=Now(), claim_count=0)
+            | Q(state="retry_eligible", retry_deadline__gt=Now())
+        )
+        eligible = executions.filter(pk=execution_id, envelope_deadline__gt=Now()).filter(admission)
+        if not eligible.exists() or not _owns_initial_resources(alias, execution):
+            return None
+        return create_attempt(alias, execution, lease_expires_at=_lease_deadline(ttl))
+
+
+def renew_attempt(alias, execution_id, attempt_id, *, ttl):
+    """Renew an unexpired lease only for the current exact owner."""
+    with transaction.atomic(using=alias):
+        execution = Execution.objects.using(alias).select_for_update().filter(
+            pk=execution_id, state="running", current_attempt=attempt_id,
+        ).first()
+        if execution is None or not _owns_initial_resources(alias, execution):
+            return False
+        return Attempt.objects.using(alias).filter(
+            pk=attempt_id, execution_id=execution_id, lease_expires_at__gt=Now(), ended_at__isnull=True,
+        ).update(lease_expires_at=_lease_deadline(ttl)) == 1
 
 
 def _lock_gate(alias, attempt_id):
