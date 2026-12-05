@@ -16,15 +16,17 @@ from django.db import connection
 
 
 @pytest.mark.django_db(transaction=True)
-def test_database_coordinator_runs_builtin_bulk_update(settings, monkeypatch):
+def test_database_coordinator_runs_builtin_bulk_update(settings, monkeypatch, client):
     """Run the actual PowerCRUD bulk callable beneath the q2 attempt gate."""
     from django.db.backends.postgresql.psycopg_any import IsolationLevel
+    from django.urls import reverse
     from django_q.brokers import get_broker
     from django_q.signals import post_execute_in_worker, pre_execute
     from django_q.signing import SignedPackage
     from powercrud.async_manager import AsyncManager
     from powercrud.tasks import bulk_update_task
     from sample.models import Genre
+    from sample.views import GenreCRUDView
     from task_coordinator.config import CoordinatorConfig
     from task_coordinator.models import AttemptGate, CoordinationLock, Execution
 
@@ -45,6 +47,19 @@ def test_database_coordinator_runs_builtin_bulk_update(settings, monkeypatch):
         sync=False, ack_failure=True,
     )
     execution = Execution.objects.get(task_key=key)
+    monkeypatch.setattr(GenreCRUDView, "get_async_manager", lambda self: manager)
+    for operation, expected in (("update", 200), ("inline-row", 423), ("delete", 200)):
+        response = client.post(
+            reverse(f"sample:genre-{operation}", args=[genre.pk]), {"name": "Competing edit"},
+            HTTP_HX_REQUEST="true", HTTP_HX_TARGET="content",
+        )
+        assert response.status_code == expected, f"The {operation} POST must report the shared resource conflict"
+        if operation == "inline-row":
+            assert "inline-row-locked" in response["HX-Trigger"], "An overlapping inline edit must report a row lock"
+        else:
+            assert b"bulk operation" in response.content, f"The {operation} POST must explain the conflict"
+    genre.refresh_from_db()
+    assert genre.name == "Before database bulk update", "The competing requests must leave the reserved row untouched"
     broker = get_broker()
     delivery = next(
         value for payload in broker.get_connection().filter(key=broker.list_key).values_list("payload", flat=True)
@@ -59,6 +74,12 @@ def test_database_coordinator_runs_builtin_bulk_update(settings, monkeypatch):
     execution.refresh_from_db()
     assert genre.name == "After database bulk update", f"The real bulk update must commit, got {result!r}"
     assert AttemptGate.objects.get(pk=execution.current_attempt).committed_at, "Bulk commit must leave a marker"
+    response = client.post(
+        reverse("sample:genre-inline-row", args=[genre.pk]), {"name": "Edit after release"},
+        HTTP_HX_REQUEST="true", HTTP_HX_TARGET="content",
+    )
+    genre.refresh_from_db()
+    assert response.status_code == 204 and genre.name == "Edit after release", "Inline edit must write after release"
 
 
 @pytest.mark.parametrize("backend", ["redis", "database"])

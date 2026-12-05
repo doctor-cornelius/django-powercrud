@@ -146,6 +146,40 @@ class AsyncMixin:
 
         return guarded_handover_alias(self.get_async_manager().get_coordination_config())
 
+    def _with_database_post_guard(self, action):
+        """Protect an ordinary write before its handler loads the object."""
+        if not getattr(settings, "TASK_COORDINATOR_DATABASE_ALIAS", None):
+            return action()
+        manager = self.get_async_manager()
+        alias = manager.get_coordination_config().database_alias
+        if alias is None:
+            return action()
+        from task_coordinator.database_resources import ResourceContention, ordinary_write, resource_key
+
+        pk = self.kwargs.get(getattr(self, "pk_url_kwarg", "pk")) or self.kwargs.get("id")
+        if pk is None or router.db_for_write(self.model) != alias:
+            return HttpResponse("The protected record's write route could not be established.", status=409)
+        key = resource_key(manager.conflict_model_prefix, self.model._meta.label_lower, self.model._meta.pk.to_python(pk))
+        try:
+            with ordinary_write(alias, {key}):
+                self._database_post_alias = alias
+                try:
+                    return action()
+                finally:
+                    self._database_post_alias = None
+        except ResourceContention:
+            self._database_post_conflict = True
+            try:
+                return action()
+            finally:
+                self._database_post_conflict = False
+
+    def get_queryset(self):
+        """Load protected mutation objects from the writer connection."""
+        queryset = super().get_queryset()
+        alias = getattr(self, "_database_post_alias", None)
+        return queryset.using(alias) if alias is not None else queryset
+
     def get_async_manager_class(self):
         """Return the AsyncManager class to use for this view.
 
@@ -319,6 +353,10 @@ class AsyncMixin:
 
     def _guarded_conflict_before_load(self):
         """Check handover before loading the record that a POST may persist."""
+        if getattr(self, "_database_post_conflict", False):
+            return True
+        if getattr(self, "_database_post_alias", None):
+            return False
         if self.get_guarded_handover_alias() is None:
             return False
         pk = self.kwargs.get(getattr(self, "pk_url_kwarg", "pk")) or self.kwargs.get("pk")
@@ -425,8 +463,19 @@ class AsyncMixin:
         return super().confirm_delete(request, *args, **kwargs)
 
     def process_deletion(self, request, *args, **kwargs):
+        """Protect a deletion across the actual POST handler."""
+        return self._with_database_post_guard(lambda: self._process_guarded_deletion(request, *args, **kwargs))
+
+    def _process_guarded_deletion(self, request, *args, **kwargs):
         """Override to check for conflicts before actual deletion"""
         pk = kwargs.get(getattr(self, "pk_url_kwarg", "pk")) or kwargs.get("id")
+        if getattr(self, "_database_post_conflict", False):
+            self.object = self.get_object()
+            if not self.has_power_delete_permission(request, self.object):
+                return self.handle_power_permission_denied(request, "delete", obj=self.object)
+            return self._render_conflict_response(request, pk, "delete")
+        if getattr(self, "_database_post_alias", None):
+            return HttpResponse("Protected cascading deletion is unavailable.", status=409)
         guarded = self.get_guarded_handover_alias() is not None
         if pk is None and guarded:
             pk = self.get_object().pk

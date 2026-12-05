@@ -56,11 +56,19 @@ class InlineEditingMixin:
     # Inline row handling
     # ------------------------------------------------------------------
     def _dispatch_inline_row(self, request, *args, **kwargs):
+        """Hold the shared resource lock through inline POST persistence."""
+        self.kwargs = kwargs
+        self.request = request
+        guard = getattr(self, "_with_database_post_guard", None)
+        if request.method == "POST" and guard is not None:
+            return guard(lambda: self._handle_inline_row(request))
+        return self._handle_inline_row(request)
+
+    def _handle_inline_row(self, request):
+        """Render or save a row under the dispatcher's resource protection."""
         if not self.get_inline_editing():
             raise Http404("Inline editing disabled")
 
-        self.kwargs = kwargs
-        self.request = request
         check_before_load = getattr(self, "_guarded_conflict_before_load", None)
         guarded_conflict = bool(request.method == "POST" and check_before_load and check_before_load())
         obj = self.get_object()
