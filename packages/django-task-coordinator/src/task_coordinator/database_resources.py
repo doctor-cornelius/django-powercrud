@@ -1,9 +1,12 @@
 """Shared ORM resource locks for preparation and guarded writers."""
 
+from contextlib import contextmanager
 from hashlib import sha256
+from queue import Empty, Queue
+from threading import Thread
 from uuid import uuid4
 
-from django.db import DatabaseError, transaction
+from django.db import DatabaseError, connections, transaction
 
 from .models import CoordinationLock, Resource
 
@@ -33,6 +36,38 @@ def initialize_resources(alias, keys):
             resources.bulk_create([Resource(key=key) for key in sorted(keys - existing)])
     except DatabaseError as exc:
         raise ResourceContention("Could not initialize the requested resources.") from exc
+
+
+def initialize_for_write(alias, keys, *, timeout=2):
+    """Initialize missing rows independently of an already open application transaction."""
+    keys = set(keys)
+    if not transaction.get_connection(alias).in_atomic_block:
+        initialize_resources(alias, keys)
+        return
+    existing = set(Resource.objects.using(alias).filter(pk__in=keys).values_list("pk", flat=True))
+    missing = keys - existing
+    if not missing:
+        return
+    result = Queue(maxsize=1)
+
+    def initialize():
+        """Publish the result after closing the helper connection."""
+        error = None
+        try:
+            initialize_resources(alias, missing)
+        except Exception as exc:
+            error = exc
+        finally:
+            connections[alias].close()
+            result.put(error)
+
+    Thread(target=initialize, name="coordinator-resource-init", daemon=True).start()
+    try:
+        error = result.get(timeout=timeout)
+    except Empty as exc:
+        raise ResourceContention("Resource initialization did not finish in time.") from exc
+    if error is not None:
+        raise ResourceContention("Could not initialize resources on the helper connection.") from error
 
 
 def lock_resources(alias, keys):
@@ -75,3 +110,15 @@ def release_resources(alias, keys, execution_id, generation):
     Resource.objects.using(alias).filter(pk__in=[row.pk for row in rows]).update(
         execution_id=None, generation=None,
     )
+
+
+@contextmanager
+def ordinary_write(alias, keys):
+    """Hold the shared resource locks from before loading through mutation."""
+    keys = set(keys)
+    initialize_for_write(alias, keys)
+    with transaction.atomic(using=alias):
+        rows = lock_resources(alias, keys)
+        if any(row.execution_id is not None for row in rows):
+            raise ResourceContention("One or more resources are already reserved.")
+        yield

@@ -12,7 +12,7 @@ from django.utils import timezone
 from task_coordinator.database_execution import (
     claim_execution, create_attempt, guarded_write, prepare_execution, reconcile_gate, renew_attempt, request_stop,
 )
-from task_coordinator.database_resources import ResourceContention
+from task_coordinator.database_resources import ResourceContention, ordinary_write
 from task_coordinator.models import AttemptGate, CoordinationLock, Execution, PendingAccess, Resource
 
 
@@ -121,3 +121,30 @@ class DatabaseExecutionTests(TransactionTestCase):
         self.assertEqual(request_stop("default", execution.pk, None), "cancelled", "Queued execution must cancel")
         self.assertIsNone(claim_execution("default", execution.pk, ttl=60, max_attempts=1), "Cancelled work must not claim")
         self.assertIsNone(Resource.objects.get(pk="resource").execution_id, "Cancelled work must release ownership")
+
+    def test_ordinary_write_excludes_overlapping_preparation(self):
+        """Both submission and an ordinary writer use the same resource lock."""
+        if connection.vendor != "postgresql":
+            self.skipTest("Requires PostgreSQL row locks")
+
+        def submit():
+            """Attempt preparation on a different connection from the edit."""
+            try:
+                with self.assertRaises(ResourceContention):
+                    self.prepare("overlap", {"resource"})
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with ordinary_write("default", {"resource"}):
+                executor.submit(submit).result(timeout=5)
+        self.prepare("later", {"resource"})
+        with self.assertRaises(ResourceContention):
+            with ordinary_write("default", {"resource"}):
+                self.fail("An ordinary writer cannot enter on a reserved resource")
+        with transaction.atomic():
+            with ordinary_write("default", {"first-use-in-transaction"}):
+                self.assertTrue(
+                    Resource.objects.filter(pk="first-use-in-transaction").exists(),
+                    "The writer must see the independently created resource",
+                )
