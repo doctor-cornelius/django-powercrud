@@ -27,6 +27,8 @@ Consider directly storing Queued, Running, Ended, Ownership lost, Retry eligible
 
 #### Backend proof and approval
 
+Implement coordinator database access through the Django ORM and migrations, without raw or vendor-specific SQL. Use fail-fast row locking, an explicit Read Committed configuration check, and deployment settings for optional wait and stalled-connection timeouts. Read the marker in a separate ORM statement after obtaining the attempt lock. Verify Stop and renewal by observing completion while the gate is held. [G1 portable database design](phase_G_g1_design_draft.md#g11--what-the-coordinator-promises)
+
 PostgreSQL is the verification scope for Phase G and Phase H. Record versions, isolation, aliases and actual routing, independent connections or processes, lock acquisition and wait outcomes, marker visibility, committed rows, and the point at which the old attempt is barred. Show claimant and recovery winning in turn, concurrent replacements, alias mismatch, rollback or commit uncertainty, and stop and renewal while a write holds the gate. Check deadline predicates against the database clock. The external reviewer checks the protocol in G1 and the observed proof in G2–G3. [Database verification scope](../0_async_hardening-notes.md#database-verification-scope)
 
 | Backend or arrangement | Proposed evidence requirement |
