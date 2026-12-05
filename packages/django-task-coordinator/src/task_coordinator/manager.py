@@ -127,6 +127,7 @@ class TaskCoordinator:
             max_task_duration=self.max_task_duration,
             terminal_result_ttl=self._coordination_config.terminal_result_ttl,
             terminal_result_max_bytes=self._coordination_config.terminal_result_max_bytes,
+            database_alias=self._coordination_config.database_alias,
         )
 
     def _async_launch_enabled(self):

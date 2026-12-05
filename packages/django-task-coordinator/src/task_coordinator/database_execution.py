@@ -14,10 +14,42 @@ from .database_resources import (
     reserve_resources,
 )
 from .models import Attempt, AttemptGate, Execution, PendingAccess, Resource
+from .exceptions import AsyncConfigurationError
 
 
 class StopRequested(ResourceContention):
     """An exact Stop request interrupted the guarded operation."""
+
+
+def validate_database_alias(alias):
+    """Check the deployment's single writable alias and installed schema."""
+    from django.conf import settings
+    from django.db import connections, router
+
+    if not alias or alias != getattr(settings, "TASK_COORDINATOR_DATABASE_ALIAS", None) or alias not in connections:
+        raise AsyncConfigurationError("The task's database alias differs from the live coordinator configuration.")
+    connection = connections[alias]
+    if connection.vendor != "postgresql" or not connection.features.has_select_for_update_nowait:
+        raise AsyncConfigurationError("Database coordination requires PostgreSQL with fail-fast row locking.")
+    from django.db.backends.postgresql.psycopg_any import IsolationLevel
+
+    isolation = connection.settings_dict.get("OPTIONS", {}).get("isolation_level")
+    if isolation != IsolationLevel.READ_COMMITTED:
+        raise AsyncConfigurationError("Set explicit Read Committed isolation on the coordinator alias.")
+    models = (Execution, Attempt, AttemptGate, Resource, PendingAccess)
+    tables = set(connection.introspection.table_names())
+    if any(model._meta.db_table not in tables or not router.allow_migrate_model(alias, model) for model in models):
+        raise AsyncConfigurationError("Install and route the coordinator tables on the writable alias.")
+
+
+def read_execution_identity(alias, namespace, task_key):
+    """Load trusted identity without observing a replica or changing state."""
+    from .types import TaskIdentity
+
+    mapping = Execution.objects.using(alias).filter(
+        namespace=namespace, task_key=task_key,
+    ).values_list("identity", flat=True).first()
+    return TaskIdentity.from_mapping(mapping) if mapping is not None else None
 
 
 def prepare_execution(alias, *, namespace, identity, keys, queue_deadline, envelope_deadline):

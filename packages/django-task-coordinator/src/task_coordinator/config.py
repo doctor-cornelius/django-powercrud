@@ -18,6 +18,7 @@ class CoordinatorConfig:
     max_task_duration: int | None = 3600
     terminal_result_ttl: int = 86400
     terminal_result_max_bytes: int = 16384
+    database_alias: str | None = None
 
     def resolved_key_prefixes(self) -> dict[str, str]:
         """Return the effective cache-key prefixes, including legacy defaults."""
@@ -34,6 +35,8 @@ class CoordinatorConfig:
     def to_snapshot(self) -> dict[str, Any]:
         """Return a versioned primitive mapping for worker reconstruction."""
         values = asdict(self)
+        if self.database_alias is None:
+            values.pop("database_alias")
         values["key_prefixes"] = self.resolved_key_prefixes()
         return {"version": 1, **values}
 
@@ -53,6 +56,7 @@ class CoordinatorConfig:
             "max_task_duration",
             "terminal_result_ttl",
             "terminal_result_max_bytes",
+            "database_alias",
         }
         values = {key: mapping[key] for key in fields if key in mapping}
         # Version-1 records that omit the namespace predate the standalone default.

@@ -186,8 +186,13 @@ def _prepare_delivery(binding, task, task_kwargs):
     if binding.managed:
         locator["claim_deadline"] = time.time() + 2 * config.conflict_ttl
     if binding.prepare_delivery is not None:
+        from .database_execution import validate_database_alias
+
+        validate_database_alias(config.database_alias)
         binding.prepare_delivery(identity)
     else:
+        if config.database_alias is not None:
+            raise AsyncConfigurationError("Database-backed delivery requires atomic preparation.")
         put_identity(config, identity, require_new=binding.managed)
     binding.identity = identity
     task["_coordinator_identity"] = identity.to_mapping()
@@ -242,6 +247,10 @@ def _bind_worker(task, *, for_delivery=False):
         from .state import get_cleanup_identity, get_identity, worker_started_key
 
         config = CoordinatorConfig.from_snapshot(identity.coordination)
+        if config.database_alias is not None:
+            from .database_execution import validate_database_alias
+
+            validate_database_alias(config.database_alias)
         read_identity = get_cleanup_identity if for_delivery else get_identity
         if (
             read_identity(config, identity.task_key) != identity
@@ -340,6 +349,8 @@ def _execute_reserved(*args, **kwargs):
     try:
         _bind_worker(task, for_delivery=True)
         _, identity, manager, _ = _worker_binding.get()
+        if manager.get_coordination_config().database_alias is not None:
+            raise AsyncConfigurationError("Database-backed worker admission is unavailable.")
         reservations = Reservations(manager)
         locator = identity.execution.locator
         status, attempt = reservations.claim(

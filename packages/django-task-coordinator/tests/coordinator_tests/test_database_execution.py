@@ -6,7 +6,7 @@ from threading import Event
 from types import SimpleNamespace
 
 from django.db import connection, connections, transaction
-from django.test import TransactionTestCase
+from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
 from django_q.brokers import get_broker
 from django_q.signing import SignedPackage
@@ -19,6 +19,7 @@ from task_coordinator.database_execution import (
 from task_coordinator.database_resources import ResourceContention, ordinary_write
 from task_coordinator.models import Attempt, AttemptGate, CoordinationLock, Execution, PendingAccess, Resource
 from task_coordinator.q2 import Q2Adapter
+from task_coordinator.state import get_identity
 from task_coordinator.types import ManagerSpec, TaskCall
 
 
@@ -50,13 +51,17 @@ class DatabaseExecutionTests(TransactionTestCase):
         self.assertFalse(Execution.objects.filter(pk="second").exists(), "Rejected execution must roll back")
         self.assertIsNone(Resource.objects.get(pk="other").execution_id, "Disjoint row must remain unowned")
 
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
     def test_q2_delivery_uses_atomically_prepared_identity(self):
         """Exercise q2 signing and enqueue with the database preparation callback."""
+        if connection.vendor != "postgresql":
+            self.skipTest("Database delivery requires PostgreSQL")
+        config = CoordinatorConfig(enabled=True, key_namespace="tests", database_alias="default")
         call = TaskCall(
             func="coordinator_tests.workers.sample_worker", args=("payload",), kwargs={},
             task_key="database-delivery",
             manager=ManagerSpec(class_path="coordinator_tests.managers.CoordinatorAsyncManager"),
-            coordination=CoordinatorConfig(enabled=True).to_snapshot(),
+            coordination=config.to_snapshot(),
         )
 
         def prepare(identity):
@@ -73,6 +78,7 @@ class DatabaseExecutionTests(TransactionTestCase):
         payload = broker.get_connection().get(key=broker.list_key).payload
         delivered = SignedPackage.loads(payload)
         self.assertEqual(delivered["_coordinator_identity"], execution.identity, "The envelope must match durable identity")
+        self.assertEqual(get_identity(config, call.task_key).execution.id, reference.id, "Identity must be read from the write database")
         self.assertEqual(Resource.objects.get(pk="resource").execution_id, execution.pk, "The delivery must be reserved")
 
     def test_pending_access_promotes_only_for_matching_principal(self):
