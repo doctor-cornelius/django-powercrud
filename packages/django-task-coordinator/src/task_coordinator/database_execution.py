@@ -184,6 +184,43 @@ def request_stop(alias, execution_id, attempt_id):
         return "accepted"
 
 
+def expire_queued_execution(alias, execution_id):
+    """Close only an expired zero-claim execution and release exact ownership."""
+    executions = Execution.objects.using(alias)
+    with transaction.atomic(using=alias):
+        execution = executions.select_for_update().filter(
+            pk=execution_id, state="queued", claim_count=0,
+        ).first()
+        if execution is None or not executions.filter(pk=execution_id).filter(
+            Q(queue_deadline__lte=Now()) | Q(envelope_deadline__lte=Now())
+        ).exists():
+            return False
+        release_resources(
+            alias, execution.evidence["initial_resources"], execution.pk,
+            UUID(execution.evidence["resource_generation"]),
+        )
+        execution.state = "closed"
+        execution.evidence = {**execution.evidence, "closure_reason": "expired", "released": True}
+        execution.save(using=alias, update_fields=["state", "evidence"])
+        return True
+
+
+def close_execution_admission(alias, execution_id, reason):
+    """Close admission while retaining ownership of any claimed execution."""
+    with transaction.atomic(using=alias):
+        execution = Execution.objects.using(alias).select_for_update().get(pk=execution_id)
+        if execution.state in {"closed", "outcome_recorded"}:
+            return bool(execution.evidence.get("released"))
+        evidence = {**execution.evidence, "closure_reason": reason}
+        if execution.claim_count == 0:
+            release_resources(alias, evidence["initial_resources"], execution_id, UUID(evidence["resource_generation"]))
+            evidence["released"] = True
+        execution.state = "closed"
+        execution.evidence = evidence
+        execution.save(using=alias, update_fields=["state", "evidence"])
+        return bool(evidence.get("released"))
+
+
 def _lock_gate(alias, attempt_id):
     """Take the exact gate without poisoning the outer transaction on contention."""
     gates = AttemptGate.objects.using(alias)

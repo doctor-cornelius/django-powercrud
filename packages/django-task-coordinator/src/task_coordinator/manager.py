@@ -861,6 +861,12 @@ class TaskCoordinator:
         if self._coordination_config.database_alias is not None:
             if identity is not None:
                 return self._observe_database_task(identity, base)
+            from .models import PendingAccess
+
+            if PendingAccess.objects.using(self._coordination_config.database_alias).filter(
+                namespace=self._coordination_config.key_namespace, task_key=task_key,
+            ).exists():
+                return {**base, "status": self.STATUSES.PENDING, "reason": None}
             return base
         try:
             if identity is None:
@@ -1013,6 +1019,8 @@ class TaskCoordinator:
         if execution.state == "closed" and execution.evidence.get("closure_reason") == "cancelled":
             return {**base, "status": self.STATUSES.FAILED, "terminal": True, "reason": "cancelled",
                     "lifecycle_status": "cancelled"}
+        if execution.state == "closed" and execution.evidence.get("closure_reason") == "expired":
+            return {**base, "status": self.STATUSES.FAILED, "terminal": True, "reason": "expired"}
         if effects == "rolled_back" and execution.evidence.get("released"):
             stopped = bool(attempt and attempt.evidence.get("stop_rollback"))
             return {**base, "status": self.STATUSES.FAILED, "terminal": True,
@@ -1153,19 +1161,25 @@ class TaskCoordinator:
         """Discover and settle database-owned attempts without cache discovery."""
         from django.db.models import Q
 
-        from .database_execution import recover_expired_attempt, release_fenced_execution
+        from .database_execution import expire_queued_execution, recover_expired_attempt, release_fenced_execution
         from .database_resources import ResourceContention
         from .models import Execution
 
         alias = config.database_alias
         candidates = list(
-            Execution.objects.using(alias).filter(namespace=config.key_namespace, current_attempt__isnull=False)
+            Execution.objects.using(alias).filter(namespace=config.key_namespace)
             .filter(Q(evidence__released__isnull=True) | Q(evidence__released=False))
             .values_list("task_key", "pk", "current_attempt")
         )
         summary["active_tasks"] = len(candidates)
         for task_key, execution_id, attempt_id in candidates:
             try:
+                if attempt_id is None:
+                    if expire_queued_execution(alias, execution_id):
+                        summary["cleaned"][task_key] = {
+                            "status": "cleaned", "reason": "expired", "execution_unknown": False,
+                        }
+                    continue
                 effects = recover_expired_attempt(alias, execution_id, attempt_id)
                 if effects and release_fenced_execution(alias, execution_id, attempt_id):
                     summary["cleaned"][task_key] = {
@@ -1318,6 +1332,25 @@ class TaskCoordinator:
         identity, manager = self.reconstruct_task_manager(task_key, for_cleanup=True)
         if identity is None:
             return {"status": "uncertain", "reason": "task identity missing or expired"}
+        alias = manager.get_coordination_config().database_alias
+        if alias is not None:
+            from .database_execution import close_execution_admission, read_execution_evidence, release_fenced_execution
+            from .database_resources import ResourceContention
+
+            execution_id = identity.execution.id
+            execution, _, _ = read_execution_evidence(alias, execution_id)
+            if execution is None:
+                return {"status": "uncertain", "reason": "Matching execution evidence is missing."}
+            try:
+                if release_despite_unknown_effects and execution.current_attempt is not None:
+                    released = release_fenced_execution(
+                        alias, execution_id, execution.current_attempt, actor=actor.strip(), reason=reason.strip(),
+                    )
+                else:
+                    released = close_execution_admission(alias, execution_id, reason.strip())
+            except ResourceContention as exc:
+                return {"status": "uncertain", "reason": str(exc)}
+            return {"status": "cleaned" if released else "uncertain", "reason": reason.strip()}
 
         reservations = Reservations(manager)
         job = reservations.read(task_key)

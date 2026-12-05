@@ -20,6 +20,7 @@ from task_coordinator.database_execution import (
 from task_coordinator.database_resources import ResourceContention, ordinary_write, resource_key
 from task_coordinator.models import Attempt, AttemptGate, CoordinationLock, Execution, PendingAccess, Resource
 from task_coordinator.state import get_identity
+from task_coordinator.types import ExecutionRef, TaskIdentity
 from coordinator_tests.managers import CoordinatorAsyncManager
 
 
@@ -212,6 +213,39 @@ class DatabaseExecutionTests(TransactionTestCase):
         result = manager.cleanup_completed_tasks()
         self.assertIn("unreported", result["cleaned"], "Manager must discover and release the recovered commit")
         self.assertIsNone(Resource.objects.get(pk="resource").execution_id, "Recovery must safely release ownership")
+
+    def test_manager_releases_expired_zero_claim_execution(self):
+        """Expiry fences admission and releases the resource without a delivery."""
+        execution = self.prepare("expired", {"resource"})
+        Execution.objects.filter(pk=execution.pk).update(queue_deadline=timezone.now() - timedelta(seconds=1))
+        manager = CoordinatorAsyncManager(coordination_config=CoordinatorConfig(
+            enabled=True, key_namespace="tests", database_alias="default",
+        ))
+        result = manager.cleanup_completed_tasks()
+        self.assertIn("expired", result["cleaned"], "Database reconciliation must find expired queued work")
+        self.assertIsNone(claim_execution("default", execution.pk, ttl=60, max_attempts=1), "Expired work must never claim")
+        self.assertIsNone(Resource.objects.get(pk="resource").execution_id, "Expired work must release the exact owner")
+
+    def test_force_cleanup_keeps_ownership_until_explicit_override(self):
+        """Exercise the normal operator entry point and its exact-owner audit."""
+        config = CoordinatorConfig(enabled=True, key_namespace="tests", database_alias="default")
+        manager = CoordinatorAsyncManager(coordination_config=config)
+        identity = TaskIdentity("force", manager.get_manager_spec(), config.to_snapshot(), ExecutionRef(id="force"))
+        deadline = timezone.now() + timedelta(minutes=1)
+        execution = prepare_execution(
+            "default", namespace="tests", identity=identity, keys={"resource"},
+            queue_deadline=deadline, envelope_deadline=deadline,
+        )
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+        self.assertEqual(manager.force_cleanup_task("force", reason="pause")["status"], "uncertain")
+        self.assertEqual(Resource.objects.get(pk="resource").execution_id, execution.pk)
+        override = manager.force_cleanup_task(
+            "force", reason="confirmed operator request", actor="operator", release_despite_unknown_effects=True,
+        )
+        self.assertEqual(override["status"], "cleaned")
+        execution.refresh_from_db()
+        self.assertEqual(execution.evidence["release_override"]["attempt"], attempt.pk)
+        self.assertIsNone(Resource.objects.get(pk="resource").execution_id)
 
     def test_ordinary_write_excludes_overlapping_preparation(self):
         """Both submission and an ordinary writer use the same resource lock."""

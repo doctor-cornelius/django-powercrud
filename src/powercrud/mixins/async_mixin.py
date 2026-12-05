@@ -598,12 +598,26 @@ class AsyncMixin:
 
             validate_write_protection(self.model)
             database_alias = router.db_for_read(self.model)
+            coordinator = async_manager.get_coordination_config()
+            if coordinator.database_alias is not None:
+                write_alias = router.db_for_write(self.model)
+                if write_alias != coordinator.database_alias or (
+                    database_alias != write_alias and transaction.get_connection(database_alias).in_atomic_block
+                ):
+                    raise AsyncConfigurationError("Deferred submission must use the coordinator write database.")
+                database_alias = write_alias
             connection = transaction.get_connection(using=database_alias)
             if connection.in_atomic_block:
                 from powercrud.async_progress import requester, submission_access_key
 
                 actor = requester(user)
-                if actor is not None:
+                if actor is not None and coordinator.database_alias is not None:
+                    from task_coordinator.models import PendingAccess
+
+                    PendingAccess.objects.using(database_alias).create(
+                        namespace=coordinator.key_namespace, task_key=task_name, principal=actor,
+                    )
+                elif actor is not None:
                     async_manager.cache.set(submission_access_key(async_manager, task_name), actor, timeout=60)
                 response = self.async_queue_waiting_for_commit(request, task_name, selected_ids)
                 transaction.on_commit(submit_after_commit, using=database_alias)

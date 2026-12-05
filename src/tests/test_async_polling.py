@@ -5,6 +5,7 @@ import uuid
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
+from django.db import transaction
 from django.test import Client
 from django.test import RequestFactory, TestCase
 from django.utils import timezone
@@ -262,6 +263,26 @@ class TestProgressPolling(AsyncManagerTestMixin, TestCase):
         self.assertEqual(client.get(url, {"task_name": self.task_name}).status_code, 200)
         self.assertEqual(client.post(url, {"task_name": self.task_name}).status_code, 403)
         self.assertEqual(self.client.put(url).status_code, 405)
+
+    def test_database_pending_access_requires_matching_principal_and_row(self):
+        """A pending submission's owner is resolved from the active database transaction."""
+        from task_coordinator.models import PendingAccess
+
+        config = CoordinatorConfig(enabled=True, key_namespace="pending-test", database_alias="default")
+        manager = AsyncManager(coordination_config=config)
+        view = progress_view(manager_factory=lambda: manager)
+        request = RequestFactory().get("/progress/", {"task_name": self.task_name})
+        request.user = self.user
+        with transaction.atomic():
+            PendingAccess.objects.create(
+                namespace=config.key_namespace, task_key=self.task_name, principal=requester(self.user),
+            )
+            self.assertEqual(view(request).status_code, 200)
+            other = RequestFactory().get("/progress/", {"task_name": self.task_name})
+            other.user = get_user_model().objects.create_user(username="other-pending-owner")
+            self.assertEqual(view(other).status_code, 404)
+            transaction.set_rollback(True)
+        self.assertEqual(view(request).status_code, 404)
 
     def test_stop_post_cancels_only_for_an_authorised_request_with_csrf(self):
         """A polling grant and a missing CSRF token both leave admission open."""

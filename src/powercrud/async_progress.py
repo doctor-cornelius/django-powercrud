@@ -32,6 +32,19 @@ def can_access_task(manager, request, identity, action):
     )
 
 
+def can_access_pending_task(manager, task_name, actor):
+    """Authorise the submitting principal before execution identity is bound."""
+    config = manager.get_coordination_config()
+    if config.database_alias is None:
+        return manager.cache.get(submission_access_key(manager, task_name)) == actor
+    from task_coordinator.models import PendingAccess
+
+    principal = PendingAccess.objects.using(config.database_alias).filter(
+        namespace=config.key_namespace, task_key=task_name,
+    ).values_list("principal", flat=True).first()
+    return principal == actor
+
+
 def progress_view(*, manager_factory, template_name=None):
     """Build the existing progress response flow around an application factory."""
     @require_http_methods(["GET", "POST"])
@@ -63,7 +76,7 @@ def progress_view(*, manager_factory, template_name=None):
                     return respond({"error": "Stop target required"}, status=400)
                 disposition = manager.request_task_stop(identity, execution, attempt or None)
             if identity is None:
-                if manager.cache.get(submission_access_key(manager, task_name)) != actor:
+                if not can_access_pending_task(manager, task_name, actor):
                     return respond(denied, status=404)
             elif not can_access_task(manager, request, identity, "view_progress"):
                 if stopping:
@@ -74,6 +87,8 @@ def progress_view(*, manager_factory, template_name=None):
                 return respond(denied, status=404)
             observation = manager.get_task_observation(task_name, cache_only=True, expected_identity=identity)
             if manager.get_task_identity(task_name) != identity:
+                return respond(denied, status=404)
+            if identity is None and not can_access_pending_task(manager, task_name, actor):
                 return respond(denied, status=404)
             try:
                 unknown_elapsed = int(request.GET.get("unknown_elapsed_ms", "0"))
