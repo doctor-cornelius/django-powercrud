@@ -1,6 +1,6 @@
 # G1 draft — Guarded writes and recovery
 
-**Status.** The reviewer cleared B2 at design level at `3430a405`, after clearing B1, B3 and B4 at `528c81fa`. This revision incorporates the review's cascade clarifications into the design and proof matrix. G1 is ready for user approval. Runtime verification is pending. TaskCoordinator must serve standalone Django jobs and PowerCRUD through the same ORM protocol. PostgreSQL is the verification scope. Stop and lease renewal need to work during a guarded write. Replacing WriteGuard is the design goal, subject to proof. [Phase G plan](phase_G_plan.md#g1--review-the-guarded-write-design-before-implementation) · [Phase F lifecycle contract](../phase_F/phase_F_lifecycle_contract.md) · [F6 review](../phase_F/phase_F_notes.md#f6-external-review)
+**Status.** The user approved the G1 design at `85d5d539` on 5 December 2026 after external review cleared B1–B4. Runtime verification is pending. TaskCoordinator must serve standalone Django jobs and PowerCRUD through the same ORM protocol. PostgreSQL is the verification scope. Stop and lease renewal need to work during a guarded write. Replacing WriteGuard is the design goal, subject to proof. [Phase G plan](phase_G_plan.md#g1--review-the-guarded-write-design-before-implementation) · [Phase F lifecycle contract](../phase_F/phase_F_lifecycle_contract.md) · [F6 review](../phase_F/phase_F_notes.md#f6-external-review)
 
 ## G1.1 — What the coordinator promises
 
@@ -128,11 +128,11 @@ This is a field sketch, with 10 fields on the candidate execution record and 24 
 
 Record the PostgreSQL version, driver, isolation, test invocation, barriers, and observed outcomes. Separate controlled database races, actual HTTP integration tests and real broker and worker runs. G2–G3 supply the runtime evidence. Implementation follows the user's G1 approval. [Phase G notes](phase_G_notes.md#plan-phases)
 
-## Decisions to settle in the draft review
+## Approved scope and implementation follow-up
 
-1. **Transaction boundary.** Agree on one coordinator-owned outer write transaction per guarded attempt as the first supported standalone and PowerCRUD contract. Decide whether any known caller needs a nested entry or independently committed work units in this phase.
-2. **Resource protection.** Review the stable resource row as the replacement for WriteGuard, especially the first-use race, dynamic descendants, the order of locks, and exact-owner release during override. Confirm that cooperating edits can be held while the old transaction is unresolved.
-3. **State and evidence.** Review the separate attempt gate and control rows, the direct state representation and which facts must survive closure. Confirm the field comparison after the record shapes are complete.
-4. **Proof and approval.** Agree the PostgreSQL tests and the source paths the external reviewer should inspect. Approve the implementation design after that review. Decide on removal of WriteGuard only after the replacement evidence is available.
+1. **Transaction boundary.** The approved standalone and PowerCRUD contract uses one coordinator-owned outer write transaction per guarded attempt. Caller-owned transactions and independently committed work units require a separate design.
+2. **Resource protection.** Prove the candidate replacement protects cooperating edits while the old transaction is unresolved, including the first-use race, dynamic descendants, lock ordering and exact-owner release during override.
+3. **State and evidence.** Confirm the F6 field comparison after the record shapes are complete.
+4. **Proof and approval.** Run the PostgreSQL proof matrix during implementation. The WriteGuard removal decision follows the replacement evidence in G3.4.
 
 Phase H also uses PostgreSQL for release acceptance. [Database verification scope](../0_async_hardening-notes.md#database-verification-scope)

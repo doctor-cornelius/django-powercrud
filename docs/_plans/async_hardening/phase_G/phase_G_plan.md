@@ -2,17 +2,17 @@
 
 ## Status
 
-🔳 Planning drafted. G1–G5 are open. [Phase G parent tasks](../0_async_hardening-plan.md#phase-g--replace-authoritative-cache-storage) · [Phase G notes](phase_G_notes.md)
+✅ G1 design approved on 5 December 2026. 🔳 G2–G5 are open. [Phase G parent tasks](../0_async_hardening-plan.md#phase-g--replace-authoritative-cache-storage) · [Phase G notes](phase_G_notes.md)
 
 ## Next
 
-Approve the reviewed G1 design before implementation. The [Phase G notes](phase_G_notes.md#g1-external-review-follow-up) record the external review and final cascade clarifications.
+G2 is the next work package. The [approved G1 design and proof matrix](phase_G_g1_design_draft.md#proof-required-before-adopting-the-design) define the implementation and PostgreSQL verification scope.
 
 ## G1 — Review the guarded-write design before implementation
 
-1. 🔳 **G1.1** Define the transaction scope, isolation and routed dependent writes for the agreed single coordinator database. The implementer records the alias and transaction map, supported combinations and rejection or uncertainty rules. The reviewer checks the map against the normal write paths.
-2. 🔳 **G1.2** Show how the covered writes and commit marker commit or roll back together on the actual write alias. Specify how recovery fences out the old attempt before interpreting an absent marker. The implementer supplies the lock, visibility and failure-order traces. The external reviewer checks both sides of handover and the mismatched-alias case.
-3. 🔳 **G1.3** Review ORM-only database access, row locking, state storage, Stop and renewal, and PostgreSQL behavioural proof. The implementer records the proposed schema, field comparison against F6 and evidence requirements. The external reviewer records findings and the user approves the design and support scope before product code starts.
+1. ✅ **G1.1** Define the transaction scope, isolation and routed dependent writes for the agreed single coordinator database. The implementer records the alias and transaction map, supported combinations and rejection or uncertainty rules. The reviewer checks the map against the normal write paths.
+2. ✅ **G1.2** Show how the covered writes and commit marker commit or roll back together on the actual write alias. Specify how recovery fences out the old attempt before interpreting an absent marker. The implementer supplies the lock, visibility and failure-order traces. The external reviewer checks both sides of handover and the mismatched-alias case.
+3. ✅ **G1.3** Review ORM-only database access, row locking, state storage, Stop and renewal, and PostgreSQL behavioural proof. The implementer records the proposed schema, field comparison against F6 and evidence requirements. The external reviewer records findings and the user approves the design and support scope before product code starts.
 
 ## G2 — Replace authoritative cache records with coordinator-owned database tables
 

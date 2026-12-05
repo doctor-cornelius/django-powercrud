@@ -39,9 +39,9 @@ PostgreSQL is the verification scope for Phase G and Phase H. Record versions, i
 
 Before product code starts, the user approves the supported backend and routing scope, transaction and recovery approach, unsupported-configuration behaviour, and the state representation. The reviewer records which database behaviours still require runtime proof. `select_for_update()` and the lock layout are design candidates.
 
-#### G1 external review follow-up
+#### G1 external review and approval
 
-The reviewer accepted B1, B3 and B4 at design level at `528c81fa` and B2 at `3430a405`, with no remaining design blockers once the cascade clarifications were recorded. The draft now requires a fresh discovery query after each level's parent locks, the shared parent-lock helper for PowerCRUD forms, inline edits and bulk updates that change declared foreign keys or many-to-many links, and comparison of the collector's actual protected targets against the locked set. The scope statement identifies the exposure from writers that bypass the protocol. The ORM-only behavioural proof remains scoped to PostgreSQL. G1 is ready for user approval before implementation. [B2 cascade protocol](phase_G_g1_design_draft.md#cascading-deletes-b2) · [G1 proof matrix](phase_G_g1_design_draft.md#proof-required-before-adopting-the-design)
+The reviewer accepted B1, B3 and B4 at design level at `528c81fa` and B2 at `3430a405`, with no remaining design blockers once the cascade clarifications were recorded. Revision `85d5d539` records the fresh discovery queries, relationship writers, collector comparison and cooperating-writer boundary. The user approved G1 on 5 December 2026. PostgreSQL runtime evidence remains part of G2–G3. [B2 cascade protocol](phase_G_g1_design_draft.md#cascading-deletes-b2) · [G1 proof matrix](phase_G_g1_design_draft.md#proof-required-before-adopting-the-design)
 
 ### G2 — Build and verify durable coordination
 

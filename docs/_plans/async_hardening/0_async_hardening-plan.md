@@ -10,10 +10,11 @@
 - ✅ F4 complete. The external reviewer confirmed both follow-up fixes at `9a36f6ce`. [Phase F plan](phase_F/phase_F_plan.md)
 - ✅ F5 complete. The external reviewer cleared `dcdb1c29` with no blockers. [F5 review](phase_F/phase_F_notes.md#f5-external-review)
 - ✅ F6 complete. The external reviewer cleared `33adefac` with no blockers. [F6 review](phase_F/phase_F_notes.md#f6-external-review) · [Phase G acceptance](phase_F/phase_F_notes.md#phase-g-acceptance)
+- ✅ G1 guarded-write design approved on 5 December 2026. [Design review and approval](phase_G/phase_G_notes.md#g1-external-review-and-approval)
 
 ## Next
 
-- 🔳 Plan the Phase G database design. [Phase G acceptance](phase_F/phase_F_notes.md#phase-g-acceptance)
+- 🔳 G2 database-backed coordination and runtime proof. [Phase G plan](phase_G/phase_G_plan.md#g2--replace-authoritative-cache-records-with-coordinator-owned-database-tables)
 
 ## ✅ Phase A: Define ownership and behavior
 
@@ -76,7 +77,7 @@ Detailed work: [Phase C plan](phase_C/phase_C_plan.md) and [notes](phase_C/phase
 
 ## Phase G — Replace authoritative cache storage
 
-1. 🔳 Review the portable guarded-write design before implementation. Prove commit and rollback evidence, safe writer handover, and the actual database alias and isolation boundaries.
+1. ✅ Review and approve the portable guarded-write design before implementation. Specify commit and rollback evidence, safe writer handover, and the write alias and isolation boundaries. [Approved G1 design](phase_G/phase_G_g1_design_draft.md)
 2. 🔳 Replace authoritative cache records with coordinator-owned database tables. Define and test atomic acquisition, renewal, replacement, release, reconciliation and stale-worker rollback under the same lifecycle contract.
 3. 🔳 Set timeout, delivery identity retention and key reuse policies. Verify publication and cleanup recovery, and prove the replacement guarantees before consolidating WriteGuard or removing cache mechanisms.
 4. 🔳 Measure resource and query costs, and address material contention, batching, parameter limits and connection-lifetime risks using the portable implementation.
