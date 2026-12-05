@@ -17,14 +17,13 @@ from task_coordinator.database_execution import (
     claim_execution, create_attempt, guarded_attempt, guarded_write, prepare_execution,
     reconcile_gate, recover_expired_attempt, release_fenced_execution, renew_attempt, request_stop,
 )
-from task_coordinator.database_resources import ResourceContention, ordinary_write
+from task_coordinator.database_resources import ResourceContention, ordinary_write, resource_key
 from task_coordinator.models import Attempt, AttemptGate, CoordinationLock, Execution, PendingAccess, Resource
-from task_coordinator.q2 import Q2Adapter
 from task_coordinator.state import get_identity
-from task_coordinator.types import ManagerSpec, TaskCall
+from coordinator_tests.managers import CoordinatorAsyncManager
 
 
-def save_covered_effect(key, *, task_key):
+def save_covered_effect(key, *, task_key, **metadata):
     """Write observable test data through the normal q2 callable entry point."""
     Resource.objects.create(pk=key)
     if not task_key:
@@ -66,29 +65,19 @@ class DatabaseExecutionTests(TransactionTestCase):
         if connection.vendor != "postgresql":
             self.skipTest("Database delivery requires PostgreSQL")
         config = CoordinatorConfig(enabled=True, key_namespace="tests", database_alias="default")
-        call = TaskCall(
-            func=save_covered_effect, args=("covered-effect",), kwargs={},
-            task_key="database-delivery",
-            manager=ManagerSpec(class_path="coordinator_tests.managers.CoordinatorAsyncManager"),
-            coordination=config.to_snapshot(),
+        manager = CoordinatorAsyncManager(coordination_config=config)
+        task_key = manager.launch(
+            save_covered_effect, "covered-effect", conflict_ids={"tests.Item": {1}},
+            execution_options={"sync": False, "ack_failure": True},
         )
-
-        def prepare(identity):
-            """Commit both identity and resource ownership before q2 serializes the delivery."""
-            deadline = timezone.now() + timedelta(minutes=1)
-            prepare_execution(
-                "default", namespace="tests", identity=identity, keys={"resource"},
-                queue_deadline=deadline, envelope_deadline=deadline,
-            )
-
-        reference = Q2Adapter().submit(call, options={"sync": False, "ack_failure": True}, prepare_delivery=prepare)
-        execution = Execution.objects.get(pk=reference.id)
+        execution = Execution.objects.get(task_key=task_key)
+        resource = resource_key(manager.conflict_model_prefix, "tests.Item", 1)
         broker = get_broker()
         payload = broker.get_connection().get(key=broker.list_key).payload
         delivered = SignedPackage.loads(payload)
         self.assertEqual(delivered["_coordinator_identity"], execution.identity, "The envelope must match durable identity")
-        self.assertEqual(get_identity(config, call.task_key).execution.id, reference.id, "Identity must be read from the write database")
-        self.assertEqual(Resource.objects.get(pk="resource").execution_id, execution.pk, "The delivery must be reserved")
+        self.assertEqual(get_identity(config, task_key).execution.id, execution.pk, "Identity must be read from the write database")
+        self.assertEqual(Resource.objects.get(pk=resource).execution_id, execution.pk, "The delivery must be reserved")
         worker = delivered["func"]
         pre_execute.send(sender=None, task=delivered, func=worker)
         result = worker(*delivered["args"], **delivered["kwargs"])
@@ -99,7 +88,7 @@ class DatabaseExecutionTests(TransactionTestCase):
         gate = AttemptGate.objects.get(pk=execution.current_attempt)
         self.assertIsNotNone(gate.committed_at, "The guarded worker must leave a commit marker")
         self.assertTrue(Resource.objects.filter(pk="covered-effect").exists(), "The covered write must commit")
-        self.assertIsNone(Resource.objects.get(pk="resource").execution_id, "The finished worker must release its reservation")
+        self.assertIsNone(Resource.objects.get(pk=resource).execution_id, "The finished worker must release its reservation")
 
     def test_pending_access_promotes_only_for_matching_principal(self):
         """Keep the pending grant on failed preparation and consume it on success."""

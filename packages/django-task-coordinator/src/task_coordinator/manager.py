@@ -5,6 +5,7 @@ import pickle
 import uuid
 from collections.abc import Mapping
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone as utc_timezone
 from typing import Any, Callable, Dict, Hashable, Optional, Set
 
 from django.apps import apps
@@ -94,7 +95,8 @@ class TaskCoordinator:
         for prefix_name, prefix_value in prefixes.items():
             self._require_nonempty_string(prefix_value, f"Coordinator {prefix_name}")
         self.cache = self.get_cache()
-        self.validate_cache_backend()
+        if config.database_alias is None:
+            self.validate_cache_backend()
         self._qcluster_settings_override = None
         self.conflict_ttl = config.conflict_ttl
         self.progress_ttl = config.progress_ttl
@@ -411,7 +413,8 @@ class TaskCoordinator:
 
         if call is not None:
             self._validate_launch_call(call)
-        self._validate_cache_capacity()
+        if self._coordination_config.database_alias is None:
+            self._validate_cache_capacity()
         self._q2_adapter.validate_configuration(call=call, options=options)
 
     def _validate_cache_capacity(self):
@@ -590,6 +593,8 @@ class TaskCoordinator:
         options = dict(options or call.execution_options)
         if type(call.safe_replay) is not bool:
             raise AsyncConfigurationError("safe_replay must be a boolean.")
+        if self._coordination_config.database_alias is not None:
+            return self._launch_database(call, options)
         from .write_protection import guarded_handover_alias
 
         guarded_alias = guarded_handover_alias(self.get_coordination_config())
@@ -688,6 +693,33 @@ class TaskCoordinator:
             raise
         log.debug("Successfully launched task_name %s (q2 id: %s)", task_name, execution_ref.id)
         return task_name
+
+    def _launch_database(self, call, options):
+        """Reserve a standalone call and bind the exact identity before q2 enqueue."""
+        from .database_execution import prepare_execution, validate_database_alias
+        from .database_resources import resource_key
+
+        config = self.get_coordination_config()
+        alias = config.database_alias
+        validate_database_alias(alias)
+        self.validate_async_configuration(call=call, options=options)
+        keys = {
+            resource_key(self.conflict_model_prefix, model, pk)
+            for model, ids in (call.conflict_ids or {}).items()
+            for pk in ids
+        }
+
+        def prepare(identity):
+            """Commit identity and the complete resource set in one transaction."""
+            deadline = datetime.fromtimestamp(identity.execution.locator["claim_deadline"], tz=utc_timezone.utc)
+            prepare_execution(
+                alias, namespace=config.key_namespace, identity=identity, keys=keys,
+                queue_deadline=min(timezone.now() + timedelta(seconds=config.conflict_ttl), deadline),
+                envelope_deadline=deadline,
+            )
+
+        self._q2_adapter.submit(call, options=options, prepare_delivery=prepare)
+        return call.task_key
 
     def validate_guarded_callable(self, func, args, kwargs, alias):
         """Reject callables without an enforced database write path in this namespace."""
