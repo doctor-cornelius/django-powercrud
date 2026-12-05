@@ -1122,6 +1122,8 @@ class TaskCoordinator:
             "failed": {},
         }
         config = self.get_coordination_config()
+        if config.database_alias is not None:
+            return self._reconcile_database_tasks(config, summary)
         try:
             indexed = ConditionalCache(self.cache).get(task_index_key(config)) or ()
             indexed = {key for key in indexed if isinstance(key, str)}
@@ -1145,6 +1147,38 @@ class TaskCoordinator:
             summary["reclamation"] = reclaim_expired_terminal(config, failures=summary["failed"])
         except Exception as exc:
             summary["failed"]["__reclamation__"] = str(exc)
+        return summary
+
+    def _reconcile_database_tasks(self, config, summary):
+        """Discover and settle database-owned attempts without cache discovery."""
+        from django.db.models import Q
+
+        from .database_execution import recover_expired_attempt, release_fenced_execution
+        from .database_resources import ResourceContention
+        from .models import Execution
+
+        alias = config.database_alias
+        candidates = list(
+            Execution.objects.using(alias).filter(namespace=config.key_namespace, current_attempt__isnull=False)
+            .filter(Q(evidence__released__isnull=True) | Q(evidence__released=False))
+            .values_list("task_key", "pk", "current_attempt")
+        )
+        summary["active_tasks"] = len(candidates)
+        for task_key, execution_id, attempt_id in candidates:
+            try:
+                effects = recover_expired_attempt(alias, execution_id, attempt_id)
+                if effects and release_fenced_execution(alias, execution_id, attempt_id):
+                    summary["cleaned"][task_key] = {
+                        "status": "cleaned", "reason": effects, "execution_unknown": False,
+                    }
+                elif effects:
+                    summary["uncertain"][task_key] = "Attempt end still requires matching evidence."
+                else:
+                    summary["skipped"][task_key] = "Attempt has no recoverable effects evidence yet."
+            except ResourceContention as exc:
+                summary["uncertain"][task_key] = str(exc)
+            except Exception as exc:
+                summary["failed"][task_key] = str(exc)
         return summary
 
     def _reconcile_task(self, task_key, indexed, summary):

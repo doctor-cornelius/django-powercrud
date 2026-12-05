@@ -199,6 +199,20 @@ class DatabaseExecutionTests(TransactionTestCase):
             with guarded_attempt("default", execution.pk, attempt.pk):
                 self.fail("A recovered attempt cannot enter the writer again")
 
+    def test_manager_reconciles_unreported_database_commit(self):
+        """Discover an expired attempt without a cache registry or q2 result."""
+        execution = self.prepare("unreported", {"resource"})
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+        with guarded_attempt("default", execution.pk, attempt.pk):
+            Resource.objects.create(pk="effect")
+        Attempt.objects.filter(pk=attempt.pk).update(lease_expires_at=timezone.now() - timedelta(seconds=1))
+        manager = CoordinatorAsyncManager(coordination_config=CoordinatorConfig(
+            enabled=True, key_namespace="tests", database_alias="default",
+        ))
+        result = manager.cleanup_completed_tasks()
+        self.assertIn("unreported", result["cleaned"], "Manager must discover and release the recovered commit")
+        self.assertIsNone(Resource.objects.get(pk="resource").execution_id, "Recovery must safely release ownership")
+
     def test_ordinary_write_excludes_overlapping_preparation(self):
         """Both submission and an ordinary writer use the same resource lock."""
         if connection.vendor != "postgresql":
