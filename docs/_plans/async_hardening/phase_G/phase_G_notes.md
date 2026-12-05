@@ -41,7 +41,7 @@ Before product code starts, the user approves the supported backend and routing 
 
 #### G1 external review follow-up
 
-The reviewer accepted B1, B3 and B4 at design level at `528c81fa`. The user chose declared, cooperating cascades for B2. A delete locks each parent before discovering its children, and cooperating child creation and moves take those same locks. A protected delete refuses paths whose effects or cooperating writers cannot be established. The draft also records the shared creation and retirement invariant, the helper connection lifecycle and the lost-update risk of the unguarded override. The ORM-only behavioural proof remains scoped to PostgreSQL. G1 approval awaits review of the B2 mechanism. [B2 cascade protocol](phase_G_g1_design_draft.md#cascading-deletes-b2) · [G1 proof matrix](phase_G_g1_design_draft.md#proof-required-before-adopting-the-design)
+The reviewer accepted B1, B3 and B4 at design level at `528c81fa` and B2 at `3430a405`, with no remaining design blockers once the cascade clarifications were recorded. The draft now requires a fresh discovery query after each level's parent locks, the shared parent-lock helper for PowerCRUD forms, inline edits and bulk updates that change declared foreign keys or many-to-many links, and comparison of the collector's actual protected targets against the locked set. The scope statement identifies the exposure from writers that bypass the protocol. The ORM-only behavioural proof remains scoped to PostgreSQL. G1 is ready for user approval before implementation. [B2 cascade protocol](phase_G_g1_design_draft.md#cascading-deletes-b2) · [G1 proof matrix](phase_G_g1_design_draft.md#proof-required-before-adopting-the-design)
 
 ### G2 — Build and verify durable coordination
 

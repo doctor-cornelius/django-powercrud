@@ -6,7 +6,7 @@
 
 ## Next
 
-Review and approve G1 before implementation. Record design decisions, evidence and the implementation sequence in the [Phase G notes](phase_G_notes.md#plan-phases).
+Approve the reviewed G1 design before implementation. The [Phase G notes](phase_G_notes.md#g1-external-review-follow-up) record the external review and final cascade clarifications.
 
 ## G1 — Review the guarded-write design before implementation
 
