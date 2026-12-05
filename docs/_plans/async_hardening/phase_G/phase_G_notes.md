@@ -31,9 +31,9 @@ PostgreSQL is the verification scope for Phase G and Phase H. Record versions, i
 
 | Backend or arrangement | Proposed evidence requirement |
 | --- | --- |
-| PostgreSQL | Prove exclusion, post-wait marker visibility and durable fencing with separate connections on the selected isolation level. Include a routed write alias, rejected mismatched routing, overlapping batches and lock timeouts. Record the backend and driver used. H repeats release acceptance on PostgreSQL. |
+| PostgreSQL | Use one configured coordinator alias per deployment for coordinator state and guarded writes. Verify `default` and a named alias as separate deployment configurations, with mismatched routing rejected. Prove exclusion, post-wait marker visibility and durable fencing with separate connections on the selected isolation level. Include overlapping batches and lock timeouts. Record the backend and driver used. H repeats release acceptance on PostgreSQL. [Agreed B4 scope](phase_G_g1_design_draft.md#g11--what-the-coordinator-promises) |
 | Other guarded-write configurations | Reject unsupported configurations explicitly. Any future support claim requires equivalent concurrency evidence. |
-| Coordinator gate or marker on a different alias from the application write | Exclude from the initial guarded-write support proposal. Any extension requires proof of atomic effects and fencing across that arrangement. Broker delivery can have its own connection or store and has separate receipt tests. |
+| Guarded application write routed away from the coordinator alias | Reject before that write and roll back any partial covered changes. Broker delivery can have its own alias or store and has separate receipt tests. |
 
 Before product code starts, the user approves the supported backend and routing scope, transaction and recovery approach, unsupported-configuration behaviour, and the state representation. The reviewer records which database behaviours still require runtime proof. `select_for_update()` and the lock layout are design candidates.
 

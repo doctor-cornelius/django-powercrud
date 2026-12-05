@@ -10,7 +10,7 @@ Review and approve G1 before implementation. Record design decisions, evidence a
 
 ## G1 — Review the guarded-write design before implementation
 
-1. 🔳 **G1.1** Agree the supported write aliases, transaction scope, isolation levels and routed dependent writes. The implementer records the alias and transaction map, supported combinations and rejection or uncertainty rules. The reviewer checks the map against the normal write paths.
+1. 🔳 **G1.1** Define the transaction scope, isolation and routed dependent writes for the agreed single coordinator database. The implementer records the alias and transaction map, supported combinations and rejection or uncertainty rules. The reviewer checks the map against the normal write paths.
 2. 🔳 **G1.2** Show how the covered writes and commit marker commit or roll back together on the actual write alias. Specify how recovery fences out the old attempt before interpreting an absent marker. The implementer supplies the lock, visibility and failure-order traces. The external reviewer checks both sides of handover and the mismatched-alias case.
 3. 🔳 **G1.3** Review the row-lock and state storage candidates, stop and renewal interactions, and the backend proof matrix. The implementer records the proposed schema, field comparison against F6 and evidence requirements. The external reviewer records findings and the user approves the design and support scope before product code starts.
 
