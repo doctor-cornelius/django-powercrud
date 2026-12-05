@@ -61,6 +61,8 @@ class InlineEditingMixin:
 
         self.kwargs = kwargs
         self.request = request
+        check_before_load = getattr(self, "_guarded_conflict_before_load", None)
+        guarded_conflict = bool(request.method == "POST" and check_before_load and check_before_load())
         obj = self.get_object()
 
         should_render_display = request.GET.get("inline_display") or request.POST.get(
@@ -70,6 +72,10 @@ class InlineEditingMixin:
         auth_state = self._evaluate_inline_state(obj, request)
         if auth_state["status"] != "ok":
             return self._build_inline_guard_response(obj, auth_state)
+        if guarded_conflict:
+            return self._build_inline_guard_response(
+                obj, {"status": "locked", "message": _("A bulk operation is in progress for this record.")},
+            )
 
         if should_render_display:
             html = self._render_inline_row_display(obj)

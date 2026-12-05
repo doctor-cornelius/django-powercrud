@@ -2,7 +2,7 @@
 
 ## Direction after Phase D
 
-The [roadmap](master.md) and [checklist](0_async_hardening-plan.md) set the sequence for independent packaging, lifecycle formalisation, database storage redesign, then a single production cutover. See the separate [review evaluation](review_evaluation.md) and [review decisions](review_decisions.md).
+The [roadmap](master.md) and [checklist](0_async_hardening-plan.md) set the sequence for independent packaging, lifecycle formalisation, database storage redesign, then a single production cutover. See the [review evaluation](review_post_D/review_evaluation.md) and [review decisions](review_post_D/review_decisions.md).
 
 The coordinator owns reservations, attempts, leases, guarded writes, outcomes and reconciliation, with a narrow q2 adapter. PowerCRUD owns CRUD, application settings translation, legacy entry points and HTMX presentation. The authoritative store will use coordinator-owned database tables. Django cache remains available for non-authoritative progress, and Redis can still be used for caching and q2 delivery.
 
@@ -173,26 +173,103 @@ Update the stable docs below, minimal-settings test instructions, and release no
 
 ### Phase F — Formalise and enforce the lifecycle
 
-- Specify task key, execution and attempt identity, transition guards and observable outcomes. Cover duplicate and delayed delivery, unconfirmed submission, confirmed stop, retry, expiry before and after start, and late completion versus force-close. Preserve uncertainty when queue evidence is missing and retain ownership-safe cleanup and terminal precedence.
-- Separate durable lifecycle facts from storage compensation. The pending-acquisition journal may disappear once claims commit atomically. Retrying external cleanup can remain useful even when closing and releasing reservations are transactional. Coordinate retirement and key reuse with delayed delivery. Record the expected properties before deciding which fields or mechanisms to remove.
+The [lifecycle contract](phase_F/phase_F_lifecycle_contract.md) was approved on 2 December 2026. F2 proves enforced guard coverage for automatic release or uses the audited override for unresolved unguarded attempts. F3 verifies receipt recovery alongside cache-capacity guidance and validation and records how often operator recovery is needed.
+
+- Use execution-scoped start evidence that survives transitions and attempt-scoped outcome evidence that distinguishes confirmed commit, confirmed rollback, known failure and uncertainty. Define queue-wait, running-lease and publication deadlines separately. Make lifecycle reads observational and require explicit guarded transitions for expiry and reclamation.
+- Resolve races involving unconfirmed submission, duplicate or delayed delivery, retry, and late completion versus force-close. A known-final delivery is acknowledged independently of result visibility. Missing evidence must preserve uncertainty and prevent an old delivery from claiming work it no longer owns.
+- Record the current cache mechanisms and guarantees before implementation. Identify what transactions can replace and which publication, callback and external-cleanup obligations survive. Use authoritative outcome evidence for status and progress data for the progress bar. [Phase F plan](phase_F/phase_F_plan.md) · [Phase F notes](phase_F/phase_F_notes.md)
 
 #### Stop-request acceptance
 
-- The progress modal lets an authorised user request a stop for a running job. The coordinator binds the request to the active execution and attempt. The UI shows **Stop requested** while the worker is still running or the outcome is uncertain.
-- The worker checks for the request at safe checkpoints. For the supported transactional bulk edit, the modal shows **Stopped** only after rollback is confirmed. Hold reservations until the attempt reaches its confirmed outcome and can release them safely. If commit wins the race, preserve the committed result and show **Completed**.
-- Automated tests cover a stop during an active transaction, a stop racing commit and a stale request for an earlier attempt. A browser check follows the modal from request to confirmed outcome.
+- Agree who can poll task progress and what details they can see before implementing the control. Require task-level authorisation, POST and CSRF protection for stop. Return safe denial and error responses.
+- Bind an accepted request to the active execution and attempt and prevent subsequent retries for that execution. The UI shows **Stop requested** while the worker is still running or the outcome is uncertain. Stale requests leave later attempts unaffected.
+- Check for stop at safe checkpoints. Show **Stopped** only when acting on the stop caused rollback, the outcome is recorded, and its reservations have been released safely. An unrelated rollback error shows **Failed** with error details and retry stays blocked. If commit wins, preserve the committed result and show **Completed**. Verify the actual write alias for bulk update and delete, including unprotected operations on a routed alias.
+- Automated tests cover access checks, rollback, both stop-versus-commit orderings, retries, stale requests and missing outcome evidence. A browser check follows the modal through both confirmed outcomes in each maintained template pack.
 
 ### Phase G — Replace authoritative cache storage
 
 - Use portable Django database operations for authoritative ownership and lifecycle. Review the transaction and lock boundary with application writes. Prove that a cooperating writer which loses its claim cannot commit unsafely, including the handover window, before deciding whether the reservation tables can absorb WriteGuard. Remove the separate guard if a reservation-backed implementation can provide the same guarantees. Keep it while that proof is outstanding. Explicitly state supported alias and isolation arrangements and behaviour for unsupported configurations.
-- Split queue wait, lease duration and renewal, maximum duration, ownership-check wait and retention. Verify cleanup, interrupted attempts, safe replacement, mixed resource batches and overlapping descendants. Evaluate bounded backend call time, batched queries, database parameter limits and contention with run data. Avoid committing to vendor-specific locking or a second authoritative store.
+- Prove that any commit marker and the application writes commit together on the actual write alias. Before treating a missing marker as rollback, prove the old attempt can no longer commit. Verify aliases used by the guarded operation, including routed dependent writes, and reject unsupported combinations. Retain uncertainty wherever the proof is unavailable.
+- Set timeout and retention values against the Phase F contract. Keep enough execution identity to dispose of late deliveries independently of result visibility. Establish the redelivery bound before setting retention and key reuse, and define safe handling where that bound is absent. Verify cleanup, interrupted attempts, safe replacement, mixed resource batches and overlapping descendants. Evaluate backend call time, batched queries, parameter limits and contention.
 - Show how the finished design substantially reduces coordination complexity by recording which mechanisms were removed and where task ownership, lifecycle decisions and cleanup now live. Assess the complete flow and remaining obligations, including any retry work that spans the database and cache.
+
+#### Interim stable documentation through Phase G
+
+Update a stable page during F or G when its current text would actively
+mislead someone using the branch. Add deferred corrections and affected pages
+to this register as they are identified. H4 verifies each entry against the
+release design.
+
+| Deferred item | H4 disposition |
+| --- | --- |
+| F4 delegation in `reference/async.md` | Recheck task ownership, per-action grants, legacy tasks and host route responsibilities. |
+| F5 Request stop in `reference/async.md` | Recheck the supported write boundary, permissions and reported outcomes against the released modal and endpoint. |
+| Cache design in `reference/async.md` | Describe the verified database-backed lifecycle and the cache's role in progress display. |
+| F3 cache-capacity guidance | Remove coordination-capacity guidance and retired settings. Retain accurate progress-cache guidance. |
+| Receipt recovery procedure | Rewrite it against verified delivery identity retention and q2 recovery evidence. |
+| Guarded-handover settings | Verify WriteGuard, database aliases, enforcement and operator recovery against the G design and H evidence. |
+| PowerCRUD configuration and examples | Review the complete example, configuration reference, async reference, Async Manager guide and related sample paths against the installed release artifacts. |
 
 ### Phase H — Validate, rehearse and release
 
-- Run the portable suite and use a documented PostgreSQL race command as release evidence. Use a deliberate SQL Server workload in a designated test environment for overlapping bulk writes, rollback and timeouts. Record verified backend coverage and benchmark against the pre-extraction implementation. Keep installed-artifact and real-worker evidence distinct from tests with injected faults.
-- Rehearse a maintenance-window cutover. Block new coordinated submissions, pause only schedules that launch coordinated jobs, drain queued, running and retryable work including unacknowledged and suppressed deliveries, reconcile and verify the drain. Stop old web and worker processes before starting their replacements. Rehearse the migrations, retained records and obsolete cache data handling, and the restart and re-enable sequence.
-- Rehearse rollback both before and after new tasks are accepted. Document whether migrations are additive, how to drain and reconcile the new store before restarting old processes, and how to preserve task outcomes and avoid duplicate delivery within q2's guarantees. Publish the coordinator only after the completed design and upgrade evidence are reviewed, then release the PowerCRUD consumer.
+- Run the portable suite and use a documented PostgreSQL race command as release evidence. Use a deliberate SQL Server workload in a designated test environment for overlapping bulk writes, rollback and timeouts. Reverify guarded outcomes and handover, delayed q2 delivery, and authorised progress and stop in the installed products. Record verified backend coverage and benchmark against the pre-extraction implementation. Keep installed-artifact and real-worker evidence distinct from tests with injected faults.
+- Use a draft downstream upgrade guide for the H3 maintenance-window rehearsal. Block new coordinated submissions, pause only schedules that launch coordinated jobs, drain queued, running and retryable work including unacknowledged and suppressed deliveries, reconcile and verify the drain. Stop old web and worker processes before starting their replacements. Rehearse the migrations, retained records and obsolete cache data handling, and the restart and re-enable sequence.
+- Rehearse rollback both before and after new tasks are accepted. Record whether migrations are additive, how to drain and reconcile the new store before restarting old processes, and how to preserve task outcomes and avoid duplicate delivery within q2's guarantees. Record any guide corrections and review the concurrency, compatibility, migration and simplification evidence before publication.
+
+#### H4 — Update stable documentation before publication
+
+Start from the completed G design and reconcile claims with H1–H3 evidence.
+
+1. **Coordinator documentation.** Add a dedicated `docs/mkdocs/task-coordinator/`
+    section to the existing documentation site as the canonical guide. Keep the
+    package README as a standalone quick start and link it to the matching
+    release documentation. Explain the coordinator's responsibilities and
+    django-q2's role in delivery, installation, migrations, settings, launch
+    and observation APIs, and the runnable standalone example. Cover the
+    lifecycle and reported statuses, guarded transactions and WriteGuard
+    configuration, host access and delegation responsibilities for progress
+    routes, stop and cancellation, operator override, receipt recovery, and
+    retry and safe replay. State intended database portability and identify
+    the backends verified in H. Document remaining limitations, including
+    the q2 coupling.
+2. **PowerCRUD documentation.** Review and update the root README,
+    `guides/async_manager.md`, `guides/bulk_edit_async.md`,
+    `guides/async_dashboard.md`, `reference/complete_example.md`,
+    `reference/config_options.md`, `reference/async.md`,
+    `reference/mgmt_commands.md`, `reference/deprecations.md` and
+    `reference/testing.md`. Follow references into related pages and examples.
+    Explain `AsyncManager` as PowerCRUD's integration and compatibility layer,
+    document modal access and stop, and reconcile removed, renamed and new
+    settings. Add a coordinator configuration section in the configuration
+    reference that identifies which settings PowerCRUD owns and which belong
+    to the coordinator. Link to the canonical coordinator settings reference
+    for installation, migrations and shared settings. Keep the complete
+    example runnable for the setup it presents and link it to the relevant
+    async setup where appropriate. Document cache use for progress display.
+    Use *task*, *execution*, *attempt*, *resources* and *coordinator*
+    consistently across both documentation sets.
+3. **Upgrade guide and release notes.** Finalise the guide used in H3 with
+    rehearsal corrections. Cover queues, schedules, migrations, old processes,
+    rollback, access to legacy tasks without a retained owner and the
+    many-to-many routing change. Prepare coordinator 0.x release notes and
+    PowerCRUD release notes that identify breaking changes.
+4. **Acceptance and approval.** The implementer inventories every stable page
+    that mentions async, coordination, WriteGuard, cache or q2 and records its
+    review and disposition. Check settings tables against the release code.
+    Run each example or link it to a covering test, and record the site build
+    and link-check results. Link verified behaviour to its evidence and label
+    intended behaviour where verification is pending. Use release notes for
+    historical descriptions of the cache-backed coordination store. Demonstrate
+    from a clean install that a Django user can install the coordinator, run
+    the standalone example and understand its guarantees and limitations
+    using the stable guide. Link the H3 rehearsal record, including any
+    rerun needed for substantive guide corrections. The user reviews the
+    coordinator introduction and the rehearsed upgrade guide before H5.
+
+#### H5 — Publish the verified releases
+
+Publish the coordinator after the design, upgrade evidence and H4 documentation
+are reviewed. Release PowerCRUD against that verified coordinator artifact.
 
 ## Deferred execution options
 

@@ -1128,6 +1128,9 @@ class AuthorCRUDView(SampleCRUDMixin):
             "properties, filters, inline editing, and bulk genre updates. Use the "
             "horizontal scrollbar to move across the data columns."
             "\n\n"
+            "To try Request stop, select 10 or more authors and use Bulk Edit to add "
+            "a genre. Select Request stop in the progress dialog while the edit is running."
+            "\n\n"
             "The selection checkbox and the adjacent three-dot row-action button remain "
             "pinned at the left while the data scrolls. When logged in as sample-manager, "
             "open the three-dot button to find View, Edit, Home, View Again, and Delete "
@@ -1193,6 +1196,8 @@ class AuthorCRUDView(SampleCRUDMixin):
     bulk_fields = [
         "genres",
     ]
+    bulk_async = True
+    bulk_min_async_records = 2
 
     extra_actions = [
         {

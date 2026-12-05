@@ -1,6 +1,6 @@
 # Post-D review evaluation
 
-This evaluation uses the [Review 1 audit](review_post_D/review_1_audit_results.md), [Review 2 baseline](review_post_D/review_2_baseline_results.md), [independent review](<review_post_D/Review AsyncManager hardening and django-task-coordinator.md>) and [V4 brief](review_post_D/AsyncManager_Architectural_Replanning_Brief-V4.md). The released version was excluded by the updated scope.
+This evaluation uses the [Review 1 audit](review_1_audit_results.md), [Review 2 baseline](review_2_baseline_results.md), [independent review](<Review AsyncManager hardening and django-task-coordinator.md>) and [V4 brief](AsyncManager_Architectural_Replanning_Brief-V4.md). The released version was excluded by the updated scope.
 
 ## Findings and judgment
 

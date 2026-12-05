@@ -126,6 +126,28 @@ class TestExplicitAsyncConfiguration(SimpleTestCase):
             with self.subTest(setting=setting), override_settings(POWERCRUD_SETTINGS=setting):
                 manager.validate_async_configuration()
 
+    def test_database_cache_capacity_is_checked_before_launch(self):
+        """Django's silent fallbacks and full-table culling fail preflight."""
+        for options, invalid in (
+            ({}, None),
+            ({"MAX_ENTRIES": "1000", "CULL_FREQUENCY": 3}, None),
+            ({"MAX_ENTRIES": "many"}, "MAX_ENTRIES"),
+            ({"MAX_ENTRIES": True}, "MAX_ENTRIES"),
+            ({"CULL_FREQUENCY": 0}, "CULL_FREQUENCY"),
+        ):
+            cache = {
+                "BACKEND": "django.core.cache.backends.db.DatabaseCache",
+                "LOCATION": "coordinator_capacity",
+                "OPTIONS": options,
+            }
+            with self.subTest(options=options), override_settings(CACHES={**settings.CACHES, "capacity": cache}):
+                manager = self.make_manager(cache_name="capacity")
+                if invalid:
+                    with self.assertRaisesRegex(AsyncConfigurationError, f"capacity.*{invalid}"):
+                        manager.launch("coordinator_tests.workers.simple_test_worker", task_key="invalid-capacity")
+                else:
+                    manager.validate_async_configuration()
+
     def test_required_shared_cache_is_still_checked_without_a_probe(self):
         """A missing coordinator cache alias fails with its configured name."""
         with self.assertRaisesRegex(AsyncConfigurationError, "CACHE_NAME"):

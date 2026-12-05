@@ -63,11 +63,102 @@ This distinction is intentional: PowerCRUD owns task coordination, progress, and
 3. **Completion hook** – `powercrud.async_hooks.task_completion_hook` resolves the manager again, removes locks/progress, emits lifecycle events (`complete`, `fail`, always followed by `cleanup`), and persists any dashboard data.
 4. **Cleanup** – `AsyncManager.cleanup_completed_tasks()` and the `pcrud_cleanup_async` command reconcile active and indexed entries using terminal evidence and release only the task's own resources. A missing q2 result leaves execution uncertain. Cleanup remains available when new launches are disabled; interrupted cleanup is retried from its retained journal.
 
+### Access to task progress
+
+The authenticated user who launched a task can poll its progress. A task key
+alone grants no access. Applications can explicitly delegate access using
+`AsyncManager.grant_async_task_access(request, identity, action)` on the manager
+bound to their progress URL. Grants for `view_progress` and `request_stop` are
+separate. Existing tasks without a retained launch user require a delegation.
+
+The progress endpoint returns a safe summary by default. Applications may use
+`AsyncManager.get_async_progress_details(request, identity, observation)` to
+select a small JSON object for `outcome.extra` after access has been checked.
+Only return fields the requester is allowed to see. Polling supports GET and
+CSRF-protected POST. A deferred launch gives its owner temporary read-only
+access to the submission status.
+
+For model-based delegation, subclass `AsyncManager`, configure the launch
+views with `async_manager_class_path` (or set `ASYNC_MANAGER_DEFAULT`), and mount
+the subclass's `get_url()` or `as_view()` as the progress route used by those
+views. The default progress route uses the base manager. The hook runs for
+authenticated non-owners and grants access only when it returns exactly
+`True`. Staff, superusers, and ownerless jobs such as scheduled jobs require
+an explicit grant. Existing tasks without a retained requester follow the
+same rule.
+
+Built-in bulk tasks carry a trusted `subject` with the Django model label and
+operation. For example, this policy grants authenticated superusers progress
+access and lets other users watch or request a stop based on model permissions.
+The progress endpoint checks the stop grant separately when it receives a
+CSRF-protected POST with `action=request_stop`.
+
+```python
+from powercrud.async_manager import AsyncManager
+
+
+class ModelPermissionAsyncManager(AsyncManager):
+    def grant_async_task_access(self, request, identity, action):
+        """Grant access to eligible users for a known bulk task."""
+        if request.user.is_superuser and action == "view_progress":
+            return True
+        subject = identity.execution.locator.get("subject") or {}
+        model = subject.get("model")
+        operation = subject.get("operation")
+        if not model or operation not in {"update", "delete"}:
+            return False
+        if action == "view_progress":
+            permission = "view"
+        elif action == "request_stop":
+            permission = "delete" if operation == "delete" else "change"
+        else:
+            return False
+        app_label, model_name = model.split(".", 1)
+        return request.user.has_perm(f"{app_label}.{permission}_{model_name}")
+```
+
+Applications with tenant or object-level restrictions should check those
+restrictions before granting access. Custom jobs and older executions may
+have no subject.
+
 ### Cache design
 
 The coordinator keeps a shared active registry and a record of the resources held by each reservation. It releases resources only while the matching reservation still owns them. One task can register overlapping sets of descendant resources. Progress remains available through the existing progress endpoint.
 
 Set `CACHE_NAME` to a shared Redis or Django `DatabaseCache` alias for async coordination.
+
+Give coordination its own cache. For `DatabaseCache`, set `MAX_ENTRIES` above
+the measured peak number of live and retained coordination records. Include task
+identities, attempts, resource reservations, handover markers, progress and
+retained outcomes in the measurement. Leave room for bursts and check table
+usage as concurrency and retention change. Both `MAX_ENTRIES` and
+`CULL_FREQUENCY` must be positive. Django defaults to 300 and 3 respectively
+when omitted. A positive cull frequency can still evict live records when the
+table fills. For Redis, provision enough memory to avoid evicting coordination
+records and monitor eviction and write failures.
+
+#### Recovering an unclassifiable ORM broker receipt
+
+When q2 logs that a coordinator delivery requires receipt recovery, record the
+queue and database alias, receipt ID, task key, execution ID, and reason for
+review. A missing identity, expired envelope, or elapsed broker lock may leave
+an entry eligible for repeated redelivery.
+
+1. Pause all q2 consumers of the affected queue. Drain or stop their workers,
+    pushers and monitors. Check for prefetched deliveries and still-running
+    workers before proceeding. Keep the receipt if in-flight use is uncertain.
+2. In the affected cluster's Django environment, look up the single
+    `django_q.models.OrmQ` row by queue key and primary key on the broker
+    database alias. Inspect its signed package using q2's `SignedPackage.loads`
+    and confirm its execution and task identifiers against the incident.
+3. Record the operator, time, reason, and evidence that the receipt is safe to
+    remove. While consumers remain quiesced, delete only the verified row,
+    matching the queue key, primary key and inspected payload. Verify the row
+    is gone before resuming the consumers. Check that it no longer redelivers.
+
+Use the existing lifecycle recovery procedures to review unknown application
+effects and outstanding write protection. Broker receipt removal only changes
+the broker queue.
 
 Drain queued and running jobs before deploying the C5 coordination format to every launcher and worker. Keep their clocks synchronized. Running jobs renew their leases independently of the q2 broker receipt timeout. A repeated delivery can run the callable only when retries were explicitly enabled, the previous attempt has stopped and failed, and the reservation remains valid.
 
@@ -122,6 +213,23 @@ manager.validate_async_system()    # cache + qcluster
 ## Progress & HTMX endpoint
 
 The polling endpoint uses `AsyncManager.as_view()` (exposed via `AsyncManager.get_url()` or the namespaced `get_urlpatterns()`). Responses include `status`, `terminal`, `reason`, and bounded `outcome` details. Missing or uncertain evidence reports `unknown`; it is not interpreted as success. The built-in modal and dashboard views poll once per second and stop after 30 seconds of continuous uncertainty, offering a manual refresh. A terminal observation or exhausted viewing budget returns HTTP 286.
+
+### Requesting a stop
+
+The bulk modal offers **Request stop** for supported built-in updates and
+deletes when the current user has permission. The request targets the
+execution and attempt from the latest poll. A queued request targets the
+execution before first claim. If first claim or a retry wins, the modal
+refreshes the target and the user can make a new request.
+
+An accepted request prevents further attempts. The modal reports **Cancelled**
+when the request wins before first claim. For running work it keeps polling
+while **Stop requested** is visible, including when effects remain uncertain.
+It reports **Stopped** after the request causes a confirmed rollback and the
+matching reservations have been safely released. If commit wins, the result
+is **Completed**. An unrelated rollback error remains **Failed**. The
+cooperative rollback applies to writes covered by the managed transaction on
+the write database.
 
 ```json
 {
