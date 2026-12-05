@@ -2,6 +2,8 @@
 
 This evaluation uses the [Review 1 audit](review_1_audit_results.md), [Review 2 baseline](review_2_baseline_results.md), [independent review](<Review AsyncManager hardening and django-task-coordinator.md>) and [V4 brief](AsyncManager_Architectural_Replanning_Brief-V4.md). The released version was excluded by the updated scope.
 
+The Phase G decision superseded the SQL Server verification proposed in this evaluation. [Current database verification scope](../0_async_hardening-notes.md#database-verification-scope)
+
 ## Findings and judgment
 
 | Finding | Evidence and effect on the roadmap |

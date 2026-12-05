@@ -89,4 +89,4 @@ Record the PostgreSQL version, driver, isolation, test invocation, barriers, and
 3. **State and evidence.** Review the separate attempt gate and control rows, the direct state representation and which facts must survive closure. Confirm the field comparison after the record shapes are complete.
 4. **Proof and approval.** Agree the PostgreSQL tests and the source paths the external reviewer should inspect. Approve the implementation design after that review. Decide on removal of WriteGuard only after the replacement evidence is available.
 
-This draft records the PostgreSQL-only direction for G1. The earlier SQL Server test references in the phase notes and parent Phase H checklist need alignment as part of the planning follow-up.
+Phase H also uses PostgreSQL for release acceptance. [Database verification scope](../0_async_hardening-notes.md#database-verification-scope)

@@ -87,7 +87,7 @@ Detailed work: [Phase C plan](phase_C/phase_C_plan.md) and [notes](phase_C/phase
 
 ## Phase H — Validate, rehearse and release
 
-1. 🔳 Run the portable concurrency acceptance on PostgreSQL and exercise large overlapping tasks in a designated SQL Server test environment. Benchmark representative workloads against the cache-based baseline and record the exact backend coverage.
+1. 🔳 Run PostgreSQL concurrency acceptance, including large overlapping tasks, rollback and timeouts. Benchmark representative workloads against the cache-based baseline and record the PostgreSQL configurations exercised. [Database verification scope](0_async_hardening-notes.md#database-verification-scope)
 2. 🔳 Verify built artifacts, real q2 delivery, the standalone example and PowerCRUD integrations, including authorised progress and stop, synchronous dependency-free use and both template packs.
 3. 🔳 Rehearse a drained cutover and rollback using a draft downstream upgrade guide. Record the queue, schedule, migration and old-process checks, and carry rehearsal corrections into H4.
 4. 🔳 Update and verify the stable coordinator and PowerCRUD async documentation, including configuration and examples. Finalise the rehearsed upgrade guide and both packages' release notes. Obtain the user's review of the coordinator introduction and upgrade guide before publication. [H4 scope and acceptance](0_async_hardening-notes.md#h4--update-stable-documentation-before-publication)
