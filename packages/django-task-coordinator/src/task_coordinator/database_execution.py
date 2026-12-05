@@ -2,13 +2,17 @@
 
 from contextlib import contextmanager
 from datetime import timedelta
+from functools import partial
 from uuid import UUID, uuid4
 
 from django.db import DatabaseError, transaction
 from django.db.models import DateTimeField, ExpressionWrapper, Q
 from django.db.models.functions import Now
 
-from .database_resources import ResourceContention, initialize_resources, release_resources, reserve_resources
+from .database_resources import (
+    ResourceContention, initialize_for_write, initialize_resources, lock_resources, release_resources,
+    reserve_resources,
+)
 from .models import Attempt, AttemptGate, Execution, PendingAccess, Resource
 
 
@@ -191,7 +195,26 @@ def guarded_attempt(alias, execution_id, attempt_id):
         check_attempt(alias, execution_id, attempt_id)
 
     with guarded_write(alias, attempt_id, checkpoint):
-        yield checkpoint
+        yield partial(_protect_descendants, alias, execution_id, attempt_id)
+
+
+def _protect_descendants(alias, execution_id, attempt_id, keys):
+    """Reserve discovered resources on the open writer transaction before mutation."""
+    if not transaction.get_connection(alias).in_atomic_block:
+        raise RuntimeError("Dynamic protection requires the guarded write transaction.")
+    check_attempt(alias, execution_id, attempt_id)
+    execution = Execution.objects.using(alias).get(pk=execution_id)
+    generation = UUID(execution.evidence["resource_generation"])
+    keys = set(keys)
+    initialize_for_write(alias, keys)
+    rows = lock_resources(alias, keys)
+    if any(row.execution_id is not None and (
+        row.execution_id != execution_id or row.generation != generation
+    ) for row in rows):
+        raise ResourceContention("A discovered resource is already reserved.")
+    Resource.objects.using(alias).filter(
+        pk__in=[row.pk for row in rows], execution_id__isnull=True,
+    ).update(execution_id=execution_id, generation=generation)
 
 
 def recover_expired_attempt(alias, execution_id, attempt_id):

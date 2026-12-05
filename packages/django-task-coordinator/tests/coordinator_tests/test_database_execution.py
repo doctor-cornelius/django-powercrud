@@ -180,3 +180,19 @@ class DatabaseExecutionTests(TransactionTestCase):
                     Resource.objects.filter(pk="first-use-in-transaction").exists(),
                     "The writer must see the independently created resource",
                 )
+
+    def test_dynamic_conflict_rolls_back_earlier_mutations(self):
+        """A failed descendant acquisition rolls back the full guarded write."""
+        if connection.vendor != "postgresql":
+            self.skipTest("Requires an independent connection for first-use rows")
+        execution = self.prepare("first", {"root"})
+        self.prepare("second", {"occupied-child"})
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+        with self.assertRaises(ResourceContention):
+            with guarded_attempt("default", execution.pk, attempt.pk) as protect:
+                Resource.objects.create(pk="effect")
+                protect({"free-child"})
+                protect({"occupied-child"})
+        self.assertFalse(Resource.objects.filter(pk="effect").exists(), "The earlier mutation must roll back")
+        self.assertIsNone(Resource.objects.get(pk="free-child").execution_id, "The added reservation must roll back")
+        self.assertIsNone(AttemptGate.objects.get(pk=attempt.pk).committed_at, "Rollback must leave no commit marker")
