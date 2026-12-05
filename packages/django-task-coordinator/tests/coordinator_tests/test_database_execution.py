@@ -8,13 +8,18 @@ from types import SimpleNamespace
 from django.db import connection, connections, transaction
 from django.test import TransactionTestCase
 from django.utils import timezone
+from django_q.brokers import get_broker
+from django_q.signing import SignedPackage
 
+from task_coordinator.config import CoordinatorConfig
 from task_coordinator.database_execution import (
     claim_execution, create_attempt, guarded_attempt, guarded_write, prepare_execution,
     reconcile_gate, recover_expired_attempt, release_fenced_execution, renew_attempt, request_stop,
 )
 from task_coordinator.database_resources import ResourceContention, ordinary_write
 from task_coordinator.models import Attempt, AttemptGate, CoordinationLock, Execution, PendingAccess, Resource
+from task_coordinator.q2 import Q2Adapter
+from task_coordinator.types import ManagerSpec, TaskCall
 
 
 class DatabaseExecutionTests(TransactionTestCase):
@@ -44,6 +49,31 @@ class DatabaseExecutionTests(TransactionTestCase):
             self.prepare("second", {"shared", "other"})
         self.assertFalse(Execution.objects.filter(pk="second").exists(), "Rejected execution must roll back")
         self.assertIsNone(Resource.objects.get(pk="other").execution_id, "Disjoint row must remain unowned")
+
+    def test_q2_delivery_uses_atomically_prepared_identity(self):
+        """Exercise q2 signing and enqueue with the database preparation callback."""
+        call = TaskCall(
+            func="coordinator_tests.workers.sample_worker", args=("payload",), kwargs={},
+            task_key="database-delivery",
+            manager=ManagerSpec(class_path="coordinator_tests.managers.CoordinatorAsyncManager"),
+            coordination=CoordinatorConfig(enabled=True).to_snapshot(),
+        )
+
+        def prepare(identity):
+            """Commit both identity and resource ownership before q2 serializes the delivery."""
+            deadline = timezone.now() + timedelta(minutes=1)
+            prepare_execution(
+                "default", namespace="tests", identity=identity, keys={"resource"},
+                queue_deadline=deadline, envelope_deadline=deadline,
+            )
+
+        reference = Q2Adapter().submit(call, options={"sync": False}, prepare_delivery=prepare)
+        execution = Execution.objects.get(pk=reference.id)
+        broker = get_broker()
+        payload = broker.get_connection().get(key=broker.list_key).payload
+        delivered = SignedPackage.loads(payload)
+        self.assertEqual(delivered["_coordinator_identity"], execution.identity, "The envelope must match durable identity")
+        self.assertEqual(Resource.objects.get(pk="resource").execution_id, execution.pk, "The delivery must be reserved")
 
     def test_pending_access_promotes_only_for_matching_principal(self):
         """Keep the pending grant on failed preparation and consume it on success."""

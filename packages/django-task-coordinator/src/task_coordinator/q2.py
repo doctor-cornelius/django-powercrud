@@ -34,6 +34,12 @@ class _SubmissionBinding:
     identity: TaskIdentity | None = None
     sync_failure: Completion | None = None
     before_delivery: Callable[[TaskIdentity], None] | None = None
+    prepare_delivery: Callable[[TaskIdentity], None] | None = None
+
+    @property
+    def managed(self):
+        """Whether the delivery must pass coordinator admission."""
+        return self.before_delivery is not None or self.prepare_delivery is not None
 
 
 _submission_binding: ContextVar[_SubmissionBinding | None] = ContextVar(
@@ -152,7 +158,7 @@ def _prepare_delivery(binding, task, task_kwargs):
         "cluster": cluster,
         "result_cache": result_alias,
         "options": locator_options,
-        "lease_managed": binding.before_delivery is not None,
+        "lease_managed": binding.managed,
         "retry_enabled": options.get("retry_enabled", False),
         "max_attempts": options.get("max_attempts", 0),
         "guarded_alias": binding.call.guarded_alias,
@@ -177,13 +183,17 @@ def _prepare_delivery(binding, task, task_kwargs):
     from .state import put_identity
 
     config = CoordinatorConfig.from_snapshot(identity.coordination)
-    if binding.before_delivery is not None:
+    if binding.managed:
         locator["claim_deadline"] = time.time() + 2 * config.conflict_ttl
-    put_identity(config, identity, require_new=binding.before_delivery is not None)
+    if binding.prepare_delivery is not None:
+        binding.prepare_delivery(identity)
+    else:
+        put_identity(config, identity, require_new=binding.managed)
     binding.identity = identity
     task["_coordinator_identity"] = identity.to_mapping()
     if binding.before_delivery is not None:
         binding.before_delivery(identity)
+    if binding.managed:
         task["_coordinator_callable"] = task.get("func", binding.call.func)
         task["func"] = _execute_reserved
 
@@ -813,8 +823,11 @@ class Q2Adapter:
         *,
         options: dict[str, Any] | None = None,
         before_delivery: Callable[[TaskIdentity], None] | None = None,
+        prepare_delivery: Callable[[TaskIdentity], None] | None = None,
     ) -> ExecutionRef:
         """Submit the original callable and arguments directly to q2."""
+        if prepare_delivery is not None and (call.manager is None or before_delivery is not None):
+            raise AsyncConfigurationError("Atomic delivery preparation requires one managed preparation callback.")
         async_task_kwargs, _, effective_options = self._prepared_submission(call, options)
 
         binding_token = None
@@ -822,7 +835,7 @@ class Q2Adapter:
         if call.manager is not None:
             cluster = self._effective_cluster_settings()
             retry_requested = effective_options.get("ack_failure", cluster.get("ack_failures", False)) is False
-            if before_delivery is not None and retry_requested and not (
+            if (before_delivery is not None or prepare_delivery is not None) and retry_requested and not (
                 call.safe_replay or call.supports_rollback_evidence or effective_options.get("sync")
             ):
                 log.warning(
@@ -865,6 +878,7 @@ class Q2Adapter:
                     "max_attempts": cluster.get("max_attempts", 0),
                 },
                 before_delivery=before_delivery,
+                prepare_delivery=prepare_delivery,
             )
             binding_token = _submission_binding.set(binding)
         try:
