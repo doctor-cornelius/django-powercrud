@@ -189,6 +189,8 @@ def _prepare_delivery(binding, task, task_kwargs):
         from .database_execution import validate_database_alias
 
         validate_database_alias(config.database_alias)
+        if locator.get("retry_enabled") or locator.get("subject") is not None:
+            raise AsyncConfigurationError("Database delivery currently requires a non-retrying standalone callable.")
         binding.prepare_delivery(identity)
     else:
         if config.database_alias is not None:
@@ -350,7 +352,7 @@ def _execute_reserved(*args, **kwargs):
         _bind_worker(task, for_delivery=True)
         _, identity, manager, _ = _worker_binding.get()
         if manager.get_coordination_config().database_alias is not None:
-            raise AsyncConfigurationError("Database-backed worker admission is unavailable.")
+            return _execute_database_reserved(task, identity, manager, args, kwargs)
         reservations = Reservations(manager)
         locator = identity.execution.locator
         status, attempt = reservations.claim(
@@ -405,6 +407,61 @@ def _execute_reserved(*args, **kwargs):
         lease.close()
 
 
+def _execute_database_reserved(task, identity, manager, args, kwargs):
+    """Execute a standalone, non-retrying delivery inside its database guard."""
+    from functools import partial
+    from pydoc import locate
+
+    from .context import get_current_task
+    from .database_execution import (
+        DatabaseLeaseReservations, StopRequested, claim_execution, guarded_attempt,
+        record_attempt_end, recover_expired_attempt, release_fenced_execution,
+    )
+    from .lease import WorkerLease
+
+    locator = identity.execution.locator
+    if locator.get("retry_enabled") or locator.get("subject") is not None:
+        raise AsyncConfigurationError("Database delivery currently requires a non-retrying standalone callable.")
+    func = task["_coordinator_callable"]
+    if not callable(func):
+        func = locate(func)
+    if func is None:
+        raise AsyncConfigurationError("The database task callable could not be loaded.")
+    alias = manager.get_coordination_config().database_alias
+    execution_id = identity.execution.id
+    confirmed_at = time.monotonic()
+    attempt = claim_execution(alias, execution_id, ttl=manager.conflict_ttl, max_attempts=1)
+    if attempt is None:
+        return _SUPPRESSED
+    factory = partial(DatabaseLeaseReservations, alias, execution_id, manager.conflict_ttl)
+    lease = WorkerLease(manager, identity.task_key, attempt.pk, confirmed_at, reservation_factory=factory)
+    context = get_current_task()
+    context.lease = lease
+    failure = None
+    try:
+        with guarded_attempt(alias, execution_id, attempt.pk) as protect:
+            context.protect_resources = protect
+            result = func(*args, **kwargs)
+            lease.check()
+    except Exception as exc:
+        failure = exc
+    finally:
+        context.protect_resources = None
+        context.lease = None
+        lease.close()
+    if not record_attempt_end(alias, execution_id, attempt.pk, stop_rollback=isinstance(failure, StopRequested)):
+        return _SUPPRESSED
+    effects = recover_expired_attempt(alias, execution_id, attempt.pk)
+    if effects is None or not release_fenced_execution(alias, execution_id, attempt.pk):
+        return _SUPPRESSED
+    task["_database_attempt_finished"] = attempt.pk
+    if failure is not None:
+        if effects == "committed":
+            return BusinessOutcome(status="success", message="Application changes committed.", value={"reporting_error": str(failure)})
+        return BusinessOutcome(status="failed", message=str(failure))
+    return result
+
+
 def _suppress_worker_result(task):
     """Let q2 discard the delivery without changing the live attempt's receipt."""
     if not task.pop("_coordinator_ack_suppressed", False):
@@ -432,6 +489,9 @@ def _post_execute_in_worker(sender, task=None, func=None, **kwargs):
                 task["func"] = task.pop("_coordinator_callable")
             if task.get("result") is _SUPPRESSED:
                 _suppress_worker_result(task)
+                return
+            if task.pop("_database_attempt_finished", None) is not None:
+                task.pop("hook", None)
                 return
             from .context import get_current_task
 

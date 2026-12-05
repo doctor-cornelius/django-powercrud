@@ -10,6 +10,7 @@ from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
 from django_q.brokers import get_broker
 from django_q.signing import SignedPackage
+from django_q.signals import post_execute_in_worker, pre_execute
 
 from task_coordinator.config import CoordinatorConfig
 from task_coordinator.database_execution import (
@@ -21,6 +22,14 @@ from task_coordinator.models import Attempt, AttemptGate, CoordinationLock, Exec
 from task_coordinator.q2 import Q2Adapter
 from task_coordinator.state import get_identity
 from task_coordinator.types import ManagerSpec, TaskCall
+
+
+def save_covered_effect(key, *, task_key):
+    """Write observable test data through the normal q2 callable entry point."""
+    Resource.objects.create(pk=key)
+    if not task_key:
+        raise ValueError("The delivery must include its logical task key.")
+    return key
 
 
 class DatabaseExecutionTests(TransactionTestCase):
@@ -58,7 +67,7 @@ class DatabaseExecutionTests(TransactionTestCase):
             self.skipTest("Database delivery requires PostgreSQL")
         config = CoordinatorConfig(enabled=True, key_namespace="tests", database_alias="default")
         call = TaskCall(
-            func="coordinator_tests.workers.sample_worker", args=("payload",), kwargs={},
+            func=save_covered_effect, args=("covered-effect",), kwargs={},
             task_key="database-delivery",
             manager=ManagerSpec(class_path="coordinator_tests.managers.CoordinatorAsyncManager"),
             coordination=config.to_snapshot(),
@@ -72,7 +81,7 @@ class DatabaseExecutionTests(TransactionTestCase):
                 queue_deadline=deadline, envelope_deadline=deadline,
             )
 
-        reference = Q2Adapter().submit(call, options={"sync": False}, prepare_delivery=prepare)
+        reference = Q2Adapter().submit(call, options={"sync": False, "ack_failure": True}, prepare_delivery=prepare)
         execution = Execution.objects.get(pk=reference.id)
         broker = get_broker()
         payload = broker.get_connection().get(key=broker.list_key).payload
@@ -80,6 +89,17 @@ class DatabaseExecutionTests(TransactionTestCase):
         self.assertEqual(delivered["_coordinator_identity"], execution.identity, "The envelope must match durable identity")
         self.assertEqual(get_identity(config, call.task_key).execution.id, reference.id, "Identity must be read from the write database")
         self.assertEqual(Resource.objects.get(pk="resource").execution_id, execution.pk, "The delivery must be reserved")
+        worker = delivered["func"]
+        pre_execute.send(sender=None, task=delivered, func=worker)
+        result = worker(*delivered["args"], **delivered["kwargs"])
+        delivered.update(result=result, success=True)
+        post_execute_in_worker.send(sender=None, task=delivered, func=worker)
+        self.assertEqual(result, "covered-effect", "The database-admitted worker must run the original callable")
+        execution.refresh_from_db()
+        gate = AttemptGate.objects.get(pk=execution.current_attempt)
+        self.assertIsNotNone(gate.committed_at, "The guarded worker must leave a commit marker")
+        self.assertTrue(Resource.objects.filter(pk="covered-effect").exists(), "The covered write must commit")
+        self.assertIsNone(Resource.objects.get(pk="resource").execution_id, "The finished worker must release its reservation")
 
     def test_pending_access_promotes_only_for_matching_principal(self):
         """Keep the pending grant on failed preparation and consume it on success."""

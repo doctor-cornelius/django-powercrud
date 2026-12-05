@@ -219,6 +219,30 @@ def check_attempt(alias, execution_id, attempt_id):
         raise StopRequested("Stop was requested for this attempt.")
 
 
+class DatabaseLeaseReservations:
+    """Connect the existing renewal loop to exact database ownership."""
+
+    def __init__(self, alias, execution_id, ttl):
+        """Bind to the already authenticated execution and writable database."""
+        self.alias = alias
+        self.execution_id = execution_id
+        self.ttl = ttl
+
+    def renew(self, task, attempt):
+        """Renew the matching execution and attempt."""
+        return renew_attempt(self.alias, self.execution_id, attempt, ttl=self.ttl)
+
+    def owns(self, task, attempt, *, all_resources=True):
+        """Read exact current attempt and ownership without acquiring locks."""
+        try:
+            check_attempt(self.alias, self.execution_id, attempt)
+        except StopRequested:
+            return True
+        except ResourceContention:
+            return False
+        return True
+
+
 @contextmanager
 def guarded_attempt(alias, execution_id, attempt_id):
     """Apply the full entry and final checks around covered mutations."""
@@ -280,6 +304,29 @@ def recover_expired_attempt(alias, execution_id, attempt_id):
         return effects
 
 
+def record_attempt_end(alias, execution_id, attempt_id, *, stop_rollback=False):
+    """Record that the matching callable returned or completed exception handling."""
+    attempts = Attempt.objects.using(alias)
+    with transaction.atomic(using=alias):
+        execution = Execution.objects.using(alias).select_for_update().filter(
+            pk=execution_id, current_attempt=attempt_id,
+        ).first()
+        if execution is None:
+            return False
+        attempt = attempts.filter(pk=attempt_id, execution_id=execution_id).first()
+        if attempt is None:
+            return False
+        if attempt.ended_at is None:
+            evidence = dict(attempt.evidence)
+            if stop_rollback and attempt.stopped_at is not None:
+                evidence["stop_rollback"] = True
+            attempts.filter(pk=attempt_id).update(ended_at=Now(), evidence=evidence)
+        if execution.state in ("running", "ownership_lost"):
+            execution.state = "ended"
+            execution.save(using=alias, update_fields=["state"])
+        return True
+
+
 def release_fenced_execution(alias, execution_id, attempt_id, *, actor=None, reason=None):
     """Release exact ownership after covered commit or an audited guarded override."""
     if (actor is None) != (reason is None) or reason == "":
@@ -289,14 +336,16 @@ def release_fenced_execution(alias, execution_id, attempt_id, *, actor=None, rea
         execution = Execution.objects.using(alias).select_for_update().filter(
             pk=execution_id, current_attempt=attempt_id,
         ).first()
-        if execution is None or not Attempt.objects.using(alias).filter(
+        attempt = Attempt.objects.using(alias).filter(
             pk=attempt_id, execution_id=execution_id,
-        ).exists():
+        ).first()
+        if execution is None or attempt is None:
             return False
         if execution.evidence.get("released"):
             return True
         committed = gate.committed_at is not None
-        if actor is None and (not committed or gate.barred_at is None):
+        rollback_ended = attempt.ended_at is not None and attempt.evidence.get("effects") == "rolled_back"
+        if actor is None and (gate.barred_at is None or not (committed or rollback_ended)):
             return False
         if not _owns_initial_resources(alias, execution):
             return False
@@ -316,6 +365,8 @@ def release_fenced_execution(alias, execution_id, attempt_id, *, actor=None, rea
             }
         if committed:
             evidence["covered_effects"] = "committed"
+        elif rollback_ended:
+            evidence["covered_effects"] = "rolled_back"
         execution.state = "closed"
         execution.evidence = evidence
         execution.save(using=alias, update_fields=["state", "evidence"])
