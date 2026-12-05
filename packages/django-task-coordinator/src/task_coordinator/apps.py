@@ -8,6 +8,7 @@ class CoordinatorConfig(AppConfig):
 
     name = "task_coordinator"
     label = "task_coordinator"
+    default_auto_field = "django.db.models.BigAutoField"
 
     def ready(self):
         """Connect worker identity signals only when django-q2 is installed."""
