@@ -7,7 +7,7 @@ from django.db import DatabaseError, transaction
 from django.db.models.functions import Now
 
 from .database_resources import ResourceContention, initialize_resources, reserve_resources
-from .models import Attempt, AttemptGate, Execution
+from .models import Attempt, AttemptGate, Execution, PendingAccess
 
 
 def prepare_execution(alias, *, namespace, identity, keys, queue_deadline, envelope_deadline):
@@ -15,6 +15,12 @@ def prepare_execution(alias, *, namespace, identity, keys, queue_deadline, envel
     keys = set(keys)
     initialize_resources(alias, keys)
     with transaction.atomic(using=alias, durable=True):
+        pending = (
+            PendingAccess.objects.using(alias).select_for_update()
+            .filter(namespace=namespace, task_key=identity.task_key).first()
+        )
+        if pending is not None and pending.principal != identity.execution.locator.get("requester"):
+            raise ResourceContention("The deferred submission belongs to another principal.")
         execution = Execution.objects.using(alias).create(
             id=identity.execution.id,
             namespace=namespace,
@@ -27,6 +33,8 @@ def prepare_execution(alias, *, namespace, identity, keys, queue_deadline, envel
         generation = reserve_resources(alias, keys, execution.pk)
         execution.evidence = {"resource_generation": str(generation), "initial_resources": sorted(keys)}
         execution.save(using=alias, update_fields=["evidence"])
+        if pending is not None:
+            pending.delete(using=alias)
         return execution
 
 
