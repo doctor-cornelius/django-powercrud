@@ -52,6 +52,18 @@ def read_execution_identity(alias, namespace, task_key):
     return TaskIdentity.from_mapping(mapping) if mapping is not None else None
 
 
+def read_execution_evidence(alias, execution_id):
+    """Read the current execution and attempt for display without mutating either."""
+    execution = Execution.objects.using(alias).filter(pk=execution_id).first()
+    if execution is None:
+        return None, None, False
+    attempt = Attempt.objects.using(alias).annotate(database_now=Now()).filter(
+        pk=execution.current_attempt, execution_id=execution_id,
+    ).first()
+    expired = bool(attempt and attempt.lease_expires_at and attempt.lease_expires_at <= attempt.database_now)
+    return execution, attempt, expired
+
+
 def prepare_execution(alias, *, namespace, identity, keys, queue_deadline, envelope_deadline):
     """Persist identity and ownership before making a delivery visible."""
     keys = set(keys)

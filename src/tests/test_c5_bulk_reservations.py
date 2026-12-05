@@ -47,6 +47,8 @@ def test_database_coordinator_runs_builtin_bulk_update(settings, monkeypatch, cl
         sync=False, ack_failure=True,
     )
     execution = Execution.objects.get(task_key=key)
+    queued = manager.get_task_observation(key)
+    assert queued["stop_target"] == {"execution": execution.pk, "attempt": None}, "Queued Stop must target the durable execution"
     monkeypatch.setattr(GenreCRUDView, "get_async_manager", lambda self: manager)
     for operation, expected in (("update", 200), ("inline-row", 423), ("delete", 200)):
         response = client.post(
@@ -74,6 +76,10 @@ def test_database_coordinator_runs_builtin_bulk_update(settings, monkeypatch, cl
     execution.refresh_from_db()
     assert genre.name == "After database bulk update", f"The real bulk update must commit, got {result!r}"
     assert AttemptGate.objects.get(pk=execution.current_attempt).committed_at, "Bulk commit must leave a marker"
+    observed = manager.get_task_observation(key)
+    assert observed["status"] == "success" and observed["terminal"], "Polling must report the durable commit"
+    identity = manager.get_task_identity(key)
+    assert manager.request_task_stop(identity, execution.pk, None) == "stale", "Queued Stop must never target a claimed execution"
     response = client.post(
         reverse("sample:genre-inline-row", args=[genre.pk]), {"name": "Edit after release"},
         HTTP_HX_REQUEST="true", HTTP_HX_TARGET="content",

@@ -814,6 +814,12 @@ class TaskCoordinator:
         retained, manager = self.reconstruct_task_manager(task_key)
         if execution != identity.execution.id or retained != identity or not self._supports_stop(identity):
             return "stale"
+        alias = manager.get_coordination_config().database_alias
+        if alias is not None:
+            from .database_execution import request_stop
+
+            disposition = request_stop(alias, execution, attempt)
+            return "accepted" if disposition in {"accepted", "cancelled"} else "stale"
         reservations = Reservations(manager)
         disposition = reservations.request_stop(task_key, execution, attempt)
         if disposition == "accepted":
@@ -851,6 +857,10 @@ class TaskCoordinator:
         except Exception as exc:
             log.warning("Could not read task %s identity: %s", task_key, exc)
             base["reason"] = "identity_invalid_or_unavailable"
+            return base
+        if self._coordination_config.database_alias is not None:
+            if identity is not None:
+                return self._observe_database_task(identity, base)
             return base
         try:
             if identity is None:
@@ -984,6 +994,41 @@ class TaskCoordinator:
             else:
                 base["reason"] = "result_missing"
         return base
+
+    def _observe_database_task(self, identity, base):
+        """Translate durable write and Stop evidence into the existing observation contract."""
+        from .database_execution import read_execution_evidence
+
+        alias = self._coordination_config.database_alias
+        execution_id = identity.execution.id
+        execution, attempt, expired = read_execution_evidence(alias, execution_id)
+        if execution is None:
+            return base
+        effects = execution.evidence.get("covered_effects")
+        if attempt is not None:
+            effects = effects or attempt.evidence.get("effects")
+        if effects == "committed":
+            return {**base, "status": self.STATUSES.SUCCESS, "terminal": True, "reason": "confirmed_commit",
+                    "lifecycle_status": "completed"}
+        if execution.state == "closed" and execution.evidence.get("closure_reason") == "cancelled":
+            return {**base, "status": self.STATUSES.FAILED, "terminal": True, "reason": "cancelled",
+                    "lifecycle_status": "cancelled"}
+        if effects == "rolled_back" and execution.evidence.get("released"):
+            stopped = bool(attempt and attempt.evidence.get("stop_rollback"))
+            return {**base, "status": self.STATUSES.FAILED, "terminal": True,
+                    "reason": "stopped" if stopped else "confirmed_rollback",
+                    "lifecycle_status": "stopped" if stopped else "failed"}
+        if attempt is not None and attempt.stopped_at is not None:
+            return {**base, "lifecycle_status": "stop_requested", "outcome_unknown": expired}
+        if execution.state in {"queued", "running", "ended", "ownership_lost", "retry_eligible"}:
+            if self._supports_stop(identity):
+                base["stop_target"] = {"execution": execution_id, "attempt": execution.current_attempt}
+            if execution.state == "queued":
+                return {**base, "status": self.STATUSES.PENDING, "reason": None}
+            if execution.state == "running" and not expired:
+                progress = self.get_progress(identity.task_key, execution_id=execution_id)
+                return {**base, "status": self.STATUSES.IN_PROGRESS, "reason": None, "progress": progress}
+        return {**base, "reason": "attempt_effects_unconfirmed"}
 
     # =============================================================================
     # Conflict Management Functions
