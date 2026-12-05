@@ -140,6 +140,14 @@ def register_descendant_conflicts(
     except Exception:
         pass
 
+    if context.coordination_config and context.coordination_config.database_alias:
+        if context.protect_resources is None:
+            from .exceptions import DescendantConflictError
+
+            raise DescendantConflictError("Descendant protection requires the open coordinator transaction.")
+        context.protect_resources(model_label, id_set)
+        return
+
     manager = context.manager if context.manager is not None else manager_factory()
     if manager.add_conflict_ids(context.task_name, {model_label: id_set}) is False:
         from .exceptions import DescendantConflictError

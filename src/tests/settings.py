@@ -96,6 +96,7 @@ INSTALLED_APPS = [
     "django_filters",
     # for async
     "django_q",
+    "task_coordinator.apps.CoordinatorConfig",
     "django_redis",
     "django_vite",
     "neapolitan",

@@ -249,7 +249,7 @@ class AsyncManager(TaskCoordinator):
         model = apps.get_model(args[0] if args else kwargs.get("model_path"))
         if router.db_for_write(model) != alias or connections[alias].vendor != "postgresql":
             raise AsyncConfigurationError("Guarded handover requires the configured PostgreSQL write alias.")
-        validate_write_protection(model, required=True)
+        validate_write_protection(model, required=self.get_coordination_config().database_alias is None)
 
     @classmethod
     def resolve_manager(cls, manager_class_path, config=None):

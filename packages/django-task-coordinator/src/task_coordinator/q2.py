@@ -189,8 +189,8 @@ def _prepare_delivery(binding, task, task_kwargs):
         from .database_execution import validate_database_alias
 
         validate_database_alias(config.database_alias)
-        if locator.get("retry_enabled") or locator.get("subject") is not None:
-            raise AsyncConfigurationError("Database delivery currently requires a non-retrying standalone callable.")
+        if locator.get("retry_enabled") or (locator.get("subject") or {}).get("operation") == "delete":
+            raise AsyncConfigurationError("Database delivery cannot yet run retries or cascading deletes.")
         binding.prepare_delivery(identity)
     else:
         if config.database_alias is not None:
@@ -414,14 +414,17 @@ def _execute_database_reserved(task, identity, manager, args, kwargs):
 
     from .context import get_current_task
     from .database_execution import (
-        DatabaseLeaseReservations, StopRequested, claim_execution, guarded_attempt,
+        DatabaseLeaseReservations, StopRequested, check_attempt, claim_execution, guarded_attempt,
         record_attempt_end, recover_expired_attempt, release_fenced_execution,
     )
+    from .database_resources import resource_key
     from .lease import WorkerLease
 
     locator = identity.execution.locator
-    if locator.get("retry_enabled") or locator.get("subject") is not None:
-        raise AsyncConfigurationError("Database delivery currently requires a non-retrying standalone callable.")
+    if locator.get("retry_enabled") or (locator.get("subject") or {}).get("operation") == "delete":
+        raise AsyncConfigurationError("Database delivery cannot yet run retries or cascading deletes.")
+    if locator.get("subject") is not None:
+        manager.validate_guarded_callable(task["_coordinator_callable"], args, kwargs, manager.get_coordination_config().database_alias)
     func = task["_coordinator_callable"]
     if not callable(func):
         func = locate(func)
@@ -438,11 +441,24 @@ def _execute_database_reserved(task, identity, manager, args, kwargs):
     context = get_current_task()
     context.lease = lease
     failure = None
+    result = None
     try:
         with guarded_attempt(alias, execution_id, attempt.pk) as protect:
-            context.protect_resources = protect
+            def protect_models(label, ids):
+                """Use the same resource keys as preparation and ordinary writes."""
+                from django.db import router
+
+                model = apps.get_model(label)
+                if router.db_for_write(model) != alias:
+                    raise AsyncConfigurationError("Protected descendants must use the coordinator alias.")
+                protect(resource_key(manager.conflict_model_prefix, label, pk) for pk in ids)
+
+            context.protect_resources = protect_models
             result = func(*args, **kwargs)
             lease.check()
+            check_attempt(alias, execution_id, attempt.pk)
+            if isinstance(result, BusinessOutcome) and result.status in {"failed", "partial"}:
+                raise RuntimeError(result.message or "The guarded callable reported an unsuccessful result.")
     except Exception as exc:
         failure = exc
     finally:
@@ -458,7 +474,7 @@ def _execute_database_reserved(task, identity, manager, args, kwargs):
     if failure is not None:
         if effects == "committed":
             return BusinessOutcome(status="success", message="Application changes committed.", value={"reporting_error": str(failure)})
-        return BusinessOutcome(status="failed", message=str(failure))
+        return result if isinstance(result, BusinessOutcome) else BusinessOutcome(status="failed", message=str(failure))
     return result
 
 

@@ -15,6 +15,52 @@ import pytest
 from django.db import connection
 
 
+@pytest.mark.django_db(transaction=True)
+def test_database_coordinator_runs_builtin_bulk_update(settings, monkeypatch):
+    """Run the actual PowerCRUD bulk callable beneath the q2 attempt gate."""
+    from django.db.backends.postgresql.psycopg_any import IsolationLevel
+    from django_q.brokers import get_broker
+    from django_q.signals import post_execute_in_worker, pre_execute
+    from django_q.signing import SignedPackage
+    from powercrud.async_manager import AsyncManager
+    from powercrud.tasks import bulk_update_task
+    from sample.models import Genre
+    from task_coordinator.config import CoordinatorConfig
+    from task_coordinator.models import AttemptGate, CoordinationLock, Execution
+
+    if connection.vendor != "postgresql":
+        pytest.skip("Database coordination requires PostgreSQL")
+    settings.TASK_COORDINATOR_DATABASE_ALIAS = "default"
+    options = {**connection.settings_dict.get("OPTIONS", {}), "isolation_level": IsolationLevel.READ_COMMITTED}
+    monkeypatch.setitem(connection.settings_dict, "OPTIONS", options)
+    CoordinationLock.objects.get_or_create(pk=1)
+    genre = Genre.objects.create(name="Before database bulk update")
+    manager = AsyncManager(coordination_config=CoordinatorConfig(
+        enabled=True, key_namespace="database-powercrud-test", database_alias="default",
+    ))
+    key = manager.launch_async_task(
+        bulk_update_task, "sample.Genre", [genre.pk], None, ["name"], ["name"],
+        [{"field": "name", "value": "After database bulk update", "info": {}}],
+        conflict_ids={"sample.Genre": {genre.pk}},
+        sync=False, ack_failure=True,
+    )
+    execution = Execution.objects.get(task_key=key)
+    broker = get_broker()
+    delivery = next(
+        value for payload in broker.get_connection().filter(key=broker.list_key).values_list("payload", flat=True)
+        if (value := SignedPackage.loads(payload)).get("id") == execution.pk
+    )
+    worker = delivery["func"]
+    pre_execute.send(sender=None, task=delivery, func=worker)
+    result = worker(*delivery["args"], **delivery["kwargs"])
+    delivery.update(result=result, success=True)
+    post_execute_in_worker.send(sender=None, task=delivery, func=worker)
+    genre.refresh_from_db()
+    execution.refresh_from_db()
+    assert genre.name == "After database bulk update", f"The real bulk update must commit, got {result!r}"
+    assert AttemptGate.objects.get(pk=execution.current_attempt).committed_at, "Bulk commit must leave a marker"
+
+
 @pytest.mark.parametrize("backend", ["redis", "database"])
 @pytest.mark.django_db(transaction=True)
 def test_sustained_lease_renewal_failure_prevents_stale_bulk_writes(

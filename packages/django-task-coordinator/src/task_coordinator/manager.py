@@ -702,6 +702,8 @@ class TaskCoordinator:
         config = self.get_coordination_config()
         alias = config.database_alias
         validate_database_alias(alias)
+        if call.subject is not None:
+            self.validate_guarded_callable(call.func, call.args, call.kwargs, alias)
         self.validate_async_configuration(call=call, options=options)
         keys = {
             resource_key(self.conflict_model_prefix, model, pk)
