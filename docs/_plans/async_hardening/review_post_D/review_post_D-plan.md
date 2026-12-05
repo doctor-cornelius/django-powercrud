@@ -6,7 +6,7 @@
 - ✅ Planning files set up on `async_hardening/review`.
 - ✅ Review 1 technical audit complete.
 - ✅ Review 2 pre-extraction baseline complete.
-- ✅ Review 3.3 approved the revised roadmap and Phase E scope. [Review decisions](../review_decisions.md)
+- ✅ Review 3.3 approved the revised roadmap and Phase E scope. [Review decisions](review_decisions.md)
 
 ## Next
 
@@ -25,6 +25,6 @@
 
 ## ✅ Review 3 — Draft the revised roadmap
 
-1. ✅ Use the audit and baseline to identify which work from the previous overall checklist carries into Phase E and which work moves to later phases. [Review evaluation](../review_evaluation.md)
+1. ✅ Use the audit and baseline to identify which work from the previous overall checklist carries into Phase E and which work moves to later phases. [Review evaluation](review_evaluation.md)
 2. ✅ Prepare drafts of the roadmap, overall checklist, shared notes and decisions.
-3. ✅ Review and approve the Phase E scope and acceptance criteria, then promote the drafts. [Roadmap](../master.md) · [Checklist](../0_async_hardening-plan.md) · [Shared notes](../0_async_hardening-notes.md) · [Review decisions](../review_decisions.md)
+3. ✅ Review and approve the Phase E scope and acceptance criteria, then promote the drafts. [Roadmap](../master.md) · [Checklist](../0_async_hardening-plan.md) · [Shared notes](../0_async_hardening-notes.md) · [Review decisions](review_decisions.md)

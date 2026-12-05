@@ -21,6 +21,12 @@ class OperationHarness(OperationMixin):
 
 
 class DummyQueryset(list):
+    model = Book
+
+    def using(self, alias):
+        """Accept the explicit database selection made by the operation."""
+        return self
+
     def count(self):
         return len(self)
 
@@ -77,10 +83,10 @@ def noop_atomic(monkeypatch):
 def test_perform_bulk_delete_handles_missing_records(noop_atomic):
     deleted = []
 
-    def delete_ok():
+    def delete_ok(*, using):
         deleted.append("ok")
 
-    def delete_missing():
+    def delete_missing(*, using):
         raise ObjectDoesNotExist("already gone")
 
     queryset = DummyQueryset(
@@ -106,7 +112,7 @@ def test_perform_bulk_delete_handles_missing_records(noop_atomic):
 
 
 def test_perform_bulk_delete_collects_errors(noop_atomic):
-    def delete_boom():
+    def delete_boom(*, using):
         raise RuntimeError("explode")
 
     queryset = DummyQueryset([SimpleNamespace(pk=99, delete=delete_boom)])
@@ -360,7 +366,7 @@ def test_perform_bulk_update_normalizes_nullable_choice_null_sentinel(noop_atomi
         pk=1,
         status="legacy",
         full_clean=lambda: None,
-        save=lambda: None,
+        save=lambda *, using: None,
     )
     queryset = DummyQueryset([obj])
     harness = OperationHarness()

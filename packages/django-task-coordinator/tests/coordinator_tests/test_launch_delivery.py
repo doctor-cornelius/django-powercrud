@@ -11,6 +11,7 @@ from pathlib import Path
 from queue import Queue
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
+from unittest.mock import patch
 
 from django.conf import settings
 from django.db import connection
@@ -25,6 +26,134 @@ from task_coordinator.tracking import AsyncDashboardConfig
 
 class TestLaunchDelivery(TransactionTestCase):
     """Use the real ORM broker and run q2 worker and monitor in a child process."""
+
+    def test_unproved_replay_is_disabled_at_launch(self):
+        """A q2 retry request needs rollback support or a safe-replay declaration."""
+        from django_q.brokers.orm import ORM
+
+        manager = CoordinatorAsyncManager()
+        task_key = uuid.uuid4().hex
+        broker = ORM()
+        broker.list_key = task_key
+        self.addCleanup(broker.purge_queue)
+        with self.assertLogs("task_coordinator.q2", level="WARNING") as logged:
+            manager.launch(
+                "coordinator_tests.workers.raise_task_exception", "No replay declaration",
+                task_key=task_key, execution_options={"broker": broker, "sync": False, "ack_failure": False},
+            )
+        self.assertIn("Automatic retry disabled", "\n".join(logged.output))
+        locator = manager.get_task_identity(task_key).execution.locator
+        self.assertFalse(locator["retry_enabled"], "The delivery must retain the effective no-retry policy")
+        self.assertTrue(locator["options"]["ack_failure"], "q2 must acknowledge failure instead of requesting retry")
+
+    def test_running_lease_can_outlive_delivery_deadline(self):
+        """The envelope limits admission while the current attempt can keep renewing."""
+        from task_coordinator.reservations import Reservations
+
+        reservations = Reservations(CoordinatorAsyncManager())
+        task_key = uuid.uuid4().hex
+        execution = uuid.uuid4().hex
+        expiry = 100 + 2 * reservations.ttl
+        with patch("task_coordinator.reservations.time", return_value=100) as clock:
+            reservations.prepare(task_key, execution, envelope_deadline=expiry)
+            clock.return_value += reservations.ttl / 2
+            status, attempt = reservations.claim(task_key, execution, True, 2, envelope_deadline=expiry)
+            self.assertEqual(status, "claimed", "A delivery inside the first claim window should run")
+            for _ in range(4):
+                clock.return_value += reservations.ttl / 2
+                self.assertTrue(reservations.renew(task_key, attempt), "A live lease can renew past envelope expiry")
+            self.assertGreater(clock.return_value, expiry)
+            duplicate = reservations.claim(task_key, execution, True, 2, envelope_deadline=expiry)
+            self.assertEqual(duplicate, ("suppressed", None), "An expired duplicate cannot take the live attempt")
+            self.assertTrue(reservations.owns(task_key, attempt), "The current attempt still owns its lease")
+            reservations.stop(task_key, attempt, retryable=True, max_attempts=2)
+            reservations.allow_retry(task_key, attempt)
+            status, new_attempt = reservations.claim(task_key, execution, True, 2, envelope_deadline=expiry)
+            self.assertIsNone(new_attempt, "An expired envelope cannot admit a retry")
+            job = reservations.store.get(reservations._task_key(task_key))
+            self.assertIsNone(
+                reservations.close_unresolved(task_key, execution, job["owner"]),
+                "A late-finishing worker must retain its own publication and reconciliation window",
+            )
+            clock.return_value += 2 * reservations.ttl
+            self.assertIsNotNone(
+                reservations.close_unresolved(task_key, execution, job["owner"]),
+                "Unresolved work must close when its reconciliation window ends",
+            )
+
+    def test_delivery_deadline_integrity_at_the_exact_boundary(self):
+        """An epoch deadline is exclusive and independent of Django's active timezone."""
+        from task_coordinator.reservations import Reservations
+
+        reservations = Reservations(CoordinatorAsyncManager())
+        for zone in ("UTC", "Australia/Sydney"):
+            with self.subTest(zone=zone), timezone.override(zone):
+                task = uuid.uuid4().hex
+                execution = uuid.uuid4().hex
+                with patch("task_coordinator.reservations.time", return_value=100) as clock:
+                    reservations.prepare(task, execution, envelope_deadline=150)
+                    for invalid in (None, True, "150", float("nan"), float("inf"), 151):
+                        result = reservations.claim(
+                            task, execution, False, 0, envelope_deadline=invalid, classify_delivery=True,
+                        )
+                        self.assertEqual(result, ("recovery", None), "Invalid deadlines must not grant a claim")
+                    clock.return_value = 150
+                    self.assertEqual(
+                        reservations.claim(task, execution, False, 0, envelope_deadline=150, classify_delivery=True),
+                        ("expired", None), "The exact UTC epoch boundary must reject a fresh claim",
+                    )
+                    job = reservations.store.get(reservations._task_key(task))
+                    self.assertEqual(job["attempt_count"], 0, "Expiry must leave positive never-started evidence")
+
+    def test_reconciliation_distinguishes_ended_attempt_from_unclaimed_expiry(self):
+        """An elapsed deadline cannot erase a successful claim."""
+        from django_q.brokers.orm import ORM
+
+        from task_coordinator.reservations import Reservations
+
+        manager = CoordinatorAsyncManager()
+        reservations = Reservations(manager)
+        jobs = {}
+        for started in (True, False):
+            task_key = uuid.uuid4().hex
+            resource = uuid.uuid4()
+            conflicts = {"test.Book": {resource}}
+            broker = ORM()
+            broker.list_key = task_key
+            self.addCleanup(broker.purge_queue)
+            manager.launch(
+                "coordinator_tests.workers.raise_task_exception", "Unexpected invocation",
+                task_key=task_key, conflict_ids=conflicts,
+                execution_options={"broker": broker, "sync": False},
+            )
+            identity = manager.get_task_identity(task_key)
+            if started:
+                status, attempt = reservations.claim(
+                    task_key, identity.execution.id, False, 0,
+                    envelope_deadline=identity.execution.locator["claim_deadline"],
+                )
+                self.assertEqual(status, "claimed", "The worker must acquire an attempt before reporting its end")
+                self.assertEqual(reservations.stop(task_key, attempt, retryable=False), (True, False))
+            key = reservations._task_key(task_key)
+            jobs[started] = (task_key, conflicts, key, reservations.store.get(key))
+
+        deadline = max(job["deadline"] for _, _, _, job in jobs.values())
+        with patch("task_coordinator.reservations.time", return_value=deadline + 1):
+            for _, conflicts, key, before in jobs.values():
+                manager.check_conflict(conflicts)
+                self.assertEqual(
+                    reservations.store.get(key), before,
+                    "Reading a resource conflict must not modify the reservation",
+                )
+            summary = manager.cleanup_completed_tasks()
+
+        started_key = jobs[True][0]
+        queued_key = jobs[False][0]
+        self.assertNotIn(started_key, summary["cleaned"], "An ended attempt with unknown effects cannot expire as unclaimed")
+        self.assertEqual(
+            summary["cleaned"][queued_key]["reason"], "reservation expired before worker start",
+            "A matching zero-claim reservation must expire normally",
+        )
 
     def test_independent_tracked_job_through_delivery_and_cleanup(self):
         """Follow one coordinator job from reservation through persisted completion."""
@@ -278,6 +407,7 @@ class TestLaunchDelivery(TransactionTestCase):
                     "coordinator_tests.workers.receipt_retry_worker", directory, task_key=task_key,
                     conflict_ids=conflicts,
                     execution_options={"broker": broker, "sync": False, "ack_failure": False},
+                    safe_replay=True,
                 )
                 delivery = broker.dequeue()[0]
                 first = next_worker(delivery)
@@ -300,10 +430,19 @@ class TestLaunchDelivery(TransactionTestCase):
                     expired_delivery = next_worker(redeliver(receipt), advance_clock=True).get(timeout=12)
                     save_result(expired_delivery)
                     observed = manager.get_task_observation(task_key)
-                    self.assertEqual(observed["status"], "failed")
-                    self.assertIn("effects could not be confirmed", observed["details"]["message"])
-                    self.assertFalse(OrmQ.objects.filter(pk=receipt).exists(), "Expired work must not be delivered again")
-                    self.assertFalse(manager.check_conflict(conflicts), "A crashed attempt must not hold a live lock after expiry")
+                    self.assertEqual(observed["status"], "unknown")
+                    self.assertEqual(observed["reason"], "attempt_effects_unconfirmed")
+                    self.assertTrue(OrmQ.objects.filter(pk=receipt).exists(), "An uncertain receipt must remain available for recovery")
+                    self.assertEqual(manager.check_conflict(conflicts), {resource}, "An expired lease does not prove safe release")
+                    held = manager.force_cleanup_task(task_key, reason="Close admission")
+                    self.assertEqual(held["status"], "uncertain")
+                    self.assertEqual(manager.check_conflict(conflicts), {resource}, "Closure does not release uncertain work")
+                    released = manager.force_cleanup_task(
+                        task_key, reason="Worker terminated in controlled test",
+                        release_despite_unknown_effects=True, actor="test operator",
+                    )
+                    self.assertEqual(released["release_override"]["actor"], "test operator")
+                    self.assertFalse(manager.check_conflict(conflicts), "The audited override must release the matching resource")
                     return
 
                 (Path(directory) / "release").touch()

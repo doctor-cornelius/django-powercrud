@@ -4,8 +4,8 @@ from django.db import models, router, transaction
 from django.core.exceptions import ValidationError, ObjectDoesNotExist
 
 from powercrud.logging import get_logger
-from powercrud.async_context import check_task_ownership, get_current_task
-from powercrud.async_write_protection import bulk_write_transaction
+from powercrud.async_context import get_current_task
+from powercrud.async_write_protection import bulk_write_transaction, check_write_checkpoint
 from powercrud.bulk_persistence import (
     BulkUpdateExecutionContext,
     resolve_bulk_update_persistence_backend,
@@ -310,9 +310,8 @@ class OperationMixin:
         """
         task = get_current_task()
         protected = task is not None and task.lease is not None
-        alias = router.db_for_write(queryset.model) if protected else None
-        if protected:
-            queryset = queryset.using(alias)
+        alias = router.db_for_write(queryset.model)
+        queryset = queryset.using(alias)
         total = queryset.count()
         current = 0
         deleted_count = 0
@@ -321,16 +320,13 @@ class OperationMixin:
         try:
             write_transaction = (
                 bulk_write_transaction(queryset.model, lambda: self._get_bulk_update_selected_ids(queryset), using=alias)
-                if protected else transaction.atomic()
+                if protected else transaction.atomic(using=alias)
             )
             with write_transaction:
                 for obj in queryset:
                     try:
-                        check_task_ownership()
-                        if protected:
-                            obj.delete(using=alias)
-                        else:
-                            obj.delete()
+                        check_write_checkpoint()
+                        obj.delete(using=alias)
                         deleted_count += 1
                         current += 1
                         if progress_callback:
@@ -382,9 +378,8 @@ class OperationMixin:
         """
         task = get_current_task()
         protected = task is not None and task.lease is not None
-        alias = router.db_for_write(queryset.model) if protected else None
-        if protected:
-            queryset = queryset.using(alias)
+        alias = router.db_for_write(queryset.model)
+        queryset = queryset.using(alias)
         total = queryset.count()
         current = 0
         errors = []
@@ -452,11 +447,11 @@ class OperationMixin:
         try:
             write_transaction = (
                 bulk_write_transaction(queryset.model, (update["object"].pk for update in updates_to_apply), using=alias)
-                if protected else transaction.atomic()
+                if protected else transaction.atomic(using=alias)
             )
             with write_transaction:
                 for update in updates_to_apply:
-                    check_task_ownership()
+                    check_write_checkpoint()
                     obj = update["object"]
                     changes = update["changes"]
 
@@ -472,9 +467,8 @@ class OperationMixin:
                             m2m_action = change_info.get("m2m_action")
                             m2m_values = change_info.get("m2m_values", [])
                             m2m_manager = getattr(obj, field)
-                            if protected and task.protect_resources is not None:
-                                if router.db_for_write(m2m_manager.through, instance=obj) != alias:
-                                    raise ValidationError("Protected bulk writes must use a single database.")
+                            if router.db_for_write(m2m_manager.through, instance=obj) != alias:
+                                raise ValidationError("Bulk writes must use a single database.")
 
                             if m2m_action == "add":
                                 m2m_manager.add(*m2m_values)
@@ -494,9 +488,7 @@ class OperationMixin:
                                     ).related_model
 
                                     # Fetch the actual instance
-                                    related = related_model.objects
-                                    if protected:
-                                        related = related.using(alias)
+                                    related = related_model.objects.using(alias)
                                     instance = related.get(pk=int(value))
 
                                     # Set the field to the instance
@@ -514,10 +506,7 @@ class OperationMixin:
                         # log.debug("running full_clean()")
                         obj.full_clean()  # This will raise ValidationError if validation fails
                     # log.debug("running save()")
-                    if protected:
-                        obj.save(using=alias)
-                    else:
-                        obj.save()
+                    obj.save(using=alias)
                     updated_count += 1
                     current += 1
                     if progress_callback:

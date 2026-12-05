@@ -21,5 +21,5 @@
 
 ### Review 3 — Draft the revised roadmap
 
-- The [review evaluation](../review_evaluation.md) maps the previous overall checklist into the revised sequence. The deleted Phase E draft was outside the source material.
-- Review 3.3 approved the [roadmap](../master.md), [checklist](../0_async_hardening-plan.md) and [shared notes](../0_async_hardening-notes.md). The [review decisions](../review_decisions.md) record the agreed package names, PowerCRUD compatibility, progress access, acceptance criteria and design goals. The detailed Phase E plan is the next work.
+- The [review evaluation](review_evaluation.md) maps the previous overall checklist into the revised sequence. The deleted Phase E draft was outside the source material.
+- Review 3.3 approved the [roadmap](../master.md), [checklist](../0_async_hardening-plan.md) and [shared notes](../0_async_hardening-notes.md). The [review decisions](review_decisions.md) record the agreed package names, PowerCRUD compatibility, progress access, acceptance criteria and design goals. The detailed Phase E plan is the next work.

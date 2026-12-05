@@ -49,6 +49,34 @@ class CoordinatorAsyncManager(InternalAsyncManager):
         return Q2Adapter(probe_timeout_ms=1500)
 
 
+class ReceiptRecordingManager(CoordinatorAsyncManager):
+    """Record completion and cleanup invocations across qcluster processes."""
+
+    completion_style = "legacy"
+
+    def export_manager_config(self):
+        """Share the event directory with reconstructed workers and monitors."""
+        return self.test_config
+
+    def _record_receipt_event(self, task_key, event):
+        """Append one marker in the test's shared directory."""
+        from pathlib import Path
+
+        directory = Path(self.test_config["directory"])
+        with (directory / f"{task_key}.{event}").open("a") as events:
+            events.write(f"{event}\n")
+
+    def handle_task_completion(self, task, task_name):
+        """Count dispatch before invoking the normal completion handler."""
+        self._record_receipt_event(task_name, "completion")
+        return super().handle_task_completion(task, task_name)
+
+    def cleanup_dashboard_data(self, task_name):
+        """Count cleanup before invoking the normal cleanup handler."""
+        self._record_receipt_event(task_name, "cleanup")
+        return super().cleanup_dashboard_data(task_name)
+
+
 class CoordinatorTrackingManager(ModelTrackingMixin, InternalAsyncManager):
     """Importable tracking manager backed by suite-owned explicit config."""
 

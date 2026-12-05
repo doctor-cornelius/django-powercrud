@@ -991,11 +991,59 @@ class SampleBookBulkLifecycleTests(TransactionTestCase):
         self.assertEqual(observation["status"], status)
         self.assertEqual(observation["business_outcome"], status)
         self.assertTrue(observation["terminal"], "Polling should stop on the saved outcome.")
-        self.assertIn(message, str(observation["outcome"]))
+        self.assertEqual(observation["message"], "Task completed." if status == "success" else "Task failed.")
+        self.assertNotIn("errors", observation["outcome"], "Polling must keep worker diagnostics server-side.")
         detail = self.client.get(reverse("sample:async-dashboard-detail", args=[record.pk]))
         self.assertContains(detail, record.task_name)
         self.assertContains(detail, record.get_status_display())
         self.assertContains(detail, message)
+
+    def test_author_demo_can_stop_and_roll_back_a_genre_edit(self):
+        """Exercise the Authors form, progress and stop routes, and the real worker."""
+        authors = [self.author, Author.objects.create(name="Second lifecycle author")]
+        genre = Genre.objects.create(name="Stop demonstration genre")
+        response = self.client.post(
+            reverse("sample:author-bulk-edit"),
+            {
+                "bulk_submit": "1",
+                "selected_ids[]": [author.pk for author in authors],
+                "fields_to_update": ["genres"],
+                "genres_action": "add",
+                "genres": [genre.pk],
+            },
+            HTTP_HX_REQUEST="true",
+        )
+        record = AsyncTaskRecord.objects.get()
+        self.assertContains(response, record.task_name)
+        url = reverse("powercrud:async_progress")
+        queued = self.client.get(url, {"task_name": record.task_name}).json()
+        self.assertIsNone(queued["stop_target"]["attempt"])
+
+        save = Author.save
+        stopped = []
+
+        def save_and_request_stop(author, *args, **kwargs):
+            """Accept a stop during the first write, before the next checkpoint."""
+            result = save(author, *args, **kwargs)
+            self.assertTrue(author.genres.filter(pk=genre.pk).exists())
+            running = self.client.get(url, {"task_name": record.task_name}).json()
+            target = running["stop_target"]
+            self.assertIsNotNone(target["attempt"])
+            response = self.client.post(url, {
+                "action": "request_stop", "task_name": record.task_name, **target,
+            })
+            self.assertEqual(response.json()["stop_disposition"], "accepted")
+            stopped.append(author.pk)
+            return result
+
+        with patch.object(Author, "save", save_and_request_stop):
+            self._deliver(record)
+
+        self.assertEqual(len(stopped), 1, "The second write must not run after the stop is accepted.")
+        self.assertFalse(genre.authors.exists(), "The first author's genre assignment must roll back.")
+        result = self.client.get(url, {"task_name": record.task_name}).json()
+        self.assertEqual(result["lifecycle_status"], "stopped")
+        self.assertFalse(SampleAsyncManager().check_conflict({"sample.author": [author.pk for author in authors]}))
 
     def test_one_book_updates_synchronously(self):
         """A selection below the threshold should update without creating a task."""

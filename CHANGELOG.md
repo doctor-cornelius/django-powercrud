@@ -8,6 +8,8 @@ Version numbers below correspond to published git tags. The more important relea
 
 ## Unreleased
 
+- **Fix (bulk updates)**: synchronous bulk updates reject many-to-many through tables routed to a different database because those writes cannot share the bulk transaction.
+
 - **Documentation (async)**: provide a runnable custom job example and clarify launch enablement, status, and cleanup.
 
 - **Feature (async)**: add customisable bulk job titles and show saved outcomes in the sample dashboard.

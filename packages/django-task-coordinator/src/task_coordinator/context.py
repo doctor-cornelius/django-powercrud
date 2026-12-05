@@ -43,6 +43,7 @@ class TaskContext:
     coordination_config: object | None = None
     lease: object | None = None
     protect_resources: object | None = None
+    effects: str | None = None
 
 
 _task_context: ContextVar[Optional[TaskContext]] = ContextVar(

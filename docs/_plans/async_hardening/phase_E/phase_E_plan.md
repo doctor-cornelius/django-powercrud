@@ -2,7 +2,7 @@
 
 ## Status
 
-- ✅ Discussion draft prepared against the [approved roadmap](../master.md), [Phase E acceptance](../review_decisions.md#phase-e-acceptance) and [pre-extraction baseline](../review_post_D/review_2_baseline_results.md).
+- ✅ Discussion draft prepared against the [approved roadmap](../master.md), [Phase E acceptance](../review_post_D/review_decisions.md#phase-e-acceptance) and [pre-extraction baseline](../review_post_D/review_2_baseline_results.md).
 - ✅ E1 pre-move checks and decisions recorded in the [Phase E notes](phase_E_notes.md#phase-e1--confirm-identity-and-compatibility).
 - ✅ E2 extraction and source verification complete. [Verification evidence](phase_E_notes.md#source-verification)
 - ✅ E3 installed-artifact acceptance complete. [Build and install evidence](phase_E_notes.md#artifact-build-and-install-evidence) · [Runtime results](phase_E_notes.md#runtime-results)

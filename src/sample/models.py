@@ -25,6 +25,13 @@ class Author(models.Model):
     an_integer_with_long_heading_text = models.IntegerField(default=0)
     genres = models.ManyToManyField("Genre", related_name="authors", blank=True)
 
+    def save(self, *args, **kwargs):
+        """Slow sample background saves enough to try cooperative stop."""
+        context = get_current_task()
+        if context and context.lease is not None:
+            time.sleep(0.75)
+        return super().save(*args, **kwargs)
+
     @property
     def has_bio(self):
         return bool(self.bio)
