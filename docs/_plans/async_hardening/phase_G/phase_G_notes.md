@@ -39,6 +39,10 @@ PostgreSQL is the verification scope for Phase G and Phase H. Record versions, i
 
 Before product code starts, the user approves the supported backend and routing scope, transaction and recovery approach, unsupported-configuration behaviour, and the state representation. The reviewer records which database behaviours still require runtime proof. `select_for_update()` and the lock layout are design candidates.
 
+#### G1 external review follow-up
+
+The reviewer accepted the single coordinator alias (B4) at `58f36c31`. The revised draft pins reads to that writable alias and records the rejection policy for guarded writes routed elsewhere. It addresses the three remaining findings for reviewer confirmation. The guarded override must fence the writer before release (B1). A cascading delete must protect the complete set of affected protected records or refuse the delete (B2). First-use creation must commit separately under fail-fast exclusion, including for dynamic descendants (B3). The draft also treats a failed lock acquisition as unacquired, takes the database time after acquiring the required locks, and keeps Read Committed explicit. The proof matrix specifies PostgreSQL behavioural tests using the ORM. [G1 design and proof matrix](phase_G_g1_design_draft.md#proof-required-before-adopting-the-design)
+
 ### G2 — Build and verify durable coordination
 
 Make preparation and exact-owner release atomic across resource rows. Protect an execution and attempt against late submission responses, duplicate claims, expired admission, stale renewal, stale stop and old cleanup. Start from the [F6 transition map](../phase_F/phase_F_notes.md#f6-transition-evidence) and [F5-to-G test map](../phase_F/phase_F_notes.md#cache-compensation-inventory). Keep the store-free stop decisions and record the database-fixture equivalents. Test rollback of partial acquisition, replacement during lease loss, conflicting and disjoint operations, repeated or dynamic descendant coverage, and outcome admission racing operator closure. Keep reads observational.
