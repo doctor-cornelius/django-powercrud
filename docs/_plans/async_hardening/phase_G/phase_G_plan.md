@@ -6,7 +6,7 @@
 
 ## Next
 
-Implement the approved timing and retirement policy and record the G3 verification evidence. [G3 notes](phase_G_notes.md#g3--set-policy-and-prove-recovery-and-replacement)
+Continue with G3.2 worker failure and operator recovery. [G3.1 evidence](phase_G_notes.md#g31--implementation-and-verification)
 
 ## G1 — Review the guarded-write design before implementation
 
@@ -24,10 +24,10 @@ Implement the approved timing and retirement policy and record the G3 verificati
 
 ## G3 — Set deadlines and retention and verify recovery and replacement
 
-1. 🔳 **G3.1 — Timing and configuration.** Implement the approved queue, signed delivery, lease, retry, unresolved recovery, schedule, result visibility and resource-initialization settings. Use the configured database's clock through the Django ORM for cross-host deadline decisions. Validate settings at startup and effective q2 options at submission, including the agreed deprecation and removal warnings. Run the G3 behavioural tests on PostgreSQL. The implementer records decisions just before and after deadlines with deliberately fast and slow application clocks, and verifies that a healthy worker admitted before its signed delivery deadline can keep renewing its lease and finish after that deadline.
-    1. 🔳 Test the startup checks for delivery window at least as long as queue wait plus retry window, q2 ORM retry strictly greater than q2 timeout, and a lease long enough for its derived renewal interval.
-    2. 🔳 Honour Django's `databases` argument in the coordinator startup check. Test settings-only checks with the alias omitted and capability checks with it included. Check version-dependent features such as MySQL/MariaDB `nowait` only when the alias is included. Warn that capabilities could not be verified if the connection fails, and test that warning.
-    3. 🔳 Test that MySQL/MariaDB E002 tells operators to set `OPTIONS['isolation_level'] = 'read committed'` explicitly. Django's implicit default still fails the coordinator check.
+1. ✅ **G3.1 — Timing and configuration.** Implement the approved queue, signed delivery, lease, retry, unresolved recovery, schedule, result visibility and resource-initialization settings. Use the configured database's clock through the Django ORM for cross-host deadline decisions. Validate settings at startup and effective q2 options at submission, including the agreed deprecation and removal warnings. Run the G3 behavioural tests on PostgreSQL. The implementer records decisions just before and after deadlines with deliberately fast and slow application clocks, and verifies that a healthy worker admitted before its signed delivery deadline can keep renewing its lease and finish after that deadline. [Verification evidence](phase_G_notes.md#g31--implementation-and-verification)
+    1. ✅ Test the startup checks for delivery window at least as long as queue wait plus retry window, q2 ORM retry strictly greater than q2 timeout, and a lease long enough for its derived renewal interval.
+    2. ✅ Honour Django's `databases` argument in the coordinator startup check. Test settings-only checks with the alias omitted and capability checks with it included. Check version-dependent features such as MySQL/MariaDB `nowait` only when the alias is included. Warn that capabilities could not be verified if the connection fails, and test that warning.
+    3. ✅ Test that MySQL/MariaDB E002 tells operators to set `OPTIONS['isolation_level'] = 'read committed'` explicitly. Django's implicit default still fails the coordinator check.
 2. 🔳 **G3.2 — Worker failure and operator recovery.** Close admission at the unresolved deadline while preserving protection, evidence and outstanding obligations. Log unresolved closures and provide the management command listing unresolved executions and held resources. The implementer records committed or rolled-back writes, observed outcome and held resources, and documents the audited exact-owner recovery procedure for stranded protection.
     1. 🔳 Handle database and contention errors after the guarded worker block. Close the affected connection, suppress the delivery result and let the reconciler settle the attempt. Verify recovery after a lost COMMIT reply through the worker path.
     2. 🔳 Report a stopped standalone attempt with a covered rollback as `stopped` with `outcome_unknown = True` when its wider effects remain unproved.
