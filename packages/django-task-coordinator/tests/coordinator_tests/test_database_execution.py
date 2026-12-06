@@ -98,6 +98,20 @@ class CompletionLockDiagnosticsTests(SimpleTestCase):
                     "Connection failures must remain visible",
                 )
 
+    def test_deadlocks_are_not_completion_lock_collisions(self):
+        """Distinguish deadlocks from busy-row errors across backend diagnostics."""
+        for vendor, cause in (
+            ("mysql", Exception(1213, "Deadlock found when trying to get lock")),
+            ("microsoft", Exception("40001", "[SQL Server]Transaction was deadlocked. (1205) (SQLExecDirectW)")),
+        ):
+            with self.subTest(vendor=vendor):
+                wrapped = DatabaseError(*cause.args)
+                wrapped.__cause__ = cause
+                self.assertFalse(
+                    _is_completion_lock_collision(vendor, wrapped),
+                    "Deadlocks must remain visible as database failures",
+                )
+
 
 class DatabaseExecutionTests(TransactionTestCase):
     """Exercise the schema and transaction boundaries without a broker."""
@@ -142,8 +156,10 @@ class DatabaseExecutionTests(TransactionTestCase):
         Attempt.objects.filter(pk=attempt.pk).update(
             lease_expires_at=Now() - timedelta(seconds=1), unresolved_at=Now(), unresolved_deadline=Now(),
         )
-        with patch.object(manager._q2_adapter, "dispatch_completion") as dispatch:
-            self.assertIn(key, manager.cleanup_completed_tasks()["cleaned"])
+        with patch.object(manager._q2_adapter, "dispatch_completion", return_value="deferred") as dispatch:
+            summary = manager.cleanup_completed_tasks()
+            self.assertEqual(summary["cleaned"][key]["reason"], "committed", "The resource release must be reported")
+            self.assertIn(key, summary["uncertain"], "Completion still needs a later pass after release")
             dispatch.assert_called_once()
         execution.refresh_from_db()
         self.assertTrue(execution.evidence["publication_pending"], "Interrupted dispatch must leave publication pending")
