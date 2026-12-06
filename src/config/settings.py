@@ -2,6 +2,7 @@ from pathlib import Path
 import os
 
 import django
+from psycopg import IsolationLevel
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 
@@ -62,6 +63,7 @@ INSTALLED_APPS = [
     "crispy_tailwind",
     # for async
     "django_q",
+    "task_coordinator",
     "django_redis",
     # project apps
     "powercrud",
@@ -194,11 +196,13 @@ DATABASES = {
         "PASSWORD": os.environ.get("POSTGRES_PASSWORD"),
         "HOST": os.environ.get("DATABASE_HOST"),
         "PORT": "5433",
+        "OPTIONS": {"isolation_level": IsolationLevel.READ_COMMITTED},
     }
 }
 
 
 # django-q2 settings
+TASK_COORDINATOR_DATABASE_ALIAS = "default"
 TASK_COORDINATOR_PROTECTED_RELATIONSHIPS = {
     "powercrud": (
         ("sample.Book", "author"),
