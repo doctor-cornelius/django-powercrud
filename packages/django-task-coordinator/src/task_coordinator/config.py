@@ -31,7 +31,10 @@ def database_timing(queue_wait=3600):
         minimum = 3 if name == "LEASE_DURATION" else 1
         if type(value) is not int or value < minimum:
             raise AsyncConfigurationError(f"{name} must be an integer of at least {minimum}.")
-    if timing["DELIVERY_WINDOW"] < timing["QUEUE_WAIT"] + timing["RETRY_WINDOW"]:
+    minimum_window = timing["QUEUE_WAIT"] + timing["RETRY_WINDOW"]
+    if "DELIVERY_WINDOW" not in configured:
+        timing["DELIVERY_WINDOW"] = max(timing["DELIVERY_WINDOW"], minimum_window)
+    if timing["DELIVERY_WINDOW"] < minimum_window:
         raise AsyncConfigurationError("DELIVERY_WINDOW must cover QUEUE_WAIT plus RETRY_WINDOW.")
     return timing
 
