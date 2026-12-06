@@ -448,8 +448,8 @@ def test_reparent_and_through_creation_refuse_a_locked_destination(protected_rel
 
 
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize("action", ["add", "remove", "replace"])
-def test_real_bulk_m2m_change_rolls_back_on_parent_contention(protected_relationships, client, action):
+@pytest.mark.parametrize("action,size", [("add", 2), ("remove", 2), ("replace", 2), ("replace", 501)])
+def test_real_bulk_m2m_change_rolls_back_on_parent_contention(protected_relationships, client, action, size):
     """The Authors bulk worker must acquire parent resources before any link mutation."""
     from concurrent.futures import ThreadPoolExecutor
     from multiprocessing import Value
@@ -464,11 +464,10 @@ def test_real_bulk_m2m_change_rolls_back_on_parent_contention(protected_relation
     from task_coordinator.models import AttemptGate, Execution, Resource
     from task_coordinator.relationships import RelationshipGuard
 
-    authors = [Author.objects.create(name=f"M2M author {index}") for index in range(2)]
+    authors = Author.objects.bulk_create([Author(name=f"M2M author {index}") for index in range(size)])
     old = Genre.objects.create(name="Existing link")
     new = Genre.objects.create(name="Proposed link")
-    for author in authors:
-        author.genres.add(old)
+    Author.genres.through.objects.bulk_create([Author.genres.through(author=author, genre=old) for author in authors])
     chosen = old if action == "remove" else new
     client.post(reverse("sample:author-bulk-edit"), {
         "bulk_submit": "1", "selected_ids[]": [author.pk for author in authors],
@@ -500,5 +499,5 @@ def test_real_bulk_m2m_change_rolls_back_on_parent_contention(protected_relation
     assert execution.evidence["outcome"]["status"] == "failed", "Contended M2M writes must report failure"
     assert execution.claim_count == 1, "The conflict must finish without retry"
     assert AttemptGate.objects.get(pk=execution.current_attempt).committed_at is None, "The failed write must leave no marker"
-    assert old.authors.count() == 2 and not new.authors.exists(), "The entire batch must preserve its original links"
+    assert old.authors.count() == size and not new.authors.exists(), "The entire batch must preserve its original links"
     assert not Resource.objects.filter(execution_id=execution.pk).exists(), "The rolled-back batch must release its ownership"

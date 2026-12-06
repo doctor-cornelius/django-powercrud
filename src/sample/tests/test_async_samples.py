@@ -1004,6 +1004,14 @@ class SampleBookBulkLifecycleTests(TransactionTestCase):
 
     def test_database_author_stop_records_stopped(self):
         """Persist the distinct status when the dev coordination backend confirms a stop."""
+        self._exercise_database_author_stop()
+
+    def test_database_author_stop_during_preparation(self):
+        """Stop during relationship discovery before the worker saves an Author."""
+        self._exercise_database_author_stop(stop_in_preparation=True)
+
+    def _exercise_database_author_stop(self, *, stop_in_preparation=False):
+        """Run the stop journey on the configured writable PostgreSQL alias."""
         from django.db import connection
         from psycopg import IsolationLevel
         from task_coordinator.models import CoordinationLock
@@ -1012,13 +1020,21 @@ class SampleBookBulkLifecycleTests(TransactionTestCase):
             self.skipTest("Database-backed stop requires PostgreSQL")
         CoordinationLock.objects.get_or_create(pk=1)
         options = {**connection.settings_dict["OPTIONS"], "isolation_level": IsolationLevel.READ_COMMITTED}
-        with self.settings(TASK_COORDINATOR_DATABASE_ALIAS="default"), patch.dict(
+        with self.settings(
+            TASK_COORDINATOR_DATABASE_ALIAS="default",
+            TASK_COORDINATOR_PROTECTED_RELATIONSHIPS={
+                "powercrud": (("sample.Author_genres", "author"), ("sample.Author_genres", "genre")),
+            },
+        ), patch.dict(
             connection.settings_dict, {"OPTIONS": options},
         ):
-            self._exercise_author_stop(separate_connection=True)
+            self._exercise_author_stop(separate_connection=True, stop_in_preparation=stop_in_preparation)
 
-    def _exercise_author_stop(self, *, separate_connection=False):
+    def _exercise_author_stop(self, *, separate_connection=False, stop_in_preparation=False):
         """Submit and deliver a genre edit, then stop it at the first write."""
+        from concurrent.futures import ThreadPoolExecutor
+        from task_coordinator.relationships import RelationshipGuard
+
         authors = [self.author, Author.objects.create(name="Second lifecycle author")]
         genre = Genre.objects.create(name="Stop demonstration genre")
         response = self.client.post(
@@ -1065,8 +1081,6 @@ class SampleBookBulkLifecycleTests(TransactionTestCase):
             result = save(author, *args, **kwargs)
             self.assertTrue(author.genres.filter(pk=genre.pk).exists())
             if separate_connection:
-                from concurrent.futures import ThreadPoolExecutor
-
                 with ThreadPoolExecutor(max_workers=1) as pool:
                     pool.submit(request_stop_independently).result(timeout=5)
             else:
@@ -1074,10 +1088,28 @@ class SampleBookBulkLifecycleTests(TransactionTestCase):
             stopped.append(author.pk)
             return result
 
-        with patch.object(Author, "save", save_and_request_stop):
-            self._deliver(record)
+        if stop_in_preparation:
+            original = RelationshipGuard.protect_many_to_many_batch
 
-        self.assertEqual(len(stopped), 1, "The second write must not run after the stop is accepted.")
+            def stop_during_batch(guard, *args, checkpoint, **kwargs):
+                """Commit Stop independently before a preparation checkpoint."""
+                def stop_then_check():
+                    """Submit Stop while all application writes are still pending."""
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        pool.submit(request_stop_independently).result(timeout=5)
+                    checkpoint()
+
+                return original(guard, *args, checkpoint=stop_then_check, **kwargs)
+
+            with (
+                patch.object(RelationshipGuard, "protect_many_to_many_batch", stop_during_batch),
+                patch.object(Author, "save", side_effect=AssertionError("Preparation must stop before saving")),
+            ):
+                self._deliver(record)
+        else:
+            with patch.object(Author, "save", save_and_request_stop):
+                self._deliver(record)
+            self.assertEqual(len(stopped), 1, "The second write must not run after the stop is accepted.")
         self.assertFalse(genre.authors.exists(), "The first author's genre assignment must roll back.")
         result = self.client.get(url, {"task_name": record.task_name}).json()
         self.assertEqual(result["lifecycle_status"], "stopped")
