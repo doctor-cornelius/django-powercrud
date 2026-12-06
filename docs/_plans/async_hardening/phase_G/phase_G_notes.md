@@ -154,6 +154,14 @@ The external reviewer cleared G3.1 on 7 December 2026 after reviewing the diff t
 
 The follow-up run passed all 20 database-check tests with `./runproj exec './runtests --pytest --suite coordinator packages/django-task-coordinator/tests/coordinator_tests/test_database_checks.py'`.
 
+#### G3.2 — Exact-owner operator recovery
+
+Run `manage.py list_unresolved_executions`, with `--namespace` when narrowing the inspection to one coordinator. The JSON lists the database alias, task key, execution, current attempt, recovery deadline, expected resource generation and the observed owners of held and initially reserved resource keys. Resource keys are the coordinator's stored identifiers. A missing attempt or mismatched generation requires investigation before any release.
+
+- Match the listing to the current execution and attempt on the configured writable alias. Check the saved gate and attempt-end evidence, and establish that the old writer has exited or is durably fenced before ordinary release. Run the existing manager reconciliation for that namespace and verify the exact resource ownership was cleared.
+- If ordinary evidence is insufficient and an override is authorised, use the existing `force_cleanup_task` operation on the matching closed execution with `release_despite_unknown_effects=True`, an identifiable `actor` and a nonblank reason. The database release path rechecks the exact current attempt and generation under locks. A busy gate, missing resources or changed ownership leaves protection in place. Inspect `release_override` for the actor, reason, IDs, generation, affected keys and remaining uncertainty. Verify that any replacement owner is still intact. Record the unresolved effects in the operator handoff.
+- A later matching commit marker or attempt-end report can resolve the observed status and allow ordinary release. Admission stays closed. Preserve any outcome or obligations admitted before closure, and leave interrupted publication and cleanup recovery to G3.3.
+
 #### Agreed retirement policy
 
 Task keys are single-use within their coordinator namespace. After public result expiry, compact an eligible execution to a permanent marker containing the scoped task key, immutable execution ID and basic terminal status. Reserve the same key atomically through retirement. Retain full identity for brokers whose retirement checks have no supporting evidence.

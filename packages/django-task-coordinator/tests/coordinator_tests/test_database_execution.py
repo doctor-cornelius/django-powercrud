@@ -2,14 +2,19 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from io import StringIO
+import json
 from threading import Event
 from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import patch
+from uuid import uuid4
 
 from django.db import OperationalError, connection, connections, transaction
+from django.core.management import call_command
 from django.db.models.functions import Now
 from django.test import TransactionTestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from django_q.brokers import get_broker
 from django_q.signing import SignedPackage
@@ -44,12 +49,207 @@ def fail_after_covered_write(key, *, task_key, **metadata):
     raise ValueError("Standalone job failed")
 
 
+def stop_after_covered_write(key, *, task_key, **metadata):
+    """Request Stop through a separate connection while covered writes are open."""
+    save_covered_effect(key, task_key=task_key, **metadata)
+
+    def stop():
+        """Record Stop independently of the writer transaction."""
+        try:
+            execution = Execution.objects.get(task_key=task_key)
+            return request_stop("default", execution.pk, execution.current_attempt)
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        if pool.submit(stop).result(timeout=5) != "accepted":
+            raise RuntimeError("The test must record Stop before worker finalisation.")
+
+
 class DatabaseExecutionTests(TransactionTestCase):
     """Exercise the schema and transaction boundaries without a broker."""
 
     def setUp(self):
         """Restore the provisioned lock after TransactionTestCase flushes."""
         CoordinationLock.objects.get_or_create(pk=1)
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_worker_suppresses_delivery_on_lost_commit_reply(self):
+        """Commit a covered write, lose the reply, and recover through the manager."""
+        if connection.vendor != "postgresql":
+            self.skipTest("Requires PostgreSQL behavioural verification")
+        manager = CoordinatorAsyncManager(coordination_config=CoordinatorConfig(enabled=True, database_alias="default"))
+        key = manager.launch(save_covered_effect, "worker-commit", execution_options={"sync": False})
+        broker = get_broker()
+        receipt, package = broker.dequeue()[0]
+        task = {**SignedPackage.loads(package), "ack_id": receipt}
+        commit = connection.commit
+
+        def lose_guarded_commit_reply():
+            """Inject an error only after the transaction containing the write commits."""
+            wrote = Resource.objects.filter(pk="worker-commit").exists()
+            commit()
+            if wrote:
+                raise OperationalError("COMMIT reply lost")
+
+        with patch.object(connection, "commit", side_effect=lose_guarded_commit_reply):
+            pre_execute.send(sender=None, task=task, func=task["func"])
+            task["result"] = task["func"](*task["args"], **task["kwargs"])
+            post_execute_in_worker.send(sender=None, task=task, func=task["func"])
+            self.assertIsNone(connection.connection, "The worker must discard the connection with an ambiguous commit")
+        self.assertNotIn("ack_id", task)
+        self.assertNotIn("hook", task)
+        self.assertFalse(task["save"], "Suppression must prevent q2 result storage")
+        self.assertTrue(broker.get_connection().filter(pk=receipt).exists(), "The shared receipt must survive")
+        execution = Execution.objects.get(task_key=key)
+        attempt = Attempt.objects.get(pk=execution.current_attempt)
+        self.assertIsNone(attempt.ended_at, "The worker must leave attempt settlement to reconciliation")
+        self.assertTrue(Resource.objects.filter(pk="worker-commit").exists(), "The committed write must remain")
+        self.assertIsNotNone(AttemptGate.objects.get(pk=attempt.pk).committed_at, "The marker must persist with the write")
+        Attempt.objects.filter(pk=attempt.pk).update(lease_expires_at=Now() - timedelta(seconds=1))
+        self.assertIn(key, manager.cleanup_completed_tasks()["cleaned"])
+        execution.refresh_from_db()
+        self.assertTrue(execution.evidence["released"], "Recovery of a proven commit must release exact ownership")
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_worker_suppresses_post_guard_database_failure(self):
+        """Leave an already committed attempt to reconciliation if reporting fails."""
+        if connection.vendor != "postgresql":
+            self.skipTest("Requires PostgreSQL behavioural verification")
+        manager = CoordinatorAsyncManager(coordination_config=CoordinatorConfig(enabled=True, database_alias="default"))
+        key = manager.launch(save_covered_effect, "post-guard", execution_options={"sync": False})
+        receipt, package = get_broker().dequeue()[0]
+        task = {**SignedPackage.loads(package), "ack_id": receipt}
+        with patch("task_coordinator.database_execution.record_attempt_end", side_effect=OperationalError("Disconnected")):
+            pre_execute.send(sender=None, task=task, func=task["func"])
+            task["result"] = task["func"](*task["args"], **task["kwargs"])
+            post_execute_in_worker.send(sender=None, task=task, func=task["func"])
+            self.assertIsNone(connection.connection, "Post-guard failure must close the connection")
+        self.assertNotIn("ack_id", task)
+        self.assertTrue(Resource.objects.filter(pk="post-guard").exists(), "The committed write must survive")
+        execution = Execution.objects.get(task_key=key)
+        self.assertFalse(execution.evidence.get("outcome"), "Worker suppression must leave canonical outcome unset")
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_standalone_stop_reports_covered_rollback_with_unknown_wider_effects(self):
+        """Report completed Stop only after the covered transaction rolls back."""
+        if connection.vendor != "postgresql":
+            self.skipTest("Requires PostgreSQL behavioural verification")
+        manager = CoordinatorAsyncManager(coordination_config=CoordinatorConfig(enabled=True, database_alias="default"))
+        key = manager.launch(stop_after_covered_write, "stopped-write", execution_options={"sync": False})
+        _, package = get_broker().dequeue()[0]
+        task = SignedPackage.loads(package)
+        pre_execute.send(sender=None, task=task, func=task["func"])
+        task["result"] = task["func"](*task["args"], **task["kwargs"])
+        post_execute_in_worker.send(sender=None, task=task, func=task["func"])
+        observed = manager.get_task_observation(key)
+        self.assertEqual(observed["lifecycle_status"], "stopped")
+        self.assertTrue(observed["outcome_unknown"], "Wider effects remain unknown")
+        self.assertFalse(Resource.objects.filter(pk="stopped-write").exists(), "Covered writes must roll back")
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_unresolved_deadline_and_read_only_operator_listing(self):
+        """Keep resources protected from first unresolved recovery through closure."""
+        from task_coordinator.database_execution import track_unresolved_attempt
+
+        execution = self.prepare("unresolved", {"resource"})
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+        self.assertFalse(track_unresolved_attempt("default", execution.pk, attempt.pk, limit=900))
+        attempt.refresh_from_db()
+        self.assertIsNone(attempt.unresolved_at, "A healthy attempt cannot enter unresolved recovery")
+        Attempt.objects.filter(pk=attempt.pk).update(lease_expires_at=Now() - timedelta(seconds=1))
+        self.assertFalse(track_unresolved_attempt("default", execution.pk, attempt.pk, limit=900))
+        attempt.refresh_from_db()
+        first = attempt.unresolved_at
+        self.assertEqual(attempt.unresolved_deadline - first, timedelta(seconds=900))
+        with patch("django.utils.timezone.now", return_value=timezone.now() + timedelta(hours=2)):
+            self.assertFalse(track_unresolved_attempt("default", execution.pk, attempt.pk, limit=900))
+        output = StringIO()
+        with CaptureQueriesContext(connection) as queries:
+            call_command("list_unresolved_executions", namespace=execution.namespace, stdout=output)
+        self.assertTrue(all(query["sql"].startswith("SELECT") for query in queries), "The listing must only read")
+        listed = json.loads(output.getvalue())[0]
+        self.assertTrue(listed["resources"][0]["matches"], "The listing must identify the held generation")
+        Attempt.objects.filter(pk=attempt.pk).update(unresolved_deadline=Now())
+        with patch("django.utils.timezone.now", return_value=timezone.now() - timedelta(hours=2)):
+            self.assertTrue(track_unresolved_attempt("default", execution.pk, attempt.pk, limit=900, start=False))
+        self.assertFalse(track_unresolved_attempt("default", execution.pk, attempt.pk, limit=900))
+        execution.refresh_from_db()
+        attempt.refresh_from_db()
+        self.assertEqual(attempt.unresolved_at, first)
+        self.assertEqual(execution.evidence["closure_reason"], "unresolved")
+        self.assertEqual(Resource.objects.get(pk="resource").execution_id, execution.pk)
+        self.assertFalse(admit_outcome("default", execution.pk, attempt.pk, {"status": "success"}))
+        Resource.objects.filter(pk="resource").update(execution_id="replacement", generation=uuid4())
+        output = StringIO()
+        call_command("list_unresolved_executions", namespace=execution.namespace, stdout=output)
+        listed = json.loads(output.getvalue())[0]
+        self.assertFalse(listed["resources"][0]["matches"], "The command must report inconsistent ownership")
+        self.assertEqual(listed["resources"][0]["execution"], "replacement")
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_busy_gate_closes_admission_but_keeps_protection(self):
+        """Allow deadline closure while another connection still owns the write gate."""
+        if connection.vendor != "postgresql":
+            self.skipTest("Requires independent PostgreSQL connections")
+        manager = CoordinatorAsyncManager(coordination_config=CoordinatorConfig(enabled=True, database_alias="default"))
+        key = manager.launch(save_covered_effect, "unused", conflict_ids={"test.Book": {1}}, execution_options={"sync": False})
+        execution = Execution.objects.get(task_key=key)
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+        ready, release = Event(), Event()
+
+        def hold_gate():
+            """Keep the gate busy until both recovery passes finish."""
+            try:
+                with transaction.atomic():
+                    AttemptGate.objects.select_for_update().get(pk=attempt.pk)
+                    ready.set()
+                    if not release.wait(10):
+                        raise TimeoutError("The test did not release the attempt gate.")
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            holder = pool.submit(hold_gate)
+            try:
+                self.assertTrue(ready.wait(5), "The independent transaction must hold the gate")
+                Attempt.objects.filter(pk=attempt.pk).update(lease_expires_at=Now())
+                self.assertIn(key, manager.cleanup_completed_tasks()["uncertain"])
+                attempt.refresh_from_db()
+                self.assertIsNotNone(attempt.unresolved_at, "A busy gate must not prevent starting the recovery clock")
+                Attempt.objects.filter(pk=attempt.pk).update(unresolved_deadline=Now())
+                with self.assertLogs("task_coordinator.manager", level="WARNING") as messages:
+                    manager.cleanup_completed_tasks()
+                self.assertIn("Closed unresolved task admission", messages.output[0])
+                self.assertTrue(Resource.objects.filter(execution_id=execution.pk).exists(), "Closure must preserve protection")
+                self.assertTrue(manager.get_task_observation(key)["outcome_unknown"])
+            finally:
+                release.set()
+            holder.result(timeout=5)
+
+        record_attempt_end("default", execution.pk, attempt.pk)
+        self.assertIn(key, manager.cleanup_completed_tasks()["cleaned"])
+        self.assertFalse(Resource.objects.filter(execution_id=execution.pk).exists(), "Late matching end evidence permits ordinary release")
+        execution.refresh_from_db()
+        self.assertNotIn("outcome", execution.evidence)
+        self.assertEqual(execution.evidence["closure_reason"], "unresolved")
+
+    def test_unresolved_deadline_is_checked_when_admitting_retry(self):
+        """Protect a valid retry and refuse it at the unresolved cutoff."""
+        from task_coordinator.database_execution import track_unresolved_attempt
+
+        execution = self.prepare("unresolved-retry", {"resource"})
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=2)
+        record_attempt_end("default", execution.pk, attempt.pk, receipt=7, retry_failure={"message": "retry"}, retry_ttl=30)
+        self.assertEqual(recover_expired_attempt("default", execution.pk, attempt.pk), "rolled_back")
+        self.assertFalse(track_unresolved_attempt("default", execution.pk, attempt.pk, limit=900))
+        attempt.refresh_from_db()
+        self.assertIsNone(attempt.unresolved_at, "A fenced failure with a valid receipt remains eligible for retry")
+        self.assertTrue(observe_retry("default", execution.pk, attempt.pk, 7))
+        Attempt.objects.filter(pk=attempt.pk).update(unresolved_at=Now(), unresolved_deadline=Now())
+        self.assertIsNone(claim_execution("default", execution.pk, ttl=60, max_attempts=2), "Claim must enforce the cutoff even before the next reconciliation pass")
+        self.assertTrue(track_unresolved_attempt("default", execution.pk, attempt.pk, limit=900, start=False))
+        self.assertTrue(Resource.objects.filter(execution_id=execution.pk).exists(), "Closing admission must leave resources held")
 
     @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
     def test_signed_deadline_uses_database_time_with_skewed_submitters(self):
