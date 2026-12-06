@@ -9,6 +9,7 @@ class SampleAsyncManager(ModelTrackingAsyncManager):
     """Sample app manager that reuses the base dashboard implementation."""
 
     record_model_path = "sample.AsyncTaskRecord"
+    stopped_status = "stopped"
 
     def format_user(self, user: Any) -> str:
         if not user:

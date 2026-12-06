@@ -51,6 +51,7 @@ class ModelTrackingMixin:
     field_map: Mapping[str, str] = {}
     create_defaults: Mapping[str, Any] = {}
     _requires_cleanup_lifecycle = True
+    stopped_status: str | None = None
 
     def __init__(self, config: Optional[AsyncDashboardConfig] = None, *, coordination_config=None, executor=None):
         """Initialize tracking and continue the manager constructor chain once."""
@@ -190,11 +191,14 @@ class ModelTrackingMixin:
             observation = {"terminal": False}
         if observation.get("terminal"):
             kwargs = dict(kwargs)
+            status = observation["status"]
+            if self.stopped_status and observation.get("lifecycle_status") == "stopped":
+                status = self.stopped_status
             timestamp = observation["finished_at"]
             if timestamp is None and event == "cleanup" and kwargs.get("canonical_terminal"):
                 timestamp = kwargs.get("timestamp")
             kwargs.update(
-                status=observation["status"],
+                status=status,
                 result=observation["details"],
                 timestamp=timestamp,
                 canonical_terminal=True,
@@ -248,7 +252,16 @@ class ModelTrackingMixin:
             self._record_model.objects.using(using).get_or_create(defaults=defaults, **lookup)
             record = self._record_model.objects.using(using).select_for_update().get(**lookup)
             current_status = getattr(record, status_field, None) if status_field else None
-            terminal = current_status in {self.STATUSES.SUCCESS, self.STATUSES.FAILED}
+            terminal_statuses = {self.STATUSES.SUCCESS, self.STATUSES.FAILED}
+            if self.stopped_status:
+                terminal_statuses.add(self.stopped_status)
+            terminal = current_status in terminal_statuses
+            confirmed_stop = (
+                self.stopped_status is not None
+                and current_status == self.STATUSES.FAILED
+                and incoming_status == self.stopped_status
+                and kwargs.get("canonical_terminal")
+            )
             updates = dict(metadata)
 
             if event == "progress":
@@ -260,7 +273,7 @@ class ModelTrackingMixin:
                 next_status = incoming_status
             elif event in {"complete", "fail"}:
                 next_status = incoming_status or (self.STATUSES.SUCCESS if event == "complete" else self.STATUSES.FAILED)
-                if next_status not in {self.STATUSES.SUCCESS, self.STATUSES.FAILED}:
+                if next_status not in terminal_statuses:
                     next_status = self.STATUSES.UNKNOWN
                 if result_field and kwargs.get("result") is not None:
                     updates[result_field] = self._prepare_field_value(result_field, self.format_payload(kwargs.get("result")))
@@ -290,12 +303,12 @@ class ModelTrackingMixin:
                 updates[cleaned_field] = True
 
             queryset = self._record_model.objects.using(using).filter(pk=record.pk)
-            if status_field and event != "cleanup":
-                queryset = queryset.exclude(**{f"{status_field}__in": [self.STATUSES.SUCCESS, self.STATUSES.FAILED]})
-            if terminal and event not in {"cleanup"}:
+            if status_field and event != "cleanup" and not confirmed_stop:
+                queryset = queryset.exclude(**{f"{status_field}__in": terminal_statuses})
+            if terminal and event != "cleanup" and not confirmed_stop:
                 # Existing terminal rows accept harmless metadata only.
                 updates = {key: value for key, value in metadata.items() if key not in {status_field, result_field, completed_at_field, failed_at_field}}
-            elif terminal and event == "cleanup":
+            elif terminal and event == "cleanup" and not confirmed_stop:
                 updates.pop(status_field, None)
                 if incoming_status != current_status:
                     updates.pop(result_field, None)

@@ -1000,6 +1000,25 @@ class SampleBookBulkLifecycleTests(TransactionTestCase):
 
     def test_author_demo_can_stop_and_roll_back_a_genre_edit(self):
         """Exercise the Authors form, progress and stop routes, and the real worker."""
+        self._exercise_author_stop()
+
+    def test_database_author_stop_records_stopped(self):
+        """Persist the distinct status when the dev coordination backend confirms a stop."""
+        from django.db import connection
+        from psycopg import IsolationLevel
+        from task_coordinator.models import CoordinationLock
+
+        if connection.vendor != "postgresql":
+            self.skipTest("Database-backed stop requires PostgreSQL")
+        CoordinationLock.objects.get_or_create(pk=1)
+        options = {**connection.settings_dict["OPTIONS"], "isolation_level": IsolationLevel.READ_COMMITTED}
+        with self.settings(TASK_COORDINATOR_DATABASE_ALIAS="default"), patch.dict(
+            connection.settings_dict, {"OPTIONS": options},
+        ):
+            self._exercise_author_stop(separate_connection=True)
+
+    def _exercise_author_stop(self, *, separate_connection=False):
+        """Submit and deliver a genre edit, then stop it at the first write."""
         authors = [self.author, Author.objects.create(name="Second lifecycle author")]
         genre = Genre.objects.create(name="Stop demonstration genre")
         response = self.client.post(
@@ -1022,10 +1041,8 @@ class SampleBookBulkLifecycleTests(TransactionTestCase):
         save = Author.save
         stopped = []
 
-        def save_and_request_stop(author, *args, **kwargs):
-            """Accept a stop during the first write, before the next checkpoint."""
-            result = save(author, *args, **kwargs)
-            self.assertTrue(author.genres.filter(pk=genre.pk).exists())
+        def request_stop():
+            """Accept Stop through the same endpoint the dashboard uses."""
             running = self.client.get(url, {"task_name": record.task_name}).json()
             target = running["stop_target"]
             self.assertIsNotNone(target["attempt"])
@@ -1033,6 +1050,27 @@ class SampleBookBulkLifecycleTests(TransactionTestCase):
                 "action": "request_stop", "task_name": record.task_name, **target,
             })
             self.assertEqual(response.json()["stop_disposition"], "accepted")
+
+        def request_stop_independently():
+            """Commit the Stop request independently of the write that rolls back."""
+            from django.db import connections
+
+            try:
+                request_stop()
+            finally:
+                connections.close_all()
+
+        def save_and_request_stop(author, *args, **kwargs):
+            """Accept a stop during the first write, before the next checkpoint."""
+            result = save(author, *args, **kwargs)
+            self.assertTrue(author.genres.filter(pk=genre.pk).exists())
+            if separate_connection:
+                from concurrent.futures import ThreadPoolExecutor
+
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pool.submit(request_stop_independently).result(timeout=5)
+            else:
+                request_stop()
             stopped.append(author.pk)
             return result
 
@@ -1043,6 +1081,9 @@ class SampleBookBulkLifecycleTests(TransactionTestCase):
         self.assertFalse(genre.authors.exists(), "The first author's genre assignment must roll back.")
         result = self.client.get(url, {"task_name": record.task_name}).json()
         self.assertEqual(result["lifecycle_status"], "stopped")
+        self.assertEqual(result["message"], "Task stopped.")
+        record.refresh_from_db()
+        self.assertEqual(record.status, AsyncTaskRecord.STATUS.STOPPED, "Confirmed stops must be recorded separately")
         self.assertFalse(SampleAsyncManager().check_conflict({"sample.author": [author.pk for author in authors]}))
 
     def test_one_book_updates_synchronously(self):

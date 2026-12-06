@@ -175,6 +175,37 @@ def test_job_title_opens_saved_failure_without_polling(page, async_task_records_
     expect(page.locator("[data-powercrud-async-progress]")).to_have_count(0)
 
 
+def test_dashboard_offers_stop_for_the_current_attempt(page, async_task_records_url, sample_async_task_record):
+    """Submit the authorized poll target from the dashboard progress view."""
+    record = sample_async_task_record
+    AsyncTaskRecord.objects.filter(pk=record.pk).update(status=AsyncTaskRecord.STATUS.IN_PROGRESS)
+    target = {"execution": "dashboard-execution", "attempt": "dashboard-attempt"}
+
+    def progress(route):
+        """Provide a running observation and verify the dashboard's Stop POST."""
+        if route.request.method == "POST":
+            body = parse_qs(route.request.post_data)
+            assert body.get("task_name") == [record.task_name], "Stop must target the displayed job"
+            assert body.get("execution") == [target["execution"]], "Stop must use the polled execution"
+            assert body.get("attempt") == [target["attempt"]], "Stop must use the polled attempt"
+            assert body.get("csrfmiddlewaretoken"), "The dashboard Stop must include a CSRF token"
+            route.fulfill(json=_observation(lifecycle_status="stop_requested", stop_disposition="accepted"))
+        else:
+            route.fulfill(json=_observation(
+                "in_progress", task_name=record.task_name, stop_target=target, progress=None,
+                message="Preparing records for update…",
+            ))
+
+    page.route(f"**{reverse('powercrud:async_progress')}**", progress)
+    location = urlparse(async_task_records_url)
+    detail = reverse("sample:async-dashboard-detail", args=[record.pk])
+    page.goto(f"{location.scheme}://{location.netloc}{detail}")
+    panel = page.locator('[data-powercrud-async-progress="dashboard"]')
+    expect(panel.get_by_text("Preparing records for update…")).to_be_visible()
+    panel.get_by_role("button", name="Request stop").click()
+    expect(panel.get_by_text("Stop requested", exact=True)).to_be_visible()
+
+
 def test_bulk_success_stays_visible_until_dismissed(page, books_url, sample_books):
     """Keep the result readable and refresh the list when the dialog closes."""
     endpoint = reverse("powercrud:async_progress")

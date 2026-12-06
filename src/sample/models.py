@@ -220,6 +220,7 @@ class AsyncTaskRecord(models.Model):
         IN_PROGRESS = "in_progress", "In progress"
         SUCCESS = "success", "Success"
         FAILED = "failed", "Failed"
+        STOPPED = "stopped", "Stopped"
         UNKNOWN = "unknown", "Unknown"
 
     task_name = models.CharField(max_length=64, unique=True)
