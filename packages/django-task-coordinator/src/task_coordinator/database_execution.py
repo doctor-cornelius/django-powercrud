@@ -6,7 +6,7 @@ from datetime import timedelta
 from functools import partial
 from uuid import UUID, uuid4
 
-from django.db import DatabaseError, InterfaceError, transaction
+from django.db import DatabaseError, InterfaceError, connections, transaction
 from django.db.models import DateTimeField, Exists, ExpressionWrapper, OuterRef, Q
 from django.db.models.functions import Now
 
@@ -20,6 +20,10 @@ from .exceptions import AsyncConfigurationError
 
 class StopRequested(ResourceContention):
     """An exact Stop request interrupted the guarded operation."""
+
+
+class CompletionLockBusy(ResourceContention):
+    """Another transaction is holding the completion execution row."""
 
 
 def validate_database_alias(alias):
@@ -586,12 +590,40 @@ def admit_outcome(alias, execution_id, attempt_id, record):
         return True
 
 
+def _is_completion_lock_collision(vendor, error):
+    """Match the supported drivers' lock diagnostics without hiding other failures."""
+    driver_error = error.__cause__ or error
+    first, *rest = driver_error.args or (None,)
+    if vendor == "postgresql":
+        return (getattr(driver_error, "sqlstate", None) or getattr(driver_error, "pgcode", None)) == "55P03"
+    if vendor == "mysql":
+        # MySQL reports ER_LOCK_NOWAIT; MariaDB can report ER_LOCK_WAIT_TIMEOUT.
+        return first in (3572, 1205)
+    if vendor == "oracle":
+        return getattr(first, "code", None) == 54
+    if vendor in {"microsoft", "mssql"}:
+        # pyodbc puts the native server code in parentheses in the diagnostic.
+        return any(isinstance(message, str) and "(1222)" in message for message in rest)
+    return False
+
+
+def lock_completion_execution(queryset, *, nowait=True):
+    """Distinguish a NOWAIT collision from other database failures."""
+    try:
+        return queryset.select_for_update(nowait=nowait).first()
+    except DatabaseError as exc:
+        if nowait and _is_completion_lock_collision(connections[queryset.db].vendor, exc):
+            raise CompletionLockBusy("The completion execution row is busy.") from exc
+        raise
+
+
 def update_outcome_obligation(alias, execution_id, attempt_id, key, *, expected, value, nowait=False):
     """Change one obligation without overwriting another or touching a newer attempt."""
     with transaction.atomic(using=alias):
-        execution = Execution.objects.using(alias).select_for_update(nowait=nowait).filter(
+        matching = Execution.objects.using(alias).filter(
             pk=execution_id, current_attempt=attempt_id,
-        ).first()
+        )
+        execution = lock_completion_execution(matching, nowait=nowait)
         if execution is None or not execution.evidence.get("outcome") or execution.evidence.get(key) != expected:
             return False
         if key == "callback_claimed" and execution.evidence.get("callback_skipped"):

@@ -205,6 +205,19 @@ Schedule implementation `bbfb1c2b` was installed with `./runproj exec 'python sr
 
 The scheduler advanced `next_run` from 07:08:57 to 07:13:57 AEDT on 7 December 2026. q2 saved a successful result at 07:09:02 for scheduled task `e6059601f6544a4b92057da624c82bb1`. The worker published the outcome, claimed completion and settled cleanup. The result expiry remained 07:04:49 AEDT on 8 December. The dashboard row showed success and was marked cleaned, and the progress key was absent. The dev connection reported `read committed`.
 
+#### G3.3 — Independent review follow-up
+
+The independent reviewer cleared G3.3 without blockers at `7f14e761`. On PostgreSQL 16 at Read Committed, the reviewer reported 239 coordinator passes, two skips and three child-process delivery failures. The same failures reproduced at `3139fb43` in the review environment. The reviewer did not establish their cause, run the PowerCRUD or browser suites, or reproduce the batching timings.
+
+- **N1 and N4.** Treat recognized NOWAIT lock collisions as deferred completion. The ORM query is shared. Driver diagnostic handling covers PostgreSQL, MySQL/MariaDB, Oracle and SQL Server, with live contention tested on PostgreSQL and driver shapes tested with fixtures. Keep unrelated database failures visible and log a callback failure independently of cleanup. The recovery summary counts a released execution as cleaned only when an obligation advanced and the pass did not report pending work. Contention is reported as uncertain and a no-op is skipped.
+- **N2 and N3.** Required external cleanup can repeat and runs under the execution row lock. The H4 register covers idempotence, database-check invocation, and namespace-specific scheduling. The sample installer is for the default recovery entry point.
+- **N5.** The late-rollback test now exercises the current automatic-closure marker. It checks claim and retry after settlement. Keep the legacy closure compatibility rule until its planned removal.
+- **F1.** Recovery records unexpected per-task exceptions in the failed summary and continues. A persistently failing obligation remains pending for a later pass. Carry repeated failure visibility into operator guidance and keep the durable evidence available for investigation.
+- **F2.** Carry the cleanup and schedule notes into H4 alongside the existing late-rollback audited override and PowerCRUD's unresolved-outcome wording.
+- **Browser evidence.** The initial Bootstrap dialog timeout did not reproduce on the full eight-case rerun. The same test passed in isolation on the baseline. The trigger for the initial timeout remains unconfirmed.
+
+The follow-up passed all 245 coordinator tests with `./runproj exec 'TASK_COORDINATOR_TEST_POSTGRES=1 ./runtests --pytest --suite coordinator'`, including the three q2 child-process tests that failed in the review environment. Independent PostgreSQL connections exercised a busy row in both monitor dispatch and reconciliation. A second probe held the row after the callback claim committed, raised during the callback, and verified that the failure was logged separately while cleanup deferred and later finished. Late commit and late rollback both kept claim and retry barred after settlement.
+
 #### Agreed retirement policy
 
 Task keys are single-use within their coordinator namespace. After public result expiry, compact an eligible execution to a permanent marker containing the scoped task key, immutable execution ID and basic terminal status. Reserve the same key atomically through retirement. Retain full identity for brokers whose retirement checks have no supporting evidence.
