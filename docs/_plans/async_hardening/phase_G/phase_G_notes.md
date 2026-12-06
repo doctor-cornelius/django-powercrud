@@ -113,8 +113,8 @@ The full server run used `./runproj exec 'TASK_COORDINATOR_TEST_POSTGRES=1 ./run
 On 7 December 2026, the independent reviewer cleared all four follow-ups at `849eb0ff` and closed G2. The reviewer inspected the code and test changes. The suite results above come from the implementation run.
 
 - **G3.2 — Standalone Stop reporting.** When Stop caused a covered rollback, report lifecycle status `stopped` and retain `outcome_unknown = True` if effects outside the guarded transaction remain unproved.
-- **G5.3 — Startup checks in database-less builds.** Validate settings without a database connection. When checking features that depend on a live server version, respect Django's `databases` argument or warn that capabilities could not be verified if the connection fails.
-- **G5.3 — MySQL/MariaDB isolation hint.** Keep the explicit Read Committed requirement and include `OPTIONS["isolation_level"] = "read committed"` in the E002 hint.
+- **G3.1 — Startup checks in database-less builds.** Validate settings without a database connection. Honour Django's `databases` argument and evaluate connection-dependent features such as MySQL/MariaDB `nowait` support only when the alias is included. Report a warning when a connection failure prevents capability verification.
+- **G3.1 — MySQL/MariaDB isolation hint.** The E002 hint must tell operators to set `OPTIONS['isolation_level'] = 'read committed'` explicitly. Django's implicit default does not satisfy the coordinator check.
 
 ### G3 — Set policy and prove recovery and replacement
 
@@ -134,6 +134,8 @@ On 7 December 2026, the independent reviewer cleared all four follow-ups at `849
 | Unverified brokers | Retain execution identity indefinitely for SQS, IronMQ, MongoDB and custom brokers. |
 
 Expose queue wait, delivery window, lease, retry attempts, retry window, unresolved limit, recovery interval, `TERMINAL_RESULT_TTL`, `PROGRESS_TTL` and the two-second web resource-initialization wait as settings. Keep the existing progress lifetime of two hours. The web wait applies to the helper that initializes missing resource rows inside an open transaction. Resource row locks still fail promptly on contention. Validate the settings through Django's system checks, including positive durations, a usable lease, delivery window at least as long as queue wait plus retry window, and q2 retry strictly greater than the execution timeout for the ORM broker. Also validate effective per-task overrides at submission.
+
+G3.1 tests each cross-setting check, including the lease and its derived renewal interval. Use controlled connection fixtures for the two G2 startup follow-ups. Verify settings-only checks with the alias omitted from `databases`, capability checks with it included, the warning on connection failure, and MySQL/MariaDB E002 guidance when explicit Read Committed is missing.
 
 Deprecate `CONFLICT_TTL` as an alias for the queue-wait setting on the new database path. Use separate delivery, lease and retry settings. Remove `CLEANUP_GRACE_PERIOD` and `MAX_TASK_DURATION` from the new policy with explicit warnings when configured. Retain `PROGRESS_TTL` and `TERMINAL_RESULT_TTL` with their existing meanings. Preserve the semantics of in-flight legacy records through the Phase H drain. Record each replacement or removal in the [H4 documentation register](../0_async_hardening-notes.md#interim-stable-documentation-through-phase-g).
 
