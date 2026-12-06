@@ -64,8 +64,11 @@ def retire_execution(config, execution_id, adapter):
         if not route or route["kind"] not in {"orm", "redis"}:
             return None
         outcome = data.get("outcome")
+        ttl = identity.coordination.get("terminal_result_ttl")
+        if not outcome and (type(ttl) is not int or ttl <= 0):
+            return "Retained result visibility lifetime is invalid."
         deadline = parse_datetime(outcome["expires_at"]) if outcome else (
-            row.closed_at + timedelta(seconds=identity.coordination["terminal_result_ttl"])
+            row.closed_at + timedelta(seconds=ttl)
             if row.closed_at else None
         )
         if deadline is None:
@@ -118,12 +121,12 @@ def retire_execution(config, execution_id, adapter):
         elif data.get("covered_effects") == "committed" or data.get("closure_reason") == "unresolved":
             return "Canonical outcome is missing."
         if route["kind"] == "orm":
-            for payload in orm_queue(route).values_list("payload", flat=True).iterator():
+            for receipt, payload in orm_queue(route).values_list("pk", "payload").iterator():
                 try:
                     if package_matches(payload, identity):
                         return "A matching ORM broker receipt remains."
                 except BadSignature:
-                    continue
+                    return f"ORM receipt {receipt} has an unverifiable signature."
         status = "success" if data.get("covered_effects") == "committed" else "failed"
         unknown = bool(ids and status == "failed" and not identity.execution.locator.get("supports_rollback_evidence"))
         if not outcome and data.get("external_cleanup_pending") is not False:
