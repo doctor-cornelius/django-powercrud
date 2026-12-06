@@ -486,7 +486,21 @@ class OperationMixin:
 
                     updates_to_apply.append(obj_changes)
 
-                if guard is not None:
+                batch_protected = False
+                if guard is not None and protected and updates_to_apply:
+                    changes = updates_to_apply[0]["changes"]
+                    many_to_many = {field: change["m2m_values"] or () for field, change in changes.items()
+                                    if change["info"].get("is_m2m")}
+                    has_foreign_keys = any(
+                        change["info"].get("is_relation") and not change["info"].get("is_m2m")
+                        for change in changes.values()
+                    )
+                    if many_to_many and not has_foreign_keys:
+                        batch_protected = guard.protect_many_to_many_batch(
+                            queryset.model, [update["object"] for update in updates_to_apply], many_to_many,
+                            checkpoint=check_write_checkpoint,
+                        )
+                if guard is not None and not batch_protected:
                     for update in updates_to_apply:
                         obj = update["object"]
                         foreign_keys = {}

@@ -93,6 +93,53 @@ class RelationshipGuard:
                 values = values.using(self.alias)
             self.lock(target.remote_field.model, old | {getattr(value, "pk", value) for value in values})
 
+    def protect_many_to_many_batch(self, model, instances, changes, *, checkpoint):
+        """Protect shared forward M2M changes after the caller has locked all source rows."""
+        fields = [model._meta.get_field(name) for name in changes]
+        if any(not isinstance(field, models.ManyToManyField) or field.model is not model for field in fields):
+            return False
+        relations = []
+        for field in fields:
+            through = field.remote_field.through
+            source = through._meta.get_field(field.m2m_field_name())
+            target = through._meta.get_field(field.m2m_reverse_field_name())
+            if not source.target_field.primary_key or not target.target_field.primary_key:
+                return False
+            relations.append((field, through, source, target))
+
+        for instance in instances:
+            self.check_route(model, instance=instance)
+        source_ids = sorted({instance.pk for instance in instances})
+        targets = defaultdict(set)
+        batch_size = 500
+        for field, through, source, target in relations:
+            for instance in instances:
+                self.check_route(through, instance=instance)
+            if source not in self.fields and target not in self.fields:
+                continue
+
+            target_model = target.remote_field.model
+            values = changes[field.name]
+            if isinstance(values, models.QuerySet):
+                values = values.using(self.alias)
+            targets[target_model].update(getattr(value, "pk", value) for value in values)
+            for offset in range(0, len(source_ids), batch_size):
+                checkpoint()
+                targets[target_model].update(through._base_manager.using(self.alias).filter(
+                    **{f"{source.attname}__in": source_ids[offset:offset + batch_size]},
+                ).values_list(target.attname, flat=True))
+
+        for target, ids in sorted(targets.items(), key=lambda item: item[0]._meta.label_lower):
+            label = target._meta.label_lower
+            ids = sorted(
+                {target._meta.pk.to_python(pk) for pk in ids if pk is not None},
+                key=lambda pk: resource_key(self.prefix, label, pk),
+            )
+            for offset in range(0, len(ids), batch_size):
+                checkpoint()
+                self.lock(target, ids[offset:offset + batch_size])
+        return True
+
     def delete(self, model, ids):
         """Discover and lock the declared graph, then execute one verified collector."""
         self.lock(model, ids)
