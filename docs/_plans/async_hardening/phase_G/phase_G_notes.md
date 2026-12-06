@@ -176,6 +176,8 @@ G3.3 acceptance must cover interruption, unresolved closure, late settlement and
 
 The reviewer recommends switching the dev sample to database-backed coordination at the start of G3.3, with the coordinator app installed, `default` using explicit Read Committed, its migrations applied and the q2 schedule configured once available. The recommendation involves no setting toggle and is a sample configuration follow-up, independent of G3.2 acceptance.
 
+The follow-up implementation is `03959b93`. The PostgreSQL focused run passed 36 tests. The full regression run (`./runproj exec 'TASK_COORDINATOR_TEST_POSTGRES=1 ./runtests --pytest --suite all'`) passed 243 coordinator, 1,243 main PowerCRUD, 5 minimal-settings and 32 Bootstrap tests. A separate PostgreSQL connection held a business row against the guarded worker's 200 ms lock timeout. The worker kept its usable connection, recorded the attempt end and retained the ORM receipt. q2's monitor opened retry. The late-settlement cases checked the unresolved audit reason, original commit-based visibility deadline, canonical outcomes and durable obligations, while the earlier admitted-outcome case preserved its result after a failed release and elapsed recovery deadline.
+
 #### Agreed retirement policy
 
 Task keys are single-use within their coordinator namespace. After public result expiry, compact an eligible execution to a permanent marker containing the scoped task key, immutable execution ID and basic terminal status. Reserve the same key atomically through retirement. Retain full identity for brokers whose retirement checks have no supporting evidence.
