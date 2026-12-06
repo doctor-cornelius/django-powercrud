@@ -170,6 +170,8 @@ Implementation `ef5bdba9` adds nullable attempt recovery timestamps in migration
 
 #### G3.2 — External review follow-up
 
+The independent re-review of `61c028dc..3139fb43` cleared B1 and D1 on 7 December 2026. G3.2 is closed. The reviewer passed all 36 database execution tests on PostgreSQL 16 at Read Committed and confirmed that the real lock-timeout probe now ends promptly. The re-review verified late outcome admission after automatic closure, preserved operator-closure rules and exact-owner release. Keep the compatibility fallback for development rows closed before automatic closure was explicitly tagged.
+
 The reviewer ran 33 database execution tests on local PostgreSQL 16 at Read Committed and identified the clean-rollback `OperationalError` regression. The agreed follow-up distinguishes an error at guarded commit from an ordinary database error in the guarded body. Michael confirmed on 7 December 2026 that unresolved closure bars claims and retries while allowing matching proven outcomes and their obligations. The earlier no-outcome assertion after late settlement was superseded by that decision.
 
 G3.3 acceptance must cover interruption, unresolved closure, late settlement and subsequent obligation recovery. Prove that a late confirmed commit resumes publication, at most one callback and cleanup, and that a late rollback resumes cleanup without invoking a callback.
