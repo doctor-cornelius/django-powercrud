@@ -93,6 +93,44 @@ class RelationshipGuard:
                 values = values.using(self.alias)
             self.lock(target.remote_field.model, old | {getattr(value, "pk", value) for value in values})
 
+    def protect_foreign_keys_batch(self, model, instances, changes, *, checkpoint):
+        """Protect declared FK changes after the caller has locked all source resources."""
+        fields = [model._meta.get_field(name) for name in changes]
+        if any(field not in self.fields or field.model is not model for field in fields):
+            return False
+        for instance in instances:
+            self.check_route(model, instance=instance)
+
+        source_ids = sorted({instance.pk for instance in instances})
+        batches = [source_ids[offset:offset + 500] for offset in range(0, len(source_ids), 500)]
+        source_rows = model._base_manager.using(self.alias)
+        columns = [field.attname for field in fields]
+        snapshots = {}
+        targets = defaultdict(set)
+        for field in fields:
+            value = changes[field.name]
+            targets[field.remote_field.model].add(getattr(value, "pk", value))
+        for ids in batches:
+            checkpoint()
+            rows = list(source_rows.filter(pk__in=ids).values_list("pk", *columns))
+            if len(rows) != len(ids):
+                raise ResourceContention("A record disappeared before its relationships could be protected.")
+            for pk, *values in rows:
+                snapshots[pk] = tuple(values)
+                for field, value in zip(fields, values):
+                    targets[field.remote_field.model].add(value)
+
+        self._protect_target_batches(targets, checkpoint)
+
+        for ids in batches:
+            checkpoint()
+            rows = self.rows(source_rows.filter(pk__in=ids).only("pk", *columns))
+            if len(rows) != len(ids) or any(
+                tuple(getattr(row, column) for column in columns) != snapshots[row.pk] for row in rows
+            ):
+                raise ResourceContention("A relationship changed before it could be protected.")
+        return True
+
     def protect_many_to_many_batch(self, model, instances, changes, *, checkpoint):
         """Protect shared forward M2M changes after the caller has locked all source rows."""
         fields = [model._meta.get_field(name) for name in changes]
@@ -129,6 +167,12 @@ class RelationshipGuard:
                     **{f"{source.attname}__in": source_ids[offset:offset + batch_size]},
                 ).values_list(target.attname, flat=True))
 
+        self._protect_target_batches(targets, checkpoint)
+        return True
+
+    def _protect_target_batches(self, targets, checkpoint):
+        """Lock each distinct target in a bounded, deterministic order."""
+        batch_size = 500
         for target, ids in sorted(targets.items(), key=lambda item: item[0]._meta.label_lower):
             label = target._meta.label_lower
             ids = sorted(
@@ -138,7 +182,6 @@ class RelationshipGuard:
             for offset in range(0, len(ids), batch_size):
                 checkpoint()
                 self.lock(target, ids[offset:offset + batch_size])
-        return True
 
     def delete(self, model, ids):
         """Discover and lock the declared graph, then execute one verified collector."""
