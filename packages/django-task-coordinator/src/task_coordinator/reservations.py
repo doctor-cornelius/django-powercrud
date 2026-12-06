@@ -45,8 +45,12 @@ class Reservations:
 
     def resources(self, task):
         """Return the resource keys retained for one reservation."""
-        job = self.store.get(self._task_key(task))
+        job = self.read(task)
         return job["resources"].keys() if job and job["state"] != "closed" else ()
+
+    def read(self, task):
+        """Read a reservation without running reconciliation or changing admission."""
+        return self.store.get(self._task_key(task))
 
     def _membership(self, task, owner, add):
         """Change only the membership associated with this reservation."""

@@ -21,7 +21,7 @@ from django.core.exceptions import AppRegistryNotReady
 from .exceptions import AsyncConfigurationError, SubmissionRejected, SubmissionUncertain
 
 from .types import BusinessOutcome, Completion, ExecutionRef, ManagerSpec, ResultLookup, TaskCall, TaskIdentity
-from .lifecycle import retry_permitted
+from .lifecycle import retry_permitted, rollback_reason
 
 
 @dataclass
@@ -34,6 +34,12 @@ class _SubmissionBinding:
     identity: TaskIdentity | None = None
     sync_failure: Completion | None = None
     before_delivery: Callable[[TaskIdentity], None] | None = None
+    prepare_delivery: Callable[[TaskIdentity], None] | None = None
+
+    @property
+    def managed(self):
+        """Whether the delivery must pass coordinator admission."""
+        return self.before_delivery is not None or self.prepare_delivery is not None
 
 
 _submission_binding: ContextVar[_SubmissionBinding | None] = ContextVar(
@@ -78,11 +84,24 @@ def _post_execute_monitor(sender, task=None, **kwargs):
             if identity_mapping is None:
                 return
             identity = TaskIdentity.from_mapping(identity_mapping)
+            if identity.coordination.get("database_alias") is not None and worker_kwargs.get("_coordinator_retry_receipt"):
+                from .database_execution import observe_retry
+
+                receipt = worker_kwargs["_coordinator_retry_receipt"]
+                if parsed.get("success") is False and _matches_orm_receipt({**parsed, "ack_id": receipt}, identity):
+                    observe_retry(
+                        identity.coordination["database_alias"], identity.execution.id,
+                        worker_kwargs.get("_coordinator_attempt"), receipt,
+                    )
+                return
             saved = None
             try:
                 model = adapter._load_task_model()
                 candidate = model.objects.filter(id=identity.execution.id, name=identity.task_key).first()
-                if candidate is not None and getattr(candidate, "stopped", None) == parsed.get("stopped"):
+                if (
+                    identity.coordination.get("database_alias") is None
+                    and candidate is not None and getattr(candidate, "stopped", None) == parsed.get("stopped")
+                ):
                     saved = candidate
             except Exception:
                 log.debug("No matching saved q2 result for task %s", identity.task_key, exc_info=True)
@@ -152,7 +171,7 @@ def _prepare_delivery(binding, task, task_kwargs):
         "cluster": cluster,
         "result_cache": result_alias,
         "options": locator_options,
-        "lease_managed": binding.before_delivery is not None,
+        "lease_managed": binding.managed,
         "retry_enabled": options.get("retry_enabled", False),
         "max_attempts": options.get("max_attempts", 0),
         "guarded_alias": binding.call.guarded_alias,
@@ -177,13 +196,22 @@ def _prepare_delivery(binding, task, task_kwargs):
     from .state import put_identity
 
     config = CoordinatorConfig.from_snapshot(identity.coordination)
-    if binding.before_delivery is not None:
+    if binding.managed:
         locator["claim_deadline"] = time.time() + 2 * config.conflict_ttl
-    put_identity(config, identity, require_new=binding.before_delivery is not None)
+    if binding.prepare_delivery is not None:
+        from .database_execution import validate_database_alias
+
+        validate_database_alias(config.database_alias)
+        binding.prepare_delivery(identity)
+    else:
+        if config.database_alias is not None:
+            raise AsyncConfigurationError("Database-backed delivery requires atomic preparation.")
+        put_identity(config, identity, require_new=binding.managed)
     binding.identity = identity
     task["_coordinator_identity"] = identity.to_mapping()
     if binding.before_delivery is not None:
         binding.before_delivery(identity)
+    if binding.managed:
         task["_coordinator_callable"] = task.get("func", binding.call.func)
         task["func"] = _execute_reserved
 
@@ -232,6 +260,10 @@ def _bind_worker(task, *, for_delivery=False):
         from .state import get_cleanup_identity, get_identity, worker_started_key
 
         config = CoordinatorConfig.from_snapshot(identity.coordination)
+        if config.database_alias is not None:
+            from .database_execution import validate_database_alias
+
+            validate_database_alias(config.database_alias)
         read_identity = get_cleanup_identity if for_delivery else get_identity
         if (
             read_identity(config, identity.task_key) != identity
@@ -298,7 +330,7 @@ def _matches_orm_receipt(task, identity):
         return False
     try:
         broker = get_broker()
-        if type(broker) is not ORM or task.get("cluster") != broker.list_key:
+        if type(broker) is not ORM or task.get("cluster") not in (None, broker.list_key):
             return False
         payload = broker.get_connection().filter(pk=receipt, key=broker.list_key).values_list("payload", flat=True).first()
         if payload is None:
@@ -330,6 +362,8 @@ def _execute_reserved(*args, **kwargs):
     try:
         _bind_worker(task, for_delivery=True)
         _, identity, manager, _ = _worker_binding.get()
+        if manager.get_coordination_config().database_alias is not None:
+            return _execute_database_reserved(task, identity, manager, args, kwargs)
         reservations = Reservations(manager)
         locator = identity.execution.locator
         status, attempt = reservations.claim(
@@ -384,6 +418,139 @@ def _execute_reserved(*args, **kwargs):
         lease.close()
 
 
+def _execute_database_reserved(task, identity, manager, args, kwargs):
+    """Run a database-admitted delivery and retain its attempt evidence."""
+    from functools import partial
+    from pydoc import locate
+    from contextlib import contextmanager
+
+    from .context import get_current_task
+    from .database_execution import (
+        DatabaseLeaseReservations, StopRequested, admit_outcome, claim_execution, guarded_attempt,
+        record_attempt_end, recover_expired_attempt, release_fenced_execution,
+    )
+    from .database_resources import ResourceContention, resource_key
+    from .lease import WorkerLease
+    from .models import Attempt, Execution
+    from .state import terminal_snapshot
+
+    locator = identity.execution.locator
+    if locator.get("subject") is not None:
+        manager.validate_guarded_callable(task["_coordinator_callable"], args, kwargs, manager.get_coordination_config().database_alias)
+    func = task["_coordinator_callable"]
+    if not callable(func):
+        func = locate(func)
+    if func is None:
+        raise AsyncConfigurationError("The database task callable could not be loaded.")
+    alias = manager.get_coordination_config().database_alias
+    execution_id = identity.execution.id
+    confirmed_at = time.monotonic()
+    retry_enabled = locator.get("retry_enabled") and not task.get("sync")
+    max_attempts = locator.get("max_attempts", 0) if retry_enabled else 1
+    attempt = claim_execution(alias, execution_id, ttl=manager.conflict_ttl, max_attempts=max_attempts)
+    if attempt is None:
+        execution = Execution.objects.using(alias).filter(pk=execution_id, state="closed").first()
+        if execution is not None and execution.evidence.get("released"):
+            ended = Attempt.objects.using(alias).filter(
+                pk=execution.current_attempt, execution_id=execution_id, ended_at__isnull=False,
+            ).exists()
+            if (execution.claim_count == 0 or ended) and _matches_orm_receipt(task, identity):
+                task["_coordinator_ack_suppressed"] = True
+        return _SUPPRESSED
+    factory = partial(DatabaseLeaseReservations, alias, execution_id, manager.conflict_ttl)
+    lease = WorkerLease(manager, identity.task_key, attempt.pk, confirmed_at, reservation_factory=factory)
+    context = get_current_task()
+    context.lease = lease
+    failure = None
+    result = None
+    @contextmanager
+    def write():
+        """Expose descendant protection only during the attempt transaction."""
+        with guarded_attempt(alias, execution_id, attempt.pk) as protect:
+            def protect_models(label, ids):
+                """Use the same resource keys as preparation and ordinary writes."""
+                from django.db import router
+
+                model = apps.get_model(label)
+                if router.db_for_write(model) != alias:
+                    raise AsyncConfigurationError("Protected descendants must use the coordinator alias.")
+                protect(resource_key(manager.conflict_model_prefix, label, pk) for pk in ids)
+
+            context.protect_resources = protect_models
+            try:
+                yield
+                lease.check()
+            finally:
+                context.protect_resources = None
+
+    try:
+        if locator.get("subject") is not None:
+            context.database_write = write
+            result = func(*args, **kwargs)
+        else:
+            with write():
+                result = func(*args, **kwargs)
+                if isinstance(result, BusinessOutcome) and result.status in {"failed", "partial"}:
+                    raise RuntimeError(result.message or "The guarded callable reported an unsuccessful result.")
+    except Exception as exc:
+        failure = exc
+    finally:
+        context.protect_resources = None
+        context.database_write = None
+        context.lease = None
+        lease.close()
+    unsuccessful = isinstance(result, BusinessOutcome) and result.status in {"failed", "partial"}
+    receipt = task.get("ack_id") if _matches_orm_receipt(task, identity) else None
+    retry_failure = None
+    if (
+        retry_enabled and (failure is not None or unsuccessful)
+        and not isinstance(failure, (ResourceContention, AsyncConfigurationError))
+        and (not max_attempts or Execution.objects.using(alias).get(pk=execution_id).claim_count < max_attempts)
+        and receipt is not None
+    ):
+        retry_failure = {"message": str(failure or result.message)}
+    if not record_attempt_end(
+        alias, execution_id, attempt.pk,
+        stop_rollback=isinstance(failure, StopRequested), receipt=receipt, retry_failure=retry_failure,
+        retry_ttl=manager.conflict_ttl,
+    ):
+        return _SUPPRESSED
+    effects = recover_expired_attempt(alias, execution_id, attempt.pk)
+    if effects is None:
+        return _SUPPRESSED
+    if retry_failure and effects == "rolled_back":
+        execution = Execution.objects.using(alias).get(pk=execution_id)
+        if (
+            (not max_attempts or execution.claim_count < max_attempts)
+            and execution.state == "ended"
+            and Attempt.objects.using(alias).filter(pk=attempt.pk, stopped_at__isnull=True).exists()
+        ):
+            task["_database_retry_candidate"] = attempt.pk
+            return BusinessOutcome(status="failed", message=retry_failure["message"])
+    if effects == "committed" and (failure is not None or unsuccessful):
+        result = BusinessOutcome(status="success", message="Application changes committed.", value={"reporting_error": str(failure or result.message)})
+    elif failure is not None and not unsuccessful:
+        result = BusinessOutcome(status="failed", message=str(failure))
+    reason = "confirmed_commit" if effects == "committed" else rollback_reason(locator)
+    if reason == "covered_rollback" and isinstance(result, BusinessOutcome):
+        scope = "The guarded database writes rolled back. Wider effects are unknown."
+        result = replace(result, message=f"{result.message} {scope}" if result.message else scope)
+    completion = Completion(
+        task_key=identity.task_key, execution=identity.execution, attempt=attempt.pk,
+        success=effects == "committed", result=result, finality=True,
+        finality_reason=reason,
+    )
+    record = terminal_snapshot(manager.get_coordination_config(), identity, completion)
+    for key in ("finished_at", "expires_at"):
+        record[key] = record[key].isoformat()
+    admitted = admit_outcome(alias, execution_id, attempt.pk, record)
+    if not release_fenced_execution(alias, execution_id, attempt.pk) or not admitted:
+        return _SUPPRESSED
+    task["ack_failure"] = True
+    task["_database_attempt_finished"] = attempt.pk
+    return result
+
+
 def _suppress_worker_result(task):
     """Let q2 discard the delivery without changing the live attempt's receipt."""
     if not task.pop("_coordinator_ack_suppressed", False):
@@ -411,6 +578,26 @@ def _post_execute_in_worker(sender, task=None, func=None, **kwargs):
                 task["func"] = task.pop("_coordinator_callable")
             if task.get("result") is _SUPPRESSED:
                 _suppress_worker_result(task)
+                return
+            retry_candidate = task.pop("_database_retry_candidate", None)
+            if retry_candidate is not None:
+                task["success"] = False
+                task["kwargs"] = {
+                    **task["kwargs"],
+                    "_coordinator_identity": identity.to_mapping(),
+                    "_coordinator_attempt": retry_candidate,
+                    "_coordinator_retry_receipt": task.get("ack_id"),
+                }
+                task.pop("hook", None)
+                return
+            database_attempt = task.pop("_database_attempt_finished", None)
+            if database_attempt is not None:
+                task["kwargs"] = {
+                    **task["kwargs"],
+                    "_coordinator_identity": identity.to_mapping(),
+                    "_coordinator_attempt": database_attempt,
+                    "_coordinator_final_failure": True,
+                }
                 return
             from .context import get_current_task
 
@@ -813,8 +1000,11 @@ class Q2Adapter:
         *,
         options: dict[str, Any] | None = None,
         before_delivery: Callable[[TaskIdentity], None] | None = None,
+        prepare_delivery: Callable[[TaskIdentity], None] | None = None,
     ) -> ExecutionRef:
         """Submit the original callable and arguments directly to q2."""
+        if prepare_delivery is not None and (call.manager is None or before_delivery is not None):
+            raise AsyncConfigurationError("Atomic delivery preparation requires one managed preparation callback.")
         async_task_kwargs, _, effective_options = self._prepared_submission(call, options)
 
         binding_token = None
@@ -822,7 +1012,7 @@ class Q2Adapter:
         if call.manager is not None:
             cluster = self._effective_cluster_settings()
             retry_requested = effective_options.get("ack_failure", cluster.get("ack_failures", False)) is False
-            if before_delivery is not None and retry_requested and not (
+            if (before_delivery is not None or prepare_delivery is not None) and retry_requested and not (
                 call.safe_replay or call.supports_rollback_evidence or effective_options.get("sync")
             ):
                 log.warning(
@@ -865,6 +1055,7 @@ class Q2Adapter:
                     "max_attempts": cluster.get("max_attempts", 0),
                 },
                 before_delivery=before_delivery,
+                prepare_delivery=prepare_delivery,
             )
             binding_token = _submission_binding.set(binding)
         try:
@@ -1145,6 +1336,37 @@ class Q2Adapter:
             manager_config = None
         return kwargs.get("manager_class"), manager_config
 
+    def _dispatch_database_completion(self, manager, identity, attempt, completion, raw_task):
+        """Publish admitted evidence and dispatch each independent obligation."""
+        from .database_execution import update_outcome_obligation
+
+        alias = manager.get_coordination_config().database_alias
+        execution = identity.execution.id
+
+        def update(key, expected, value):
+            """Advance the obligation for the matching admitted attempt."""
+            return update_outcome_obligation(alias, execution, attempt, key, expected=expected, value=value)
+
+        try:
+            update("publication_pending", True, False)
+        except Exception:
+            log.exception("Could not publish database task %s", identity.task_key)
+        try:
+            if update("callback_claimed", None, True):
+                if manager.completion_style == "core":
+                    manager.complete(replace_completion(completion, attempt=attempt, finality=True))
+                else:
+                    manager.handle_task_completion(raw_task, identity.task_key)
+        finally:
+            if update("external_cleanup_pending", True, "running"):
+                try:
+                    manager.cleanup_dashboard_data(identity.task_key)
+                    manager._emit_lifecycle(event="cleanup", task_name=identity.task_key, status=manager.get_task_status_nowait(identity.task_key))
+                except Exception:
+                    update("external_cleanup_pending", "running", True)
+                    raise
+                update("external_cleanup_pending", "running", False)
+
     def dispatch_completion(
         self,
         raw_task: object,
@@ -1179,6 +1401,9 @@ class Q2Adapter:
                 identity.manager, coordination_config=config, executor=self, legacy=False,
                 prepare_config=lambda manager_cls, value: manager_cls.prepare_manager_config(value),
             )
+            if config.database_alias is not None:
+                self._dispatch_database_completion(manager, identity, attempt, completion, raw_task)
+                return
             reservations = Reservations(manager)
             if reservations.is_closed(task_key, identity.execution.id):
                 return

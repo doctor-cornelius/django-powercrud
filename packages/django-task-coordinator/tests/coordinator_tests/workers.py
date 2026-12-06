@@ -119,7 +119,7 @@ def tracked_progress_worker(directory, **kwargs):
     return "Coordinator job finished"
 
 
-def run_q2_receipt_worker(package, receipt, result, cache_directory, advance_clock=False, *, database_name=None):
+def run_q2_receipt_worker(package, receipt, result, cache_directory, advance_clock=False, *, database_name=None, coordinator_alias=None):
     """Process one real broker delivery with q2's asynchronous worker."""
     import os
     from contextlib import nullcontext
@@ -135,6 +135,10 @@ def run_q2_receipt_worker(package, receipt, result, cache_directory, advance_clo
         from django.conf import settings
 
         settings.DATABASES["default"]["NAME"] = database_name
+    if coordinator_alias is not None:
+        from django.conf import settings
+
+        settings.TASK_COORDINATOR_DATABASE_ALIAS = coordinator_alias
     django.setup()
     from django_q.signing import SignedPackage
     from django_q.worker import worker

@@ -15,6 +15,405 @@ import pytest
 from django.db import connection
 
 
+@pytest.mark.django_db(transaction=True, databases=["default", "g2_read"])
+@pytest.mark.parametrize("boundary", [
+    "commit", "rollback", "savepoint", "uncertain", "rejected", "prepare_refusal",
+    "prepare_commit_error", "replica", "foreign", "root_mismatch", "dependent_mismatch",
+])
+def test_database_bulk_post_defers_real_delivery(settings, monkeypatch, client, boundary, record_property):
+    """Bind the routed bulk POST and poll to the committed pending submission."""
+    from django.db import connections, router, transaction
+    from django.db.backends.postgresql.psycopg_any import IsolationLevel
+    from django.contrib.auth import get_user_model
+    from django.middleware.csrf import get_token
+    from django.test import Client, RequestFactory
+    from django.urls import reverse
+    from django_q.brokers import get_broker
+    from django_q.signing import SignedPackage
+    from django_q.signals import post_execute_in_worker, pre_execute
+    from powercrud.async_manager import AsyncManager
+    from sample.models import Author, Genre
+    from sample.views import AuthorCRUDView
+    from task_coordinator.config import CoordinatorConfig
+    from task_coordinator.exceptions import SubmissionRejected
+    from task_coordinator.models import CoordinationLock, Execution, PendingAccess, Resource
+
+    if connection.vendor != "postgresql":
+        pytest.skip("Database coordination requires PostgreSQL")
+    record_property("postgresql_version", connection.pg_version)
+    record_property("database_driver", f"{connection.Database.__name__} {connection.Database.__version__}")
+    settings.TASK_COORDINATOR_DATABASE_ALIAS = "default"
+    monkeypatch.setitem(connection.settings_dict, "OPTIONS", {"isolation_level": IsolationLevel.READ_COMMITTED})
+    CoordinationLock.objects.get_or_create(pk=1)
+    config = CoordinatorConfig(enabled=True, key_namespace="deferred-post", database_alias="default")
+    manager = AsyncManager(coordination_config=config)
+    monkeypatch.setattr(AuthorCRUDView, "get_async_manager", lambda self: manager)
+    from powercrud import async_progress
+    from powercrud import urls
+
+    pattern = next(pattern for pattern in urls.urlpatterns if pattern.name == "async_progress")
+    monkeypatch.setattr(pattern, "callback", async_progress.progress_view(manager_factory=lambda: manager))
+    client.post(reverse("sample:demo-login", args=["manager"]))
+    authors = [Author.objects.create(name=f"Deferred author {index}") for index in range(2)]
+    genre = Genre.objects.create(name="Deferred genre")
+    if boundary in {"replica", "foreign"}:
+        original_read = router.db_for_read
+        monkeypatch.setattr(router, "db_for_read", lambda model, **hints: (
+            "g2_read" if model is Author else original_read(model, **hints)
+        ))
+    if boundary == "replica":
+        get_bulk_field_info = AuthorCRUDView._get_bulk_field_info
+        routed_reads = []
+
+        def read_fields(self, *args, **kwargs):
+            """Exercise a real routed application read during request handling."""
+            queryset = Author.objects.filter(pk=authors[0].pk)
+            assert queryset.db == "g2_read" and queryset.exists(), "Application data must be readable through the read alias"
+            routed_reads.append(queryset.db)
+            return get_bulk_field_info(self, *args, **kwargs)
+
+        monkeypatch.setattr(AuthorCRUDView, "_get_bulk_field_info", read_fields)
+    if boundary == "root_mismatch":
+        original_write = router.db_for_write
+        monkeypatch.setattr(router, "db_for_write", lambda model, **hints: (
+            "g2_read" if model is Author else original_write(model, **hints)
+        ))
+    broker = get_broker()
+    queue = broker.get_connection().filter(key=broker.list_key)
+    initial_count = queue.count()
+    if boundary == "commit":
+        on_commit = transaction.on_commit
+        outsider = get_user_model().objects.create_user(username="pending-outsider")
+        pending_polls = []
+
+        def register(callback, using=None, robust=False):
+            """Observe the committed pending row from a second connection before promotion."""
+            def run():
+                """Poll the real endpoint before allowing the real callback to submit."""
+                def poll():
+                    """Read pending access with two identities on an independent connection."""
+                    try:
+                        owner_client = Client()
+                        owner_client.cookies = client.cookies.copy()
+                        outsider_client = Client()
+                        outsider_client.force_login(outsider)
+                        key = PendingAccess.objects.get(namespace=config.key_namespace).task_key
+                        url = reverse("powercrud:async_progress")
+                        pending_polls.append((owner_client.get(url, {"task_name": key}), outsider_client.get(url, {"task_name": key})))
+                    finally:
+                        connections.close_all()
+
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pool.submit(poll).result(timeout=10)
+                observe = manager.get_task_observation
+
+                def promote_during_observation(*args, **kwargs):
+                    """Promote after the GET has checked pending access."""
+                    monkeypatch.setattr(manager, "get_task_observation", observe)
+                    callback()
+                    return observe(*args, **kwargs)
+
+                pending = PendingAccess.objects.get(namespace=config.key_namespace)
+                monkeypatch.setattr(manager, "get_task_observation", promote_during_observation)
+                promoted = client.get(reverse("powercrud:async_progress"), {"task_name": pending.task_key})
+                assert promoted.status_code == 200 and "stop_target" in promoted.json(), "A GET crossing promotion must reauthorize the execution"
+
+            on_commit(run, using=using, robust=robust)
+
+        monkeypatch.setattr(transaction, "on_commit", register)
+
+    if boundary in {"uncertain", "rejected"}:
+        enqueue = type(broker).enqueue
+
+        def fail_enqueue(self, payload):
+            """Inject a known refusal or lose the response after insertion."""
+            if boundary == "rejected":
+                raise SubmissionRejected("deferred", "Broker refused before insertion.")
+            enqueue(self, payload)
+            raise OSError("Broker response lost after insertion.")
+
+        monkeypatch.setattr(type(broker), "enqueue", fail_enqueue)
+    if boundary in {"prepare_refusal", "prepare_commit_error"}:
+        from task_coordinator import database_execution
+
+        prepare = database_execution.prepare_execution
+
+        def fail_prepare(*args, **kwargs):
+            """Fail before preparation or after commit but before the adapter sees it."""
+            if boundary == "prepare_commit_error":
+                prepare(*args, **kwargs)
+            raise OSError("Preparation did not return normally.")
+
+        monkeypatch.setattr(database_execution, "prepare_execution", fail_prepare)
+
+    with transaction.atomic(using="g2_read" if boundary == "foreign" else "default"):
+        with transaction.atomic():
+            response = client.post(
+                reverse("sample:author-bulk-edit"),
+                {"bulk_submit": "1", "selected_ids[]": [author.pk for author in authors],
+                 "fields_to_update": ["genres"], "genres_action": "add", "genres": [genre.pk]},
+                HTTP_HX_REQUEST="true",
+            )
+            pending = PendingAccess.objects.filter(namespace=config.key_namespace).first()
+            if boundary in {"foreign", "root_mismatch"}:
+                assert pending is None, "An incompatible transaction or root route must refuse deferral"
+                assert not Execution.objects.filter(namespace=config.key_namespace).exists(), "Refusal must precede reservation"
+                assert queue.count() == initial_count, "Refusal must precede enqueue"
+                return
+            assert pending is not None, f"The actual POST must persist pending access: {response.content!r}"
+            assert queue.count() == initial_count, "A deferred request must not enqueue before commit"
+            key = pending.task_key
+            poll = client.get(reverse("powercrud:async_progress"), {"task_name": key})
+            assert poll.status_code == 200 and "stop_target" not in poll.json(), "Pending access must exclude Stop"
+            if boundary == "savepoint":
+                transaction.set_rollback(True)
+        if boundary == "rollback":
+            transaction.set_rollback(True)
+    execution = Execution.objects.filter(namespace=config.key_namespace, task_key=key).first()
+    if boundary == "prepare_refusal":
+        pending.refresh_from_db()
+        assert pending.submission_issue == "rejected", "A pre-preparation refusal must stay on the pending row"
+        assert execution is None and queue.count() == initial_count, "A refusal before preparation must never reach the broker"
+        poll = client.get(reverse("powercrud:async_progress"), {"task_name": key})
+        assert poll.status_code == 286 and poll.json()["reason"] == "submission_rejected", "The owner must see the durable refusal"
+        return
+    assert not PendingAccess.objects.filter(pk=pending.pk).exists(), "Commit or rollback must remove this pending row"
+    if boundary in {"commit", "uncertain", "replica", "dependent_mismatch"}:
+        assert execution is not None, "Commit must promote the submission"
+        deliveries = [SignedPackage.loads(payload) for payload in queue.values_list("payload", flat=True)]
+        assert sum(delivery["id"] == execution.pk for delivery in deliveries) == 1, "Commit must enqueue exactly once"
+        assert Resource.objects.filter(execution_id=execution.pk, generation=execution.evidence["resource_generation"]).count() == 2, "Both authors must be reserved"
+        if boundary == "uncertain":
+            poll = client.get(reverse("powercrud:async_progress"), {"task_name": key})
+            assert poll.status_code == 200 and poll.json()["reason"] == "submission_uncertain", "Lost acknowledgement must stay pollable"
+            delivery = next(delivery for delivery in deliveries if delivery["id"] == execution.pk)
+            worker = delivery["func"]
+            pre_execute.send(sender=None, task=delivery, func=worker)
+            result = worker(*delivery["args"], **delivery["kwargs"])
+            delivery.update(result=result, success=True)
+            post_execute_in_worker.send(sender=None, task=delivery, func=worker)
+            execution.refresh_from_db()
+            assert execution.claim_count == 1, "The actual uncertain delivery must admit its first attempt"
+        if boundary == "dependent_mismatch":
+            from task_coordinator.models import AttemptGate
+
+            original_write = router.db_for_write
+            through = Author.genres.through
+
+            def route_through(model, **hints):
+                """Route the second author's through write to an incompatible alias."""
+                if model is through and getattr(hints.get("instance"), "pk", None) == authors[1].pk:
+                    return "g2_read"
+                return original_write(model, **hints)
+
+            monkeypatch.setattr(router, "db_for_write", route_through)
+            delivery = next(delivery for delivery in deliveries if delivery["id"] == execution.pk)
+            worker = delivery["func"]
+            pre_execute.send(sender=None, task=delivery, func=worker)
+            result = worker(*delivery["args"], **delivery["kwargs"])
+            delivery.update(result=result, success=True)
+            post_execute_in_worker.send(sender=None, task=delivery, func=worker)
+            execution.refresh_from_db()
+            assert result.status == "failed", "An incompatible through route must fail the bulk write"
+            assert not through.objects.filter(author_id__in=[author.pk for author in authors]).exists(), "No earlier through changes may survive"
+            assert AttemptGate.objects.get(pk=execution.current_attempt).committed_at is None, "The failed write must leave no commit marker"
+        if boundary == "replica":
+            assert routed_reads and set(routed_reads) == {"g2_read"}, "Request handling must complete an actual read on the read alias"
+        if boundary == "commit":
+            [(owner_poll, outsider_poll)] = pending_polls
+            assert owner_poll.status_code == 200 and "stop_target" not in owner_poll.json(), "An independent owner must see pending access"
+            assert outsider_poll.status_code == 404, "An independent outsider must receive no pending status"
+            url = reverse("powercrud:async_progress")
+            poll = client.get(url, {"task_name": key})
+            assert poll.json()["stop_target"] == {"execution": execution.pk, "attempt": None}, "The owner must see the queued target"
+            delegate = Client(enforce_csrf_checks=True)
+            delegate.force_login(get_user_model().objects.create_user(username="deferred-delegate"))
+            assert delegate.get(url, {"task_name": key}).status_code == 404, "An ungranted user must receive no progress"
+            payload = {"task_name": key, "action": "request_stop", "execution": execution.pk, "attempt": ""}
+            monkeypatch.setattr(manager, "grant_async_task_access", lambda request, identity, action: action == "view_progress")
+            assert delegate.get(url, {"task_name": key}).status_code == 200, "A progress delegate must be able to poll"
+            assert delegate.post(url, payload).status_code == 403, "Stop must enforce CSRF"
+            csrf_request = RequestFactory().get(url)
+            payload["csrfmiddlewaretoken"] = get_token(csrf_request)
+            delegate.cookies["csrftoken"] = csrf_request.META["CSRF_COOKIE"]
+            assert delegate.post(url, payload).status_code == 404, "Progress delegation must confer no Stop grant"
+            monkeypatch.setattr(manager, "grant_async_task_access", lambda request, identity, action: action == "request_stop")
+            for target in ({"execution": "stale"}, {"attempt": "stale"}):
+                assert delegate.post(url, {**payload, **target}).json()["stop_disposition"] == "stale", "A stale target must never cancel the execution"
+            response = delegate.post(url, payload)
+            assert response.json() == {"stop_disposition": "accepted", "lifecycle_status": "cancelled"}, "Stop-only delegation must expose only disposition and status"
+    elif boundary in {"rejected", "prepare_commit_error"}:
+        assert execution is not None and execution.claim_count == 0, "Refusal must retain the prepared zero-claim execution"
+        assert queue.count() == initial_count, "Definite refusal must leave no delivery"
+        assert not Resource.objects.filter(execution_id=execution.pk).exists(), "Refusal must release the exact reservation"
+        poll = client.get(reverse("powercrud:async_progress"), {"task_name": key})
+        assert poll.status_code == 286 and poll.json()["reason"] == "submission_rejected", "Definite refusal must be terminal"
+    else:
+        assert execution is None and queue.count() == initial_count, "Rollback must discard admission and delivery"
+
+
+@pytest.mark.django_db(transaction=True, databases=["default", "g2_read"])
+def test_database_coordinator_bypasses_read_router(settings, monkeypatch):
+    """Fail when any coordinator read falls through to the application read router."""
+    from datetime import timedelta
+    from django.db import connections, router
+    from django.db.backends.postgresql.psycopg_any import IsolationLevel
+    from django.test.utils import CaptureQueriesContext
+    from django.utils import timezone
+    from powercrud.async_manager import AsyncManager
+    from sample.models import Genre
+    from task_coordinator import models
+    from task_coordinator.database_execution import (
+        StopRequested, claim_execution, guarded_attempt, prepare_execution, record_attempt_end,
+        recover_expired_attempt, release_fenced_execution, request_stop, validate_database_alias,
+    )
+    from task_coordinator.types import ExecutionRef, TaskIdentity
+
+    if connection.vendor != "postgresql":
+        pytest.skip("Database coordination requires PostgreSQL")
+    settings.TASK_COORDINATOR_DATABASE_ALIAS = "default"
+    monkeypatch.setitem(connection.settings_dict, "OPTIONS", {"isolation_level": IsolationLevel.READ_COMMITTED})
+    models.CoordinationLock.objects.using("default").get_or_create(pk=1)
+    manager = AsyncManager()
+    config = manager.get_coordination_config()
+    mirror = connections["g2_read"]
+    monkeypatch.setattr(router, "db_for_read", lambda model, **hints: "g2_read")
+    deadline = timezone.now() + timedelta(minutes=2)
+    tables = {model._meta.db_table.lower() for model in (
+        models.Execution, models.Resource, models.Attempt, models.AttemptGate,
+        models.PendingAccess, models.CoordinationLock,
+    )}
+    with CaptureQueriesContext(mirror) as queries:
+        list(Genre.objects.values_list("pk", flat=True))
+        validate_database_alias("default")
+        for stopped in (True, False):
+            key = f"read-route-{stopped}"
+            identity = TaskIdentity(key, manager.get_manager_spec(), config.to_snapshot(), ExecutionRef(id=key))
+            prepare_execution(
+                "default", namespace=config.key_namespace, identity=identity, keys={key},
+                queue_deadline=deadline, envelope_deadline=deadline,
+            )
+            assert manager.get_task_identity(key) == identity, "The normal identity reader must see the prepared execution"
+            attempt = claim_execution("default", key, ttl=60, max_attempts=1)
+            assert attempt is not None, "Claim must succeed on the coordinator writer"
+            if stopped:
+                assert request_stop("default", key, attempt.pk) == "accepted", "Stop must update the current attempt"
+                with pytest.raises(StopRequested), guarded_attempt("default", key, attempt.pk):
+                    pytest.fail("The guarded checkpoint must observe Stop")
+            else:
+                with guarded_attempt("default", key, attempt.pk):
+                    pass
+            assert record_attempt_end("default", key, attempt.pk, stop_rollback=stopped), "Attempt end must be retained"
+            expected = "rolled_back" if stopped else "committed"
+            assert recover_expired_attempt("default", key, attempt.pk) == expected, "Recovery must see writer evidence"
+            assert release_fenced_execution("default", key, attempt.pk), "The exact reservation must be released"
+    sql = [query["sql"].lower() for query in queries]
+    assert any(Genre._meta.db_table in statement for statement in sql), "The read router must send actual application reads to the mirror"
+    unexpected = [statement for statement in sql if any(table in statement for table in tables)]
+    assert not unexpected, f"Coordinator tables must never be accessed on the read connection: {unexpected}"
+
+
+@pytest.mark.django_db(transaction=True, databases=["default", "g2_read"])
+@pytest.mark.parametrize("reporting_failure", [False, True])
+@pytest.mark.parametrize("alias", ["default", "g2_read"])
+def test_database_coordinator_runs_builtin_bulk_update(settings, monkeypatch, client, reporting_failure, alias):
+    """Run the actual PowerCRUD bulk callable beneath the q2 attempt gate."""
+    from django.db.backends.postgresql.psycopg_any import IsolationLevel
+    from django.db import connections, router
+    from django.test.utils import CaptureQueriesContext
+    from django.urls import reverse
+    from django_q.brokers import get_broker
+    from django_q.signals import post_execute_in_worker, pre_execute
+    from django_q.signing import SignedPackage
+    from powercrud.async_manager import AsyncManager
+    from powercrud.tasks import bulk_update_task
+    from sample.models import Genre
+    from sample.views import GenreCRUDView
+    from task_coordinator.config import CoordinatorConfig
+    from task_coordinator.models import AttemptGate, CoordinationLock, Execution
+
+    if connection.vendor != "postgresql":
+        pytest.skip("Database coordination requires PostgreSQL")
+    settings.TASK_COORDINATOR_DATABASE_ALIAS = alias
+    writer = connections[alias]
+    options = {**writer.settings_dict.get("OPTIONS", {}), "isolation_level": IsolationLevel.READ_COMMITTED}
+    monkeypatch.setitem(writer.settings_dict, "OPTIONS", options)
+    if alias != "default":
+        original_write = router.db_for_write
+        monkeypatch.setattr(router, "db_for_write", lambda model, **hints: (
+            alias if model is Genre else original_write(model, **hints)
+        ))
+    CoordinationLock.objects.get_or_create(pk=1)
+    genre = Genre.objects.create(name="Before database bulk update")
+    manager = AsyncManager(coordination_config=CoordinatorConfig(
+        enabled=True, key_namespace="database-powercrud-test", database_alias=alias,
+    ))
+    if reporting_failure:
+        update_progress = AsyncManager.update_progress
+
+        def fail_final_report(self, task_name, progress, *args, **kwargs):
+            """Inject a failure after the built-in mutation returns."""
+            if progress.startswith("completed update:"):
+                assert not writer.in_atomic_block, "Final reporting must run outside the guarded write"
+                raise RuntimeError("Final progress unavailable")
+            return update_progress(self, task_name, progress, *args, **kwargs)
+
+        monkeypatch.setattr(AsyncManager, "update_progress", fail_final_report)
+    key = manager.launch_async_task(
+        bulk_update_task, "sample.Genre", [genre.pk], None, ["name"], ["name"],
+        [{"field": "name", "value": "After database bulk update", "info": {}}],
+        conflict_ids={"sample.Genre": {genre.pk}},
+        sync=False, ack_failure=True,
+    )
+    execution = Execution.objects.get(task_key=key)
+    queued = manager.get_task_observation(key)
+    assert queued["stop_target"] == {"execution": execution.pk, "attempt": None}, "Queued Stop must target the durable execution"
+    monkeypatch.setattr(GenreCRUDView, "get_async_manager", lambda self: manager)
+    for operation, expected in (("update", 200), ("inline-row", 423), ("delete", 200)):
+        response = client.post(
+            reverse(f"sample:genre-{operation}", args=[genre.pk]), {"name": "Competing edit"},
+            HTTP_HX_REQUEST="true", HTTP_HX_TARGET="content",
+        )
+        assert response.status_code == expected, f"The {operation} POST must report the shared resource conflict"
+        if operation == "inline-row":
+            assert "inline-row-locked" in response["HX-Trigger"], "An overlapping inline edit must report a row lock"
+        else:
+            assert b"bulk operation" in response.content, f"The {operation} POST must explain the conflict"
+    genre.refresh_from_db()
+    assert genre.name == "Before database bulk update", "The competing requests must leave the reserved row untouched"
+    broker = get_broker()
+    delivery = next(
+        value for payload in broker.get_connection().filter(key=broker.list_key).values_list("payload", flat=True)
+        if (value := SignedPackage.loads(payload)).get("id") == execution.pk
+    )
+    worker = delivery["func"]
+    pre_execute.send(sender=None, task=delivery, func=worker)
+    with CaptureQueriesContext(writer) as executed:
+        result = worker(*delivery["args"], **delivery["kwargs"])
+    if alias != "default":
+        updates = [entry["sql"].lower() for entry in executed if entry["sql"].lstrip().lower().startswith("update ")]
+        assert any(Genre._meta.db_table in sql for sql in updates), "The named writer must execute the business update"
+        assert any(AttemptGate._meta.db_table in sql and "committed_at" in sql for sql in updates), "The same named writer must execute the gate update"
+    delivery.update(result=result, success=True)
+    post_execute_in_worker.send(sender=None, task=delivery, func=worker)
+    genre.refresh_from_db()
+    execution.refresh_from_db()
+    assert genre.name == "After database bulk update", f"The real bulk update must commit, got {result!r}"
+    assert AttemptGate.objects.using(alias).get(pk=execution.current_attempt).committed_at, "Bulk commit must leave a marker"
+    observed = manager.get_task_observation(key)
+    assert observed["status"] == "success" and observed["terminal"], "Polling must report the durable commit"
+    if reporting_failure:
+        assert "Final progress unavailable" in result.value["reporting_error"], "Retain the failure as a reporting diagnostic"
+    identity = manager.get_task_identity(key)
+    assert manager.request_task_stop(identity, execution.pk, None) == "stale", "Queued Stop must never target a claimed execution"
+    response = client.post(
+        reverse("sample:genre-inline-row", args=[genre.pk]), {"name": "Edit after release"},
+        HTTP_HX_REQUEST="true", HTTP_HX_TARGET="content",
+    )
+    genre.refresh_from_db()
+    assert response.status_code == 204 and genre.name == "Edit after release", "Inline edit must write after release"
+
+
 @pytest.mark.parametrize("backend", ["redis", "database"])
 @pytest.mark.django_db(transaction=True)
 def test_sustained_lease_renewal_failure_prevents_stale_bulk_writes(

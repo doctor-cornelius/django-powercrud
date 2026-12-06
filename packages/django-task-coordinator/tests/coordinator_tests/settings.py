@@ -34,6 +34,20 @@ DATABASES = {
     }
 }
 
+if os.environ.get("TASK_COORDINATOR_TEST_POSTGRES") == "1":
+    from psycopg import IsolationLevel
+
+    DATABASES["default"] = {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": os.environ["DATABASE_NAME"],
+        "USER": os.environ["POSTGRES_USER"],
+        "PASSWORD": os.environ["POSTGRES_PASSWORD"],
+        "HOST": os.environ["DATABASE_HOST"],
+        "PORT": "5433",
+        "OPTIONS": {"isolation_level": IsolationLevel.READ_COMMITTED},
+        "TEST": {"NAME": "test_coordinator_" + os.environ["DATABASE_NAME"]},
+    }
+
 CACHES = {
     alias: {
         "BACKEND": "django.core.cache.backends.filebased.FileBasedCache",

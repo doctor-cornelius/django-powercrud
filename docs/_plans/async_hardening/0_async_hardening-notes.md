@@ -6,7 +6,7 @@ The [roadmap](master.md) and [checklist](0_async_hardening-plan.md) set the sequ
 
 The coordinator owns reservations, attempts, leases, guarded writes, outcomes and reconciliation, with a narrow q2 adapter. PowerCRUD owns CRUD, application settings translation, legacy entry points and HTMX presentation. The authoritative store will use coordinator-owned database tables. Django cache remains available for non-authoritative progress, and Redis can still be used for caching and q2 delivery.
 
-Released-version exposure and an interim patch are outside this review. DDMS does not use PowerCRUD async. Its separate q2 schedules do not enter the coordinator cutover, and SQL Server verification requires deliberately running coordinator workloads in an agreed test environment.
+Released-version exposure and an interim patch are outside this review. DDMS does not use PowerCRUD async. Its separate q2 schedules are outside the coordinator cutover.
 
 ### Evidence carried forward
 
@@ -193,6 +193,10 @@ The [lifecycle contract](phase_F/phase_F_lifecycle_contract.md) was approved on 
 - Set timeout and retention values against the Phase F contract. Keep enough execution identity to dispose of late deliveries independently of result visibility. Establish the redelivery bound before setting retention and key reuse, and define safe handling where that bound is absent. Verify cleanup, interrupted attempts, safe replacement, mixed resource batches and overlapping descendants. Evaluate backend call time, batched queries, parameter limits and contention.
 - Show how the finished design substantially reduces coordination complexity by recording which mechanisms were removed and where task ownership, lifecycle decisions and cleanup now live. Assess the complete flow and remaining obligations, including any retry work that spans the database and cache.
 
+#### Database verification scope
+
+Use PostgreSQL for Phase G database verification and the automated Phase H release acceptance. Phase H also requires a documented, manual pre-release run of the existing race and recovery tests against containerized SQL Server with mssql-django. Record the commands, database and driver versions, isolation and observed acquisition, recovery and fencing behavior. A successful run moves SQL Server to verified and removes its warning. DDMS's separate q2 jobs supply no coordinator coverage. MySQL/MariaDB and Oracle remain supported and unverified. [G1 design draft](phase_G/phase_G_g1_design_draft.md)
+
 #### Interim stable documentation through Phase G
 
 Update a stable page during F or G when its current text would actively
@@ -208,11 +212,13 @@ release design.
 | F3 cache-capacity guidance | Remove coordination-capacity guidance and retired settings. Retain accurate progress-cache guidance. |
 | Receipt recovery procedure | Rewrite it against verified delivery identity retention and q2 recovery evidence. |
 | Guarded-handover settings | Verify WriteGuard, database aliases, enforcement and operator recovery against the G design and H evidence. |
+| Database coordination backend support and startup checks | Update coordinator installation and configuration, PowerCRUD configuration and its async guide, and the upgrade guide. List verified PostgreSQL and supported but unverified MySQL/MariaDB, Oracle and SQL Server, updating SQL Server if its manual H run passes. Explain that SQLite lacks the necessary row locks and that PowerCRUD runs synchronously with `POWERCRUD_SETTINGS['ASYNC_ENABLED'] = False` and the coordinator alias unset. Document the exact Read Committed setting for each backend and how to resolve each startup message, including how to silence warning `task_coordinator.W001`. |
+| Protected delete cascade declarations | Document in both packages' configuration and async guidance and the upgrade guide that every cascade on a protected delete path must be declared, including cascades to unprotected audit or history tables. |
 | PowerCRUD configuration and examples | Review the complete example, configuration reference, async reference, Async Manager guide and related sample paths against the installed release artifacts. |
 
 ### Phase H — Validate, rehearse and release
 
-- Run the portable suite and use a documented PostgreSQL race command as release evidence. Use a deliberate SQL Server workload in a designated test environment for overlapping bulk writes, rollback and timeouts. Reverify guarded outcomes and handover, delayed q2 delivery, and authorised progress and stop in the installed products. Record verified backend coverage and benchmark against the pre-extraction implementation. Keep installed-artifact and real-worker evidence distinct from tests with injected faults.
+- Run the portable suite and use a documented PostgreSQL race command as release evidence. On PostgreSQL, exercise large overlapping bulk writes, rollback and timeouts. Reverify guarded outcomes and handover, delayed q2 delivery, and authorised progress and stop in the installed products. Record verified PostgreSQL configurations and benchmark against the pre-extraction implementation. Keep installed-artifact and real-worker evidence distinct from tests with injected faults.
 - Use a draft downstream upgrade guide for the H3 maintenance-window rehearsal. Block new coordinated submissions, pause only schedules that launch coordinated jobs, drain queued, running and retryable work including unacknowledged and suppressed deliveries, reconcile and verify the drain. Stop old web and worker processes before starting their replacements. Rehearse the migrations, retained records and obsolete cache data handling, and the restart and re-enable sequence.
 - Rehearse rollback both before and after new tasks are accepted. Record whether migrations are additive, how to drain and reconcile the new store before restarting old processes, and how to preserve task outcomes and avoid duplicate delivery within q2's guarantees. Record any guide corrections and review the concurrency, compatibility, migration and simplification evidence before publication.
 

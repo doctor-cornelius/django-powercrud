@@ -256,6 +256,17 @@ def _reclaim_task(config, cache, store, task_key, current):
 
 def get_cleanup_identity(config: CoordinatorConfig, task_key: str) -> TaskIdentity | None:
     """Read an unretired identity even after its public result expires."""
+    if config.database_alias is not None:
+        from .database_execution import read_execution_identity
+
+        identity = read_execution_identity(config.database_alias, config.key_namespace, task_key)
+        if identity is not None:
+            retained = CoordinatorConfig.from_snapshot(identity.coordination)
+            if (retained.database_alias, retained.key_namespace, identity.task_key) != (
+                config.database_alias, config.key_namespace, task_key,
+            ):
+                raise ValueError("Stored task identity differs from the configured coordinator location")
+        return identity
     value = caches[config.cache_name].get(identity_key(config, task_key))
     if value is None:
         return None
@@ -276,8 +287,8 @@ def get_cleanup_identity(config: CoordinatorConfig, task_key: str) -> TaskIdenti
 def get_identity(config: CoordinatorConfig, task_key: str) -> TaskIdentity | None:
     """Read identity during its public observation lifetime."""
     identity = get_cleanup_identity(config, task_key)
-    if identity is None:
-        return None
+    if identity is None or config.database_alias is not None:
+        return identity
     marker = _read_retention(config, task_key, identity.execution.id)
     if marker is not None:
         expires_at = marker.get("expires_at")

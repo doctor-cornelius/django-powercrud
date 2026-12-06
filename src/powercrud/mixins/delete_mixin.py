@@ -50,7 +50,12 @@ class DeleteMixin:
     def _delete_single_object(self, request):
         """Delete an authorized record and render model validation refusals."""
         try:
-            self.object.delete()
+            if getattr(self, "_database_post_alias", None):
+                from task_coordinator.relationships import RelationshipGuard
+
+                RelationshipGuard(self.get_async_manager()).delete(type(self.object), {self.object.pk})
+            else:
+                self.object.delete()
         except ValidationError as exc:
             return self._render_delete_validation_error_response(request, exc)
 

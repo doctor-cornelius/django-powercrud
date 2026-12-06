@@ -26,7 +26,10 @@ def _configure_database(path):
     from django.db import connections
 
     connections.databases["c5_cache_database"] = {
-        **connections.databases["default"], "NAME": path,
+        **connections.databases["default"],
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": path,
+        "OPTIONS": {},
     }
 
 

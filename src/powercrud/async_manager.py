@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from django.apps import apps
+from django.conf import settings
 from django.urls import include, path
 from django.core.exceptions import ImproperlyConfigured
 
@@ -42,6 +43,7 @@ def _powercrud_coordination_config():
     try:
         return CoordinatorConfig(
             enabled=get_powercrud_setting("ASYNC_ENABLED", DEFAULTS["ASYNC_ENABLED"]),
+            database_alias=getattr(settings, "TASK_COORDINATOR_DATABASE_ALIAS", None),
             cache_name=get_powercrud_setting("CACHE_NAME", DEFAULTS["CACHE_NAME"]),
             conflict_ttl=get_powercrud_setting("CONFLICT_TTL", DEFAULTS["CONFLICT_TTL"]),
             progress_ttl=get_powercrud_setting("PROGRESS_TTL", DEFAULTS["PROGRESS_TTL"]),
@@ -132,6 +134,7 @@ class AsyncManager(TaskCoordinator):
         q_options=None,
         ack_failure=None,
         safe_replay=False,
+        _pending_submission_id=None,
         **kwargs,
     ) -> str:
         """Launch using the established PowerCRUD signature and UUID convention."""
@@ -233,6 +236,7 @@ class AsyncManager(TaskCoordinator):
                 subject=subject,
             ),
             options=options,
+            pending_id=_pending_submission_id,
         )
 
     def validate_guarded_callable(self, func, args, kwargs, alias):
@@ -247,9 +251,12 @@ class AsyncManager(TaskCoordinator):
         ) or kwargs.get("bulk_update_persistence_backend_path"):
             raise AsyncConfigurationError("Guarded handover requires the built-in PowerCRUD bulk write path.")
         model = apps.get_model(args[0] if args else kwargs.get("model_path"))
-        if router.db_for_write(model) != alias or connections[alias].vendor != "postgresql":
-            raise AsyncConfigurationError("Guarded handover requires the configured PostgreSQL write alias.")
-        validate_write_protection(model, required=True)
+        if router.db_for_write(model) != alias:
+            raise AsyncConfigurationError("Guarded handover requires the configured write alias.")
+        legacy = self.get_coordination_config().database_alias is None
+        if legacy and connections[alias].vendor != "postgresql":
+            raise AsyncConfigurationError("Legacy guarded handover requires a PostgreSQL write alias.")
+        validate_write_protection(model, required=legacy)
 
     @classmethod
     def resolve_manager(cls, manager_class_path, config=None):

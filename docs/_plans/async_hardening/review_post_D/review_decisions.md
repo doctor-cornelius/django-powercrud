@@ -1,5 +1,7 @@
 # Post-D review decisions
 
+The Phase G decision superseded the SQL Server test requirement recorded below. PostgreSQL is the Phase G and Phase H verification scope. [Current database verification scope](../0_async_hardening-notes.md#database-verification-scope)
+
 ## Decisions agreed in Review 3.3
 
 1. **Phase order.** Phase E preserves existing behaviour while extracting and verifying the independently installed package. Phase F formalises lifecycle rules, Phase G replaces authoritative cache storage, and Phase H validates and releases the completed design.

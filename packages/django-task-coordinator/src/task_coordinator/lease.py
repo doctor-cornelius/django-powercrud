@@ -12,9 +12,10 @@ from .reservations import ReservationError, Reservations
 class WorkerLease:
     """Renew a reservation while the callable holds the current attempt token."""
 
-    def __init__(self, manager, task, attempt, confirmed_at):
+    def __init__(self, manager, task, attempt, confirmed_at, *, reservation_factory=None):
         """Start with a lease already confirmed by the caller."""
-        self.reservations = Reservations(manager)
+        self._reservation_factory = reservation_factory
+        self.reservations = reservation_factory() if reservation_factory else Reservations(manager)
         self.manager = manager
         self.task = task
         self.attempt = attempt
@@ -31,7 +32,10 @@ class WorkerLease:
     def _run(self):
         """Renew on a separate connection and retry within the confirmed window."""
         interval = self.ttl / 3
-        reservations = Reservations(self.manager, cache=caches[self.manager.cache_name])
+        reservations = (
+            self._reservation_factory() if self._reservation_factory
+            else Reservations(self.manager, cache=caches[self.manager.cache_name])
+        )
         try:
             while not self.stopping.is_set():
                 self.wake.wait(interval)

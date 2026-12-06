@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Dict, Mapping, MutableMapping, Optional
 
 from django.db import models
@@ -72,6 +72,8 @@ class ModelTrackingMixin:
 
     def export_manager_config(self):
         """Export the effective tracking configuration."""
+        if self.get_coordination_config().database_alias is not None:
+            return asdict(self._config)
         return self._config
 
     # --------------------------------------------------------------------- #

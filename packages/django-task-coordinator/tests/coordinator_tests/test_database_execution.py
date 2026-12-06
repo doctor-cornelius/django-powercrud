@@ -1,0 +1,645 @@
+"""Verify the atomicity of the durable coordinator primitives."""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from threading import Event
+from time import monotonic
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from django.db import OperationalError, connection, connections, transaction
+from django.db.models.functions import Now
+from django.test import TransactionTestCase, override_settings
+from django.utils import timezone
+from django_q.brokers import get_broker
+from django_q.signing import SignedPackage
+from django_q.signals import post_execute_in_worker, pre_execute
+
+from task_coordinator.config import CoordinatorConfig
+from task_coordinator.database_execution import (
+    admit_outcome, claim_execution, close_execution_admission, create_attempt, expire_queued_execution,
+    guarded_attempt, guarded_write, observe_retry, prepare_execution,
+    reconcile_gate, record_attempt_end, record_submission_issue, recover_expired_attempt,
+    release_fenced_execution, renew_attempt, request_stop, validate_database_alias,
+)
+from task_coordinator.database_resources import ResourceContention, initialize_resources, ordinary_write, resource_key
+from task_coordinator.exceptions import AsyncConfigurationError
+from task_coordinator.models import Attempt, AttemptGate, CoordinationLock, Execution, PendingAccess, Resource
+from task_coordinator.state import get_identity
+from task_coordinator.types import ExecutionRef, TaskIdentity
+from coordinator_tests.managers import CoordinatorAsyncManager
+
+
+def save_covered_effect(key, *, task_key, **metadata):
+    """Write observable test data through the normal q2 callable entry point."""
+    Resource.objects.create(pk=key)
+    if not task_key:
+        raise ValueError("The delivery must include its logical task key.")
+    return key
+
+
+def fail_after_covered_write(key, *, task_key, **metadata):
+    """Simulate a standalone failure after a covered database mutation."""
+    save_covered_effect(key, task_key=task_key, **metadata)
+    raise ValueError("Standalone job failed")
+
+
+class DatabaseExecutionTests(TransactionTestCase):
+    """Exercise the schema and transaction boundaries without a broker."""
+
+    def setUp(self):
+        """Restore the provisioned lock after TransactionTestCase flushes."""
+        CoordinationLock.objects.get_or_create(pk=1)
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_standalone_worker_reports_only_covered_rollback(self):
+        """Keep outside effects unknown in the durable outcome and later polling."""
+        if connection.vendor != "postgresql":
+            self.skipTest("Requires PostgreSQL behavioural verification")
+        manager = CoordinatorAsyncManager(coordination_config=CoordinatorConfig(enabled=True, database_alias="default"))
+        name = manager.launch(
+            fail_after_covered_write, "covered-write", execution_options={"sync": False, "ack_failure": True},
+        )
+        broker = get_broker()
+        _, package = broker.dequeue()[0]
+        task = SignedPackage.loads(package)
+        pre_execute.send(sender=None, task=task, func=task["func"])
+        task["result"] = task["func"](*task["args"], **task["kwargs"])
+        task["success"] = True
+        post_execute_in_worker.send(sender=None, task=task, func=task["func"])
+        execution = Execution.objects.get(task_key=name)
+        self.assertFalse(Resource.objects.filter(pk="covered-write").exists(), "The database write must roll back")
+        self.assertIn("Wider effects are unknown", task["result"].message, "The worker result must disclose the limit of rollback evidence")
+        self.assertEqual(execution.evidence["outcome"]["reason"], "covered_rollback", "The worker must retain only what was proven")
+        observed = manager.get_task_observation(name)
+        self.assertEqual(observed["reason"], "covered_rollback", "Polling must preserve the guarded boundary")
+        self.assertTrue(observed["outcome_unknown"], "The status must preserve uncertainty about wider effects")
+
+    def test_concurrent_first_use_refuses_without_duplicate_insert(self):
+        """Pause an actual first insert before commit and contend on a second connection."""
+        if connection.vendor != "postgresql":
+            self.skipTest("Requires PostgreSQL nowait row locks")
+        inserted, finish = Event(), Event()
+
+        def pause_insert(execute, sql, params, many, context):
+            """Hold the seed lock and the uncommitted resource insert."""
+            result = execute(sql, params, many, context)
+            if 'INSERT INTO "task_coordinator_resource"' in sql:
+                inserted.set()
+                if not finish.wait(8):
+                    raise RuntimeError("The initializer was not released.")
+            return result
+
+        def initialize():
+            """Run the shared initializer on an independent database connection."""
+            try:
+                with connections["default"].execute_wrapper(pause_insert):
+                    initialize_resources("default", {"contended-first-use"})
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(initialize)
+            try:
+                self.assertTrue(inserted.wait(5), "The first initializer must pause after inserting")
+                with self.assertRaises(ResourceContention):
+                    initialize_resources("default", {"contended-first-use"})
+                self.assertFalse(Resource.objects.filter(pk="contended-first-use").exists(), "The first insert must still be uncommitted")
+            finally:
+                finish.set()
+            result.result(timeout=5)
+        initialize_resources("default", {"contended-first-use"})
+        self.assertEqual(Resource.objects.filter(pk="contended-first-use").count(), 1, "Both callers must converge on one resource")
+
+    def prepare(self, key, resources, principal=None, *, pending_id=None):
+        """Prepare an execution using a minimal identity fixture."""
+        identity = SimpleNamespace(
+            execution=SimpleNamespace(id=key, locator={"requester": principal}),
+            task_key=key,
+            to_mapping=lambda: {"task_key": key},
+        )
+        deadline = timezone.now() + timedelta(minutes=1)
+        return prepare_execution(
+            "default", namespace="tests", identity=identity, keys=resources,
+            queue_deadline=deadline, envelope_deadline=deadline, pending_id=pending_id,
+        )
+
+    def test_conflicting_preparation_leaves_no_partial_ownership(self):
+        """Abort both execution creation and ownership on overlap."""
+        self.prepare("first", {"shared"})
+        with self.assertRaises(ResourceContention):
+            self.prepare("second", {"shared", "other"})
+        self.assertFalse(Execution.objects.filter(pk="second").exists(), "Rejected execution must roll back")
+        self.assertIsNone(Resource.objects.get(pk="other").execution_id, "Disjoint row must remain unowned")
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_q2_delivery_uses_atomically_prepared_identity(self):
+        """Exercise q2 signing and enqueue with the database preparation callback."""
+        if connection.vendor != "postgresql":
+            self.skipTest("Database delivery requires PostgreSQL")
+        config = CoordinatorConfig(enabled=True, key_namespace="tests", database_alias="default")
+        manager = CoordinatorAsyncManager(coordination_config=config)
+        task_key = manager.launch(
+            save_covered_effect, "covered-effect", conflict_ids={"tests.Item": {1}},
+            execution_options={"sync": False, "ack_failure": True},
+        )
+        execution = Execution.objects.get(task_key=task_key)
+        resource = resource_key(manager.conflict_model_prefix, "tests.Item", 1)
+        broker = get_broker()
+        payload = broker.get_connection().get(key=broker.list_key).payload
+        delivered = SignedPackage.loads(payload)
+        self.assertEqual(delivered["_coordinator_identity"], execution.identity, "The envelope must match durable identity")
+        self.assertEqual(get_identity(config, task_key).execution.id, execution.pk, "Identity must be read from the write database")
+        self.assertEqual(Resource.objects.get(pk=resource).execution_id, execution.pk, "The delivery must be reserved")
+        worker = delivered["func"]
+        pre_execute.send(sender=None, task=delivered, func=worker)
+        result = worker(*delivered["args"], **delivered["kwargs"])
+        delivered.update(result=result, success=True)
+        post_execute_in_worker.send(sender=None, task=delivered, func=worker)
+        self.assertEqual(result, "covered-effect", "The database-admitted worker must run the original callable")
+        execution.refresh_from_db()
+        gate = AttemptGate.objects.get(pk=execution.current_attempt)
+        self.assertIsNotNone(gate.committed_at, "The guarded worker must leave a commit marker")
+        self.assertTrue(Resource.objects.filter(pk="covered-effect").exists(), "The covered write must commit")
+        self.assertIsNone(Resource.objects.get(pk=resource).execution_id, "The finished worker must release its reservation")
+
+    def test_pending_access_promotes_only_for_matching_principal(self):
+        """Keep the pending grant on failed preparation and consume it on success."""
+        principal = ["auth.user", "1"]
+        pending = PendingAccess.objects.create(namespace="tests", task_key="deferred", principal=principal)
+        with self.assertRaises(ResourceContention):
+            self.prepare("deferred", set(), ["auth.user", "2"], pending_id=pending.pk)
+        with self.assertRaises(ResourceContention):
+            self.prepare("deferred", set(), principal)
+        self.assertTrue(PendingAccess.objects.filter(pk=pending.pk).exists(), "Pending access must survive rejection")
+        self.prepare("deferred", set(), principal, pending_id=pending.pk)
+        self.assertFalse(PendingAccess.objects.filter(pk=pending.pk).exists(), "Preparation must consume pending access")
+
+    def test_submission_outcomes_match_exact_targets(self):
+        """A rejected launch gives up only its own unclaimed reservation."""
+        pending = PendingAccess.objects.create(namespace="tests", task_key="deferred", principal=None)
+        record_submission_issue("default", "tests", "deferred", "rejected", pending_id=pending.pk + 1)
+        pending.refresh_from_db()
+        self.assertIsNone(pending.submission_issue, "A stale pending ID must leave the current submission alone")
+        execution = self.prepare("deferred", {"protected"}, pending_id=pending.pk)
+        record_submission_issue("default", "tests", "deferred", "rejected", execution_id=execution.pk)
+        execution.refresh_from_db()
+        self.assertEqual(execution.evidence["closure_reason"], "submission_rejected", "Rejection must be durable")
+        self.assertIsNone(Resource.objects.get(pk="protected").execution_id, "Rejection must release ownership")
+        self.assertIsNone(claim_execution("default", execution.pk, ttl=60, max_attempts=1), "Rejection must bar claim")
+
+    def test_uncertain_submission_can_claim_and_late_rejection_cannot_release(self):
+        """Retain ownership until the exact queued execution is admitted."""
+        execution = self.prepare("uncertain", {"protected"})
+        record_submission_issue("default", "tests", "uncertain", "uncertain", execution_id=execution.pk)
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+        self.assertIsNotNone(attempt, "Uncertainty must allow the first valid claim")
+        admitted = record_submission_issue("default", "tests", "uncertain", "rejected", execution_id=execution.pk)
+        self.assertTrue(admitted, "A late result must observe that the exact execution was admitted")
+        self.assertEqual(Resource.objects.get(pk="protected").execution_id, execution.pk, "Claim must preserve ownership")
+
+    def test_claim_orders_against_queued_closure(self):
+        """Exercise both lock holders on independent PostgreSQL connections."""
+        if connection.vendor != "postgresql":
+            self.skipTest("Concurrent row locks require PostgreSQL")
+
+        for operation in ("rejection", "cancel", "expiry"):
+            for claim_first in (True, False):
+                with self.subTest(operation=operation, claim_first=claim_first):
+                    execution = self.prepare(f"{operation}-{claim_first}", {"protected"})
+                    starting = Event()
+
+                    def claim():
+                        """Try admitting this exact delivery."""
+                        return claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+
+                    def close():
+                        """Apply the contender using the ordinary transition."""
+                        if operation == "rejection":
+                            return record_submission_issue(
+                                "default", "tests", execution.task_key, "rejected", execution_id=execution.pk,
+                            )
+                        if operation == "cancel":
+                            return request_stop("default", execution.pk, None)
+                        Execution.objects.filter(pk=execution.pk).update(queue_deadline=timezone.now() - timedelta(seconds=1))
+                        return expire_queued_execution("default", execution.pk)
+
+                    def contend():
+                        """Start the competing transition on another connection."""
+                        try:
+                            starting.set()
+                            return close() if claim_first else claim()
+                        finally:
+                            connections["default"].close()
+
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        with transaction.atomic():
+                            if claim_first:
+                                self.assertIsNotNone(claim(), "The first transaction must admit the delivery")
+                            else:
+                                close()
+                            competing = pool.submit(contend)
+                            self.assertTrue(starting.wait(5), "The other connection must start before lock release")
+                        competing.result(timeout=5)
+                    execution.refresh_from_db()
+                    self.assertEqual(execution.claim_count, int(claim_first), "The first transition controls admission")
+                    owner = Resource.objects.get(pk="protected").execution_id
+                    self.assertEqual(owner, execution.pk if claim_first else None, "Only a successful closure releases ownership")
+                    if claim_first:
+                        record_attempt_end("default", execution.pk, execution.current_attempt)
+                        recover_expired_attempt("default", execution.pk, execution.current_attempt)
+                        release_fenced_execution("default", execution.pk, execution.current_attempt)
+
+    def test_commit_and_fence_prevent_later_entry(self):
+        """Keep the marker after commit and refuse re-entry after reconciliation."""
+        execution = self.prepare("first", set())
+        with transaction.atomic():
+            attempt = create_attempt("default", execution, lease_expires_at=None)
+        with guarded_write("default", attempt.pk, lambda: None):
+            Resource.objects.create(pk="effect")
+        committed = reconcile_gate("default", attempt.pk, lambda marker: marker)
+        self.assertTrue(committed, "Recovery must see evidence from the completed write")
+        self.assertIsNotNone(AttemptGate.objects.get(pk=attempt.pk).barred_at, "Fence must be durable")
+        with self.assertRaises(ResourceContention):
+            with guarded_write("default", attempt.pk, lambda: None):
+                self.fail("A reconciled attempt must never re-enter")
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_guard_requires_nowait_and_read_committed(self):
+        """Refuse a connection before launch when it cannot honor the guard protocol."""
+        if connection.vendor != "postgresql":
+            self.skipTest("Requires PostgreSQL connection settings")
+        with patch.object(connection.features, "has_select_for_update_nowait", False):
+            with self.assertRaisesRegex(AsyncConfigurationError, "fail-fast row locking"):
+                validate_database_alias("default")
+        with patch.dict(connection.settings_dict["OPTIONS"], {"isolation_level": "unsupported"}):
+            with self.assertRaisesRegex(AsyncConfigurationError, "Read Committed"):
+                validate_database_alias("default")
+
+    def test_stop_and_retry_use_the_exact_current_attempt(self):
+        """Each ordering admits only the transition that owns the current attempt."""
+        for stop_first in (True, False):
+            with self.subTest(stop_first=stop_first):
+                execution = self.prepare(f"retry-{stop_first}", set())
+                first = claim_execution("default", execution.pk, ttl=60, max_attempts=2)
+                record_attempt_end(
+                    "default", execution.pk, first.pk, receipt=42, retry_failure={"message": "failed"}, retry_ttl=60,
+                )
+                recover_expired_attempt("default", execution.pk, first.pk)
+                self.assertFalse(observe_retry("default", execution.pk, first.pk, 41), "A different receipt must not open retry")
+                self.assertTrue(observe_retry("default", execution.pk, first.pk, 42), "Matching fenced failure must open retry")
+                self.assertIsNone(claim_execution("default", execution.pk, ttl=60, max_attempts=1), "Exhausted budget must bar retry")
+                if connection.vendor != "postgresql":
+                    continue
+                starting = Event()
+
+                def run_loser():
+                    """Start the competing command on an independent connection."""
+                    try:
+                        starting.set()
+                        if stop_first:
+                            return claim_execution("default", execution.pk, ttl=60, max_attempts=2)
+                        return request_stop("default", execution.pk, first.pk)
+                    finally:
+                        connections.close_all()
+
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    with transaction.atomic():
+                        if stop_first:
+                            self.assertEqual(request_stop("default", execution.pk, first.pk), "accepted", "Stop must win before retry")
+                        else:
+                            retry = claim_execution("default", execution.pk, ttl=60, max_attempts=2)
+                            self.assertIsNotNone(retry, "Open retry must admit a new attempt")
+                        loser = pool.submit(run_loser)
+                        self.assertTrue(starting.wait(5), "The competing command must start before lock release")
+                    self.assertEqual(loser.result(timeout=5), None if stop_first else "stale", "Only the current transition may win")
+
+    def test_operator_closure_orders_against_canonical_outcome(self):
+        """Only completion admitted before closure can create callback obligations."""
+        for close_first in (True, False):
+            with self.subTest(close_first=close_first):
+                execution = self.prepare(f"closure-{close_first}", set())
+                attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+                record_attempt_end("default", execution.pk, attempt.pk)
+                recover_expired_attempt("default", execution.pk, attempt.pk)
+                if close_first:
+                    close_execution_admission("default", execution.pk, "operator")
+                admitted = admit_outcome("default", execution.pk, attempt.pk, {"status": "failed"})
+                self.assertEqual(admitted, not close_first, "The first transition must control outcome admission")
+                close_execution_admission("default", execution.pk, "operator")
+                execution.refresh_from_db()
+                self.assertEqual(bool(execution.evidence.get("outcome")), not close_first, "Closure must preserve the prior decision")
+                self.assertEqual(bool(execution.evidence.get("external_cleanup_pending")), not close_first, "Only an admitted result creates obligations")
+
+    def test_guarded_write_owns_outer_transaction_across_savepoints(self):
+        """Keep the marker on outer commit and roll it back with the outer write."""
+        execution = self.prepare("savepoints", set())
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+        with transaction.atomic(), self.assertRaisesRegex(RuntimeError, "own outer transaction"):
+            with guarded_write("default", attempt.pk, lambda: None):
+                self.fail("A caller-owned transaction must refuse entry")
+        with self.assertRaisesRegex(ValueError, "outer rollback"):
+            with guarded_write("default", attempt.pk, lambda: None):
+                Resource.objects.create(pk="outer")
+                raise ValueError("outer rollback")
+        self.assertFalse(Resource.objects.filter(pk="outer").exists(), "Outer rollback must remove the business write")
+        self.assertIsNone(AttemptGate.objects.get(pk=attempt.pk).committed_at, "Outer rollback must remove the marker")
+        with guarded_write("default", attempt.pk, lambda: None):
+            with self.assertRaisesRegex(ValueError, "inner rollback"):
+                with transaction.atomic():
+                    Resource.objects.create(pk="inner")
+                    raise ValueError("inner rollback")
+            Resource.objects.create(pk="survives")
+        self.assertFalse(Resource.objects.filter(pk="inner").exists(), "The savepoint must roll back its own row")
+        self.assertTrue(Resource.objects.filter(pk="survives").exists(), "The outer write must still commit")
+        self.assertIsNotNone(AttemptGate.objects.get(pk=attempt.pk).committed_at, "Outer commit must include the marker")
+
+    def test_recovery_reads_a_commit_that_returned_an_error(self):
+        """Settle ambiguous commit from durable evidence and refuse stale re-entry."""
+        execution = self.prepare("ambiguous", {"resource"})
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+        commit = connection.commit
+
+        def lost_commit_reply():
+            """Commit successfully before injecting the connection error."""
+            commit()
+            raise OperationalError("Commit reply lost")
+
+        with patch.object(connection, "commit", side_effect=lost_commit_reply):
+            with self.assertRaisesRegex(OperationalError, "Commit reply lost"):
+                with guarded_write("default", attempt.pk, lambda: None):
+                    Resource.objects.create(pk="ambiguous-effect")
+        record_attempt_end("default", execution.pk, attempt.pk)
+        with patch.object(connection, "commit", side_effect=OperationalError("Recovery did not commit")):
+            with self.assertRaisesRegex(OperationalError, "Recovery did not commit"):
+                recover_expired_attempt("default", execution.pk, attempt.pk)
+        self.assertIsNone(AttemptGate.objects.get(pk=attempt.pk).barred_at, "Failed recovery must leave its fence unresolved")
+        self.assertEqual(Resource.objects.get(pk="resource").execution_id, execution.pk, "Failed recovery must retain ownership")
+        self.assertEqual(recover_expired_attempt("default", execution.pk, attempt.pk), "committed", "Recovery must discover the marker")
+        self.assertTrue(Resource.objects.filter(pk="ambiguous-effect").exists(), "The covered write must match the marker")
+        self.assertTrue(release_fenced_execution("default", execution.pk, attempt.pk), "Only the durable fence may permit release")
+
+    def test_manager_fences_writer_after_connection_loss(self):
+        """A lost PostgreSQL connection must roll back its still-open business transaction."""
+        if connection.vendor != "postgresql":
+            self.skipTest("Requires independent PostgreSQL connections")
+        config = CoordinatorConfig(enabled=True, key_namespace="tests", database_alias="default")
+        manager = CoordinatorAsyncManager(coordination_config=config)
+        identity = TaskIdentity("lost-writer", manager.get_manager_spec(), config.to_snapshot(), ExecutionRef(id="lost-writer"))
+        deadline = timezone.now() + timedelta(minutes=1)
+        execution = prepare_execution(
+            "default", namespace="tests", identity=identity, keys={"resource"},
+            queue_deadline=deadline, envelope_deadline=deadline,
+        )
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+
+        def lose_connection():
+            """Exit without reporting attempt end after dropping the write connection."""
+            try:
+                with self.assertRaises(OperationalError):
+                    with guarded_write("default", attempt.pk, lambda: None):
+                        Resource.objects.create(pk="lost-effect")
+                        connections["default"].close()
+                        raise OperationalError("Writer disconnected")
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(lose_connection).result(timeout=8)
+        Attempt.objects.filter(pk=attempt.pk).update(lease_expires_at=Now() - timedelta(seconds=1))
+        summary = manager.cleanup_completed_tasks()
+        self.assertIn(identity.task_key, summary["uncertain"], "Missing attempt-end evidence must retain protection")
+        gate = AttemptGate.objects.get(pk=attempt.pk)
+        self.assertIsNotNone(gate.barred_at, "Recovery must bar the old writer")
+        self.assertIsNone(gate.committed_at, "Lost connection must leave no commit marker")
+        self.assertFalse(Resource.objects.filter(pk="lost-effect").exists(), "Uncommitted work must roll back")
+        override = manager.force_cleanup_task(
+            identity.task_key, actor="tester", reason="connection lost", release_despite_unknown_effects=True,
+        )
+        self.assertEqual(override["status"], "cleaned", "Audited override must release the fenced attempt")
+        replacement = self.prepare("replacement", {"resource"})
+        manager.force_cleanup_task(identity.task_key, actor="tester", reason="repeated", release_despite_unknown_effects=True)
+        self.assertEqual(Resource.objects.get(pk="resource").execution_id, replacement.pk, "Repeated cleanup must preserve replacement ownership")
+
+    def test_claim_and_renew_require_current_ownership(self):
+        """Suppress duplicate claims and reject renewal after ownership changes."""
+        execution = self.prepare("first", {"resource"})
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=2)
+        self.assertIsNotNone(attempt, "Prepared work must be admissible")
+        self.assertIsNone(claim_execution("default", execution.pk, ttl=60, max_attempts=2), "Duplicate must not claim")
+        self.assertTrue(renew_attempt("default", execution.pk, attempt.pk, ttl=60), "Exact owner must renew")
+        Resource.objects.filter(pk="resource").update(execution_id=None)
+        self.assertFalse(renew_attempt("default", execution.pk, attempt.pk, ttl=60), "Lost ownership must prevent renewal")
+
+    def test_recovery_cannot_fence_a_worker_with_an_open_write(self):
+        """Prove the open gate excludes recovery while permitting lease renewal."""
+        if connection.vendor != "postgresql":
+            self.skipTest("Requires PostgreSQL row locks")
+        execution = self.prepare("first", {"resource"})
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+        entered = Event()
+        finish = Event()
+
+        def write():
+            """Hold the gate on a separate connection until the test releases it."""
+            try:
+                with guarded_write("default", attempt.pk, lambda: None):
+                    Resource.objects.create(pk="effect")
+                    entered.set()
+                    if not finish.wait(10):
+                        raise RuntimeError("Test did not release the writer")
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            writer = executor.submit(write)
+            try:
+                self.assertTrue(entered.wait(5), "Worker must acquire its gate")
+                self.assertTrue(renew_attempt("default", execution.pk, attempt.pk, ttl=60), "Renewal must proceed")
+                self.assertEqual(
+                    request_stop("default", execution.pk, attempt.pk), "accepted",
+                    "Stop must proceed while the worker holds its gate",
+                )
+                with self.assertRaises(ResourceContention):
+                    reconcile_gate("default", attempt.pk, lambda marker: marker)
+                with self.assertRaises(ResourceContention):
+                    release_fenced_execution("default", execution.pk, attempt.pk, actor="tester", reason="busy gate")
+                self.assertEqual(Resource.objects.get(pk="resource").execution_id, execution.pk, "A busy gate must retain ownership even for override")
+            finally:
+                finish.set()
+            writer.result(timeout=5)
+        self.assertTrue(reconcile_gate("default", attempt.pk, lambda marker: marker), "Recovery must see the commit")
+        self.assertTrue(Resource.objects.filter(pk="effect").exists(), "Covered mutation must be committed")
+
+    def test_queued_cancellation_releases_before_claim(self):
+        """Close queued admission and release exact ownership together."""
+        execution = self.prepare("first", {"resource"})
+        self.assertEqual(request_stop("default", execution.pk, None), "cancelled", "Queued execution must cancel")
+        self.assertIsNone(claim_execution("default", execution.pk, ttl=60, max_attempts=1), "Cancelled work must not claim")
+        self.assertIsNone(Resource.objects.get(pk="resource").execution_id, "Cancelled work must release ownership")
+
+    def test_expired_attempt_recovery_records_commit_and_bars_return(self):
+        """Recover a commit even when the worker did not report its result."""
+        execution = self.prepare("first", {"resource"})
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=2)
+        with guarded_attempt("default", execution.pk, attempt.pk):
+            Resource.objects.create(pk="effect")
+        self.assertIsNone(
+            recover_expired_attempt("default", execution.pk, attempt.pk),
+            "Recovery must leave a still-admitted attempt alone",
+        )
+        Attempt.objects.filter(pk=attempt.pk).update(lease_expires_at=timezone.now() - timedelta(seconds=1))
+        self.assertEqual(
+            recover_expired_attempt("default", execution.pk, attempt.pk), "committed",
+            "Recovery must read the exact attempt's committed marker",
+        )
+        execution.refresh_from_db()
+        self.assertEqual(execution.state, "outcome_recorded", "A committed execution must close retry admission")
+        self.assertTrue(
+            release_fenced_execution("default", execution.pk, attempt.pk),
+            "A recovered commit can release its exact resources",
+        )
+        replacement = self.prepare("replacement", {"resource"})
+        self.assertTrue(release_fenced_execution("default", execution.pk, attempt.pk), "Old release must be idempotent")
+        self.assertEqual(
+            Resource.objects.get(pk="resource").execution_id, replacement.pk,
+            "Repeated release must preserve replacement ownership",
+        )
+        with self.assertRaises(ResourceContention):
+            with guarded_attempt("default", execution.pk, attempt.pk):
+                self.fail("A recovered attempt cannot enter the writer again")
+
+    def test_manager_reconciles_unreported_database_commit(self):
+        """Discover an expired attempt without a cache registry or q2 result."""
+        config = CoordinatorConfig(enabled=True, key_namespace="tests", database_alias="default")
+        manager = CoordinatorAsyncManager(coordination_config=config)
+        identity = TaskIdentity("unreported", manager.get_manager_spec(), config.to_snapshot(), ExecutionRef(id="unreported"))
+        deadline = timezone.now() + timedelta(minutes=1)
+        execution = prepare_execution(
+            "default", namespace="tests", identity=identity, keys={"resource"},
+            queue_deadline=deadline, envelope_deadline=deadline,
+        )
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+        with guarded_attempt("default", execution.pk, attempt.pk):
+            Resource.objects.create(pk="effect")
+        Attempt.objects.filter(pk=attempt.pk).update(lease_expires_at=timezone.now() - timedelta(seconds=1))
+        result = manager.cleanup_completed_tasks()
+        self.assertIn("unreported", result["cleaned"], "Manager must discover and release the recovered commit")
+        self.assertIsNone(Resource.objects.get(pk="resource").execution_id, "Recovery must safely release ownership")
+        execution = Execution.objects.get(pk=identity.execution.id)
+        self.assertEqual(execution.evidence["outcome"]["status"], "success", "The recovered commit must produce a canonical outcome")
+
+    def test_manager_releases_expired_zero_claim_execution(self):
+        """Expiry fences admission and releases the resource without a delivery."""
+        execution = self.prepare("expired", {"resource"})
+        Execution.objects.filter(pk=execution.pk).update(queue_deadline=timezone.now() - timedelta(seconds=1))
+        manager = CoordinatorAsyncManager(coordination_config=CoordinatorConfig(
+            enabled=True, key_namespace="tests", database_alias="default",
+        ))
+        result = manager.cleanup_completed_tasks()
+        self.assertIn("expired", result["cleaned"], "Database reconciliation must find expired queued work")
+        self.assertIsNone(claim_execution("default", execution.pk, ttl=60, max_attempts=1), "Expired work must never claim")
+        self.assertIsNone(Resource.objects.get(pk="resource").execution_id, "Expired work must release the exact owner")
+
+    def test_manager_checks_expiry_after_getting_execution_lock(self):
+        """A queue deadline that passes during lock contention must close admission."""
+        if connection.vendor != "postgresql":
+            self.skipTest("Blocking row locks require PostgreSQL")
+        execution = self.prepare("expiry-lock", {"resource"})
+        manager = CoordinatorAsyncManager(coordination_config=CoordinatorConfig(
+            enabled=True, key_namespace="tests", database_alias="default",
+        ))
+        attempting_lock = Event()
+        rows = Execution.objects.filter(pk=execution.pk)
+
+        def reconcile():
+            """Run the manager on an independently connected transaction."""
+            def signal_lock(execute, sql, params, many, context):
+                """Signal immediately before the manager's locking statement."""
+                if "FOR UPDATE" in sql:
+                    attempting_lock.set()
+                return execute(sql, params, many, context)
+
+            try:
+                with connections["default"].execute_wrapper(signal_lock):
+                    return manager.cleanup_completed_tasks()
+            finally:
+                connections["default"].close()
+
+        rows.update(queue_deadline=Now() + timedelta(seconds=2))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with transaction.atomic():
+                rows.select_for_update().get()
+                result = pool.submit(reconcile)
+                self.assertTrue(attempting_lock.wait(5), "Reconciliation must reach the contested execution lock")
+                self.assertTrue(rows.filter(queue_deadline__gt=Now()).exists(), "The lock attempt must start before expiry")
+                limit = monotonic() + 5
+                while rows.filter(queue_deadline__gt=Now()).exists():
+                    self.assertLess(monotonic(), limit, "The database clock must pass the queue deadline")
+                    Event().wait(0.02)
+            self.assertIn(execution.task_key, result.result(timeout=5)["cleaned"], "Expiry after locking must close the execution")
+        self.assertIsNone(Resource.objects.get(pk="resource").execution_id, "Expiry must release the matching resource")
+
+    def test_force_cleanup_keeps_ownership_until_explicit_override(self):
+        """Exercise the normal operator entry point and its exact-owner audit."""
+        config = CoordinatorConfig(enabled=True, key_namespace="tests", database_alias="default")
+        manager = CoordinatorAsyncManager(coordination_config=config)
+        identity = TaskIdentity("force", manager.get_manager_spec(), config.to_snapshot(), ExecutionRef(id="force"))
+        deadline = timezone.now() + timedelta(minutes=1)
+        execution = prepare_execution(
+            "default", namespace="tests", identity=identity, keys={"resource"},
+            queue_deadline=deadline, envelope_deadline=deadline,
+        )
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+        self.assertEqual(manager.force_cleanup_task("force", reason="pause")["status"], "uncertain")
+        self.assertEqual(Resource.objects.get(pk="resource").execution_id, execution.pk)
+        override = manager.force_cleanup_task(
+            "force", reason="confirmed operator request", actor="operator", release_despite_unknown_effects=True,
+        )
+        self.assertEqual(override["status"], "cleaned")
+        execution.refresh_from_db()
+        self.assertEqual(execution.evidence["release_override"]["attempt"], attempt.pk)
+        self.assertIsNone(Resource.objects.get(pk="resource").execution_id)
+
+    def test_ordinary_write_excludes_overlapping_preparation(self):
+        """Both submission and an ordinary writer use the same resource lock."""
+        if connection.vendor != "postgresql":
+            self.skipTest("Requires PostgreSQL row locks")
+
+        def submit():
+            """Attempt preparation on a different connection from the edit."""
+            try:
+                with self.assertRaises(ResourceContention):
+                    self.prepare("overlap", {"resource"})
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with ordinary_write("default", {"resource"}):
+                executor.submit(submit).result(timeout=5)
+        self.prepare("later", {"resource"})
+        with self.assertRaises(ResourceContention):
+            with ordinary_write("default", {"resource"}):
+                self.fail("An ordinary writer cannot enter on a reserved resource")
+        with transaction.atomic():
+            with ordinary_write("default", {"first-use-in-transaction"}):
+                self.assertTrue(
+                    Resource.objects.filter(pk="first-use-in-transaction").exists(),
+                    "The writer must see the independently created resource",
+                )
+
+    def test_dynamic_conflict_rolls_back_earlier_mutations(self):
+        """A failed descendant acquisition rolls back the full guarded write."""
+        if connection.vendor != "postgresql":
+            self.skipTest("Requires an independent connection for first-use rows")
+        execution = self.prepare("first", {"root"})
+        self.prepare("second", {"occupied-child"})
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+        with self.assertRaises(ResourceContention):
+            with guarded_attempt("default", execution.pk, attempt.pk) as protect:
+                Resource.objects.create(pk="effect")
+                protect({"free-child"})
+                protect({"occupied-child"})
+        self.assertFalse(Resource.objects.filter(pk="effect").exists(), "The earlier mutation must roll back")
+        self.assertIsNone(Resource.objects.get(pk="free-child").execution_id, "The added reservation must roll back")
+        self.assertIsNone(AttemptGate.objects.get(pk=attempt.pk).committed_at, "Rollback must leave no commit marker")

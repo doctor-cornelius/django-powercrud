@@ -1,6 +1,7 @@
 from typing import Any, Callable, Dict, List, Optional
 
 from django.db import models, router, transaction
+from django.conf import settings
 from django.core.exceptions import ValidationError, ObjectDoesNotExist
 
 from powercrud.logging import get_logger
@@ -17,6 +18,17 @@ log = get_logger(__name__)
 
 class OperationMixin:
     """Mixin for core bulk operations including delete, update, and permission checks."""
+
+    def _database_bulk_manager(self, task):
+        """Select the coordinator for managed or synchronous protected mutations."""
+        if task and task.coordination_config and task.coordination_config.database_alias:
+            return task.manager
+        factory = getattr(self, "get_async_manager", None)
+        if factory and getattr(settings, "TASK_COORDINATOR_DATABASE_ALIAS", None):
+            manager = factory()
+            if manager.get_coordination_config().database_alias:
+                return manager
+        return None
 
     def _get_bulk_update_selected_ids(self, queryset: models.QuerySet) -> tuple[Any, ...]:
         """Extract selected primary keys from a queryset-like object.
@@ -115,6 +127,12 @@ class OperationMixin:
             if callable(backend_path_getter)
             else getattr(self, "bulk_update_persistence_backend_path", None)
         )
+        if self._database_bulk_manager(get_current_task()) is not None:
+            if backend_path:
+                return {"success": False, "success_records": 0, "errors": [
+                    ("general", ["Custom bulk persistence requires a cooperating database write guard."]),
+                ]}
+            return self._perform_bulk_update(queryset, bulk_fields, fields_to_update, field_data, progress_callback)
         backend_config = (
             backend_config_getter()
             if callable(backend_config_getter)
@@ -312,6 +330,7 @@ class OperationMixin:
         protected = task is not None and task.lease is not None
         alias = router.db_for_write(queryset.model)
         queryset = queryset.using(alias)
+        manager = self._database_bulk_manager(task)
         total = queryset.count()
         current = 0
         deleted_count = 0
@@ -323,6 +342,15 @@ class OperationMixin:
                 if protected else transaction.atomic(using=alias)
             )
             with write_transaction:
+                if manager is not None:
+                    from task_coordinator.relationships import RelationshipGuard
+
+                    guard = RelationshipGuard(manager, protect=task.protect_resources if protected else None)
+                    check_write_checkpoint()
+                    deleted_count = guard.delete(queryset.model, self._get_bulk_update_selected_ids(queryset))
+                    if progress_callback and deleted_count:
+                        progress_callback(deleted_count, total)
+                    return {"success": True, "success_records": deleted_count, "errors": []}
                 for obj in queryset:
                     try:
                         check_write_checkpoint()
@@ -344,6 +372,8 @@ class OperationMixin:
                         raise
 
         except Exception as e:
+            if task and task.database_write is not None:
+                raise
             log.error(f"Error during bulk delete: {e}")
             errors.append((None, [str(e)]))
             # The atomic block rolled back every deletion, so none are committed.
@@ -380,6 +410,7 @@ class OperationMixin:
         protected = task is not None and task.lease is not None
         alias = router.db_for_write(queryset.model)
         queryset = queryset.using(alias)
+        manager = self._database_bulk_manager(task)
         total = queryset.count()
         current = 0
         errors = []
@@ -397,62 +428,82 @@ class OperationMixin:
                 "errors": [("general", list(getattr(e, "messages", [str(e)])))],
             }
 
-        # Bulk update - collect all changes first, then apply in transaction
-        updates_to_apply = []
-
-        # First pass: collect all changes without saving
-        for obj in queryset:
-            # log.debug(f"Preparing bulk edit for object {obj.pk}")
-            obj_changes = {"object": obj, "changes": {}}
-
-            for field_dict in field_data:
-                field = field_dict["field"]
-                value = field_dict["value"]
-                info = field_dict["info"]
-                m2m_action = field_dict.get("m2m_action")
-                m2m_values = field_dict.get("m2m_values", [])
-
-                # Process value based on field type
-                if info.get("type") == "BooleanField":
-                    if value == "true":
-                        value = True
-                    elif value == "false":
-                        value = False
-                    elif value in (None, "", "null"):
-                        value = None
-                elif (
-                    value == "null"
-                    and info.get("choices")
-                    and not info.get("is_relation")
-                ):
-                    if info.get("null"):
-                        value = None
-                    elif info.get("blank"):
-                        value = ""
-
-                # Store the change to apply later
-                obj_changes["changes"][field] = {
-                    "value": value,
-                    "info": info,
-                    "m2m_action": m2m_action,
-                    "m2m_values": m2m_values,
-                }
-
-            updates_to_apply.append(obj_changes)
-
-        # Second pass: apply all changes in a transaction
         error_occurred = False
         error_message = None
 
         try:
             write_transaction = (
-                bulk_write_transaction(queryset.model, (update["object"].pk for update in updates_to_apply), using=alias)
+                bulk_write_transaction(queryset.model, lambda: self._get_bulk_update_selected_ids(queryset), using=alias)
                 if protected else transaction.atomic(using=alias)
             )
             with write_transaction:
+                guard = None
+                if manager is not None:
+                    from task_coordinator.relationships import RelationshipGuard
+
+                    guard = RelationshipGuard(manager, protect=task.protect_resources if protected else None)
+                    guard.lock(queryset.model, self._get_bulk_update_selected_ids(queryset))
+                # Bulk update - collect all changes first, then apply in transaction
+                updates_to_apply = []
+
+                # First pass: collect all changes without saving
+                for obj in queryset:
+                    # log.debug(f"Preparing bulk edit for object {obj.pk}")
+                    obj_changes = {"object": obj, "changes": {}}
+
+                    for field_dict in field_data:
+                        field = field_dict["field"]
+                        value = field_dict["value"]
+                        info = field_dict["info"]
+                        m2m_action = field_dict.get("m2m_action")
+                        m2m_values = field_dict.get("m2m_values", [])
+
+                        # Process value based on field type
+                        if info.get("type") == "BooleanField":
+                            if value == "true":
+                                value = True
+                            elif value == "false":
+                                value = False
+                            elif value in (None, "", "null"):
+                                value = None
+                        elif (
+                            value == "null"
+                            and info.get("choices")
+                            and not info.get("is_relation")
+                        ):
+                            if info.get("null"):
+                                value = None
+                            elif info.get("blank"):
+                                value = ""
+
+                        # Store the change to apply later
+                        obj_changes["changes"][field] = {
+                            "value": value,
+                            "info": info,
+                            "m2m_action": m2m_action,
+                            "m2m_values": m2m_values,
+                        }
+
+                    updates_to_apply.append(obj_changes)
+
+                if guard is not None:
+                    for update in updates_to_apply:
+                        obj = update["object"]
+                        foreign_keys = {}
+                        many_to_many = {}
+                        for field, change in update["changes"].items():
+                            if change["info"].get("is_m2m"):
+                                many_to_many[field] = change["m2m_values"] or ()
+                            elif change["info"].get("is_relation"):
+                                value = change["value"]
+                                foreign_keys[field] = None if value in (None, "", "null") else value
+                        guard.protect_changes(obj, foreign_keys=foreign_keys, many_to_many=many_to_many)
+
                 for update in updates_to_apply:
                     check_write_checkpoint()
                     obj = update["object"]
+                    if task and task.database_write is not None and router.db_for_write(type(obj), instance=obj) != alias:
+                        raise ValidationError("Bulk writes must use a single database.")
                     changes = update["changes"]
 
                     # log.debug(f"_perform_bulk_update on {obj}")
@@ -513,6 +564,8 @@ class OperationMixin:
                         progress_callback(current, total)
 
         except Exception as e:
+            if task and task.database_write is not None:
+                raise
             # If any exception occurs, the transaction is rolled back
             error_occurred = True
             error_message = str(e)

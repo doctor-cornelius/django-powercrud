@@ -10,10 +10,12 @@
 - ✅ F4 complete. The external reviewer confirmed both follow-up fixes at `9a36f6ce`. [Phase F plan](phase_F/phase_F_plan.md)
 - ✅ F5 complete. The external reviewer cleared `dcdb1c29` with no blockers. [F5 review](phase_F/phase_F_notes.md#f5-external-review)
 - ✅ F6 complete. The external reviewer cleared `33adefac` with no blockers. [F6 review](phase_F/phase_F_notes.md#f6-external-review) · [Phase G acceptance](phase_F/phase_F_notes.md#phase-g-acceptance)
+- ✅ G1 guarded-write design approved on 5 December 2026. [Design review and approval](phase_G/phase_G_notes.md#g1-external-review-and-approval)
+- ✅ G2 implementation and independent review complete. The reviewer cleared `849eb0ff` on 7 December 2026. [G2 review closure](phase_G/phase_G_notes.md#independent-g2-review-closure)
 
 ## Next
 
-- 🔳 Plan the Phase G database design. [Phase G acceptance](phase_F/phase_F_notes.md#phase-g-acceptance)
+- 🔳 G3 deadline and retention decisions, followed by recovery proof. Present the proposed values and trade-offs for user approval. [Phase G plan](phase_G/phase_G_plan.md#g3--set-deadlines-and-retention-and-verify-recovery-and-replacement)
 
 ## ✅ Phase A: Define ownership and behavior
 
@@ -76,18 +78,19 @@ Detailed work: [Phase C plan](phase_C/phase_C_plan.md) and [notes](phase_C/phase
 
 ## Phase G — Replace authoritative cache storage
 
-1. 🔳 Review the portable guarded-write design before implementation. Prove commit and rollback evidence, safe writer handover, and the actual database alias and isolation boundaries.
-2. 🔳 Replace authoritative cache records with coordinator-owned database tables. Define and test atomic acquisition, renewal, replacement, release, reconciliation and stale-worker rollback under the same lifecycle contract.
+1. ✅ Review and approve the portable guarded-write design before implementation. Specify commit and rollback evidence, safe writer handover, and the write alias and isolation boundaries. [Approved G1 design](phase_G/phase_G_g1_design_draft.md)
+2. ✅ Replace authoritative cache records with coordinator-owned database tables. Define and test atomic acquisition, renewal, replacement, release, reconciliation and stale-worker rollback under the same lifecycle contract.
 3. 🔳 Set timeout, delivery identity retention and key reuse policies. Verify publication and cleanup recovery, and prove the replacement guarantees before consolidating WriteGuard or removing cache mechanisms.
 4. 🔳 Measure resource and query costs, and address material contention, batching, parameter limits and connection-lifetime risks using the portable implementation.
 5. 🔳 Verify removal of the cache-backed coordination store against the [F6 inventory and baseline](phase_F/phase_F_notes.md#phase-g-acceptance).
     1. 🔳 Resolve every inventory item through deletion or retention with a written justification approved by the user.
     2. 🔳 Publish the measured comparison against the F6 baseline and demonstrate zero cache-dependent correctness paths, including authorisation.
-    3. 🔳 Delete the cache-backed coordination store as a fallback. Any exception requires explicit user approval and a stated reason.
+    3. 🔳 Verify capability-based database validation and the coordinator startup check before deleting the cache-backed fallback. Any exception to fallback removal requires explicit user approval and a stated reason.
 
 ## Phase H — Validate, rehearse and release
 
-1. 🔳 Run the portable concurrency acceptance on PostgreSQL and exercise large overlapping tasks in a designated SQL Server test environment. Benchmark representative workloads against the cache-based baseline and record the exact backend coverage.
+1. 🔳 Run PostgreSQL concurrency acceptance, including large overlapping tasks, rollback and timeouts. Benchmark representative workloads against the cache-based baseline and record the PostgreSQL configurations exercised. [Database verification scope](0_async_hardening-notes.md#database-verification-scope)
+    1. 🔳 Before release, run the existing race and recovery tests manually against containerized SQL Server with mssql-django. Configure a dedicated test database and adapt PostgreSQL-only fixtures and skips so the required cases actually run. Record the command, versions, settings and results. If the checks pass, mark SQL Server verified and remove its warning. MySQL/MariaDB and Oracle remain supported and unverified.
 2. 🔳 Verify built artifacts, real q2 delivery, the standalone example and PowerCRUD integrations, including authorised progress and stop, synchronous dependency-free use and both template packs.
 3. 🔳 Rehearse a drained cutover and rollback using a draft downstream upgrade guide. Record the queue, schedule, migration and old-process checks, and carry rehearsal corrections into H4.
 4. 🔳 Update and verify the stable coordinator and PowerCRUD async documentation, including configuration and examples. Finalise the rehearsed upgrade guide and both packages' release notes. Obtain the user's review of the coordinator introduction and upgrade guide before publication. [H4 scope and acceptance](0_async_hardening-notes.md#h4--update-stable-documentation-before-publication)

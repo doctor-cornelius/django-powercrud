@@ -497,6 +497,8 @@ class BookCRUDView(SampleCRUDMixin):
             return "Guarded Sample Book demonstrates built-in Edit and inline update guards."
         return None
 
+    database_cooperating_form_persistence = True
+
     def persist_single_object(self, *, form, mode, instance=None):
         """Sample override showing where downstream form/inline writes can hook in."""
         return super().persist_single_object(
