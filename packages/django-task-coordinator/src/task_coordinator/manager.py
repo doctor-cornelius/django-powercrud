@@ -1074,7 +1074,10 @@ class TaskCoordinator:
             return {**base, "status": self.STATUSES.FAILED, "terminal": True, "reason": "expired"}
         if execution.state == "closed" and execution.evidence.get("closure_reason") == "submission_rejected":
             return {**base, "status": self.STATUSES.FAILED, "terminal": True, "reason": "submission_rejected"}
-        if effects == "rolled_back" and execution.evidence.get("released"):
+        if effects == "rolled_back" and (
+            execution.evidence.get("released")
+            or (execution.evidence.get("closure_reason") == "unresolved" and record)
+        ):
             stopped = bool(attempt and attempt.evidence.get("stop_rollback"))
             reason = rollback_reason(identity.execution.locator)
             if reason == "covered_rollback":
@@ -1268,17 +1271,26 @@ class TaskCoordinator:
                 track(task_key, execution_id, attempt_id, start=False)
                 effects = recover_expired_attempt(alias, execution_id, attempt_id)
                 recovered = None
-                if effects == "committed":
+                late_rollback = effects == "rolled_back" and Execution.objects.using(alias).filter(
+                    pk=execution_id, current_attempt=attempt_id, state="closed",
+                    evidence__closure_reason="unresolved",
+                ).exists()
+                if effects == "committed" or late_rollback:
                     identity = read_task_identity(config, task_key)
-                    if identity is not None and identity.execution.id == execution_id:
+                    finished_at = Attempt.objects.using(alias).values_list(
+                        "ended_at", flat=True,
+                    ).get(pk=attempt_id)
+                    if effects == "committed" and finished_at is None:
+                        finished_at = Attempt.objects.using(alias).values_list(
+                            "attemptgate__committed_at", flat=True,
+                        ).get(pk=attempt_id)
+                    if identity is not None and identity.execution.id == execution_id and finished_at is not None:
+                        committed = effects == "committed"
                         completion = Completion(
                             task_key=task_key, execution=identity.execution, attempt=attempt_id,
-                            success=True, finality=True, finality_reason="confirmed_commit",
-                            finished_at=Attempt.objects.using(alias).values_list(
-                                "ended_at", flat=True,
-                            ).get(pk=attempt_id) or Attempt.objects.using(alias).values_list(
-                                "attemptgate__committed_at", flat=True,
-                            ).get(pk=attempt_id),
+                            success=committed, finality=True,
+                            finality_reason="confirmed_commit" if committed else rollback_reason(identity.execution.locator),
+                            finished_at=finished_at,
                         )
                         record = terminal_snapshot(
                             CoordinatorConfig.from_snapshot(identity.coordination), identity, completion,
@@ -1288,8 +1300,6 @@ class TaskCoordinator:
                             record[key] = record[key].isoformat()
                         if admit_outcome(alias, execution_id, attempt_id, record):
                             recovered = self._q2_adapter._unsaved_task(completion, identity)
-                        else:
-                            track(task_key, execution_id, attempt_id, start=False)
                 if effects and release_fenced_execution(alias, execution_id, attempt_id):
                     summary["cleaned"][task_key] = {
                         "status": "cleaned", "reason": effects, "execution_unknown": False,

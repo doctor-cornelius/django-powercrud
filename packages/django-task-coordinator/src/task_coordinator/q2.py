@@ -314,7 +314,7 @@ def _bind_worker(task, *, for_delivery=False):
 def _log_receipt_recovery(task):
     """Identify a delivery for operator review without logging its payload."""
     log.warning(
-        "Coordinator delivery requires receipt recovery: task=%s execution=%s cluster=%s receipt=%s",
+        "Coordinator suppressed delivery pending recovery: task=%s execution=%s cluster=%s receipt=%s",
         task.get("name"), task.get("id"), task.get("cluster"), task.get("ack_id"),
     )
 
@@ -471,12 +471,17 @@ def _execute_database_reserved(task, identity, manager, args, kwargs):
     context.lease = lease
     failure = None
     result = None
-    guarded_body_completed = False
+    ambiguous_commit = False
+
+    def mark_commit_error():
+        """Remember an exception from the guarded transaction's commit phase."""
+        nonlocal ambiguous_commit
+        ambiguous_commit = True
+
     @contextmanager
     def write():
         """Expose descendant protection only during the attempt transaction."""
-        nonlocal guarded_body_completed
-        with guarded_attempt(alias, execution_id, attempt.pk) as protect:
+        with guarded_attempt(alias, execution_id, attempt.pk, on_commit_error=mark_commit_error) as protect:
             def protect_models(label, ids):
                 """Use the same resource keys as preparation and ordinary writes."""
                 from django.db import router
@@ -490,7 +495,6 @@ def _execute_database_reserved(task, identity, manager, args, kwargs):
             try:
                 yield
                 lease.check()
-                guarded_body_completed = True
             finally:
                 context.protect_resources = None
 
@@ -511,9 +515,8 @@ def _execute_database_reserved(task, identity, manager, args, kwargs):
         context.lease = None
         lease.close()
     try:
-        if isinstance(failure, (OperationalError, InterfaceError)) or (
-            guarded_body_completed and isinstance(failure, DatabaseError)
-        ) or connections[alias].closed_in_transaction:
+        connection = connections[alias]
+        if ambiguous_commit or connection.closed_in_transaction or connection.connection is None:
             raise OperationalError("The guarded writer connection was lost.") from failure
         return _finish_database_attempt(task, identity, manager, attempt, result, failure, retry_enabled, max_attempts)
     except (DatabaseError, InterfaceError, ResourceContention):

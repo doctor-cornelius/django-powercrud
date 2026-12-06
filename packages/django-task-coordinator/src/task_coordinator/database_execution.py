@@ -6,7 +6,7 @@ from datetime import timedelta
 from functools import partial
 from uuid import UUID, uuid4
 
-from django.db import DatabaseError, transaction
+from django.db import DatabaseError, InterfaceError, transaction
 from django.db.models import DateTimeField, Exists, ExpressionWrapper, OuterRef, Q
 from django.db.models.functions import Now
 
@@ -268,6 +268,8 @@ def close_execution_admission(alias, execution_id, reason):
         if execution.state in {"closed", "outcome_recorded"}:
             return bool(execution.evidence.get("released"))
         evidence = {**execution.evidence, "closure_reason": reason}
+        if reason == "unresolved":
+            evidence["unresolved_closure"] = False
         if execution.claim_count == 0:
             release_resources(alias, evidence["initial_resources"], execution_id, UUID(evidence["resource_generation"]))
             evidence["released"] = True
@@ -290,19 +292,26 @@ def _lock_gate(alias, attempt_id):
 
 
 @contextmanager
-def guarded_write(alias, attempt_id, checkpoint):
+def guarded_write(alias, attempt_id, checkpoint, *, on_commit_error=None):
     """Commit covered mutations and the attempt marker in the same transaction."""
     connection = transaction.get_connection(alias)
     if connection.in_atomic_block or not connection.get_autocommit():
         raise RuntimeError("A guarded attempt requires its own outer transaction.")
-    with transaction.atomic(using=alias, durable=True):
-        gate = _lock_gate(alias, attempt_id)
-        if gate.barred_at is not None or gate.committed_at is not None:
-            raise ResourceContention("The attempt is barred from writing.")
-        checkpoint()
-        yield
-        checkpoint()
-        AttemptGate.objects.using(alias).filter(pk=attempt_id).update(committed_at=Now())
+    committing = False
+    try:
+        with transaction.atomic(using=alias, durable=True):
+            gate = _lock_gate(alias, attempt_id)
+            if gate.barred_at is not None or gate.committed_at is not None:
+                raise ResourceContention("The attempt is barred from writing.")
+            checkpoint()
+            yield
+            checkpoint()
+            AttemptGate.objects.using(alias).filter(pk=attempt_id).update(committed_at=Now())
+            committing = True
+    except (DatabaseError, InterfaceError):
+        if committing and on_commit_error is not None:
+            on_commit_error()
+        raise
 
 
 def reconcile_gate(alias, attempt_id, settle):
@@ -353,13 +362,13 @@ class DatabaseLeaseReservations:
 
 
 @contextmanager
-def guarded_attempt(alias, execution_id, attempt_id):
+def guarded_attempt(alias, execution_id, attempt_id, *, on_commit_error=None):
     """Apply the full entry and final checks around covered mutations."""
     def checkpoint():
         """Recheck the exact attempt at transaction entry and before commit."""
         check_attempt(alias, execution_id, attempt_id)
 
-    with guarded_write(alias, attempt_id, checkpoint):
+    with guarded_write(alias, attempt_id, checkpoint, on_commit_error=on_commit_error):
         yield partial(_protect_descendants, alias, execution_id, attempt_id)
 
 
@@ -489,7 +498,8 @@ def track_unresolved_attempt(alias, execution_id, attempt_id, *, limit, start=Tr
                 unresolved_at=Now(), unresolved_deadline=_lease_deadline(limit),
             )
         return bool(executions.filter(pk=execution_id).exclude(_before_unresolved_deadline(alias)).update(
-            state="closed", closed_at=Now(), evidence={**execution.evidence, "closure_reason": "unresolved"},
+            state="closed", closed_at=Now(),
+            evidence={**execution.evidence, "closure_reason": "unresolved", "unresolved_closure": True},
         ))
 
 
@@ -525,11 +535,24 @@ def observe_retry(alias, execution_id, attempt_id, receipt):
         return opened == 1
 
 
+def _is_unresolved_deadline_closure(execution, attempt):
+    """Recognize automatic closure, including rows written before it was tagged."""
+    if execution.evidence.get("closure_reason") != "unresolved":
+        return False
+    recorded = execution.evidence.get("unresolved_closure")
+    if recorded is not None:
+        return recorded
+    return bool(
+        attempt and attempt.unresolved_deadline and execution.closed_at
+        and attempt.unresolved_deadline <= execution.closed_at
+    )
+
+
 def admit_outcome(alias, execution_id, attempt_id, record):
-    """Admit exactly one outcome before closure and retain its obligations."""
+    """Admit one outcome, including matching proof after unresolved closure."""
     with transaction.atomic(using=alias):
         execution = Execution.objects.using(alias).select_for_update().filter(
-            pk=execution_id, current_attempt=attempt_id, state__in={"ended", "outcome_recorded"},
+            pk=execution_id, current_attempt=attempt_id, state__in={"ended", "outcome_recorded", "closed"},
         ).first()
         if execution is None or execution.evidence.get("outcome") is not None:
             return False
@@ -539,9 +562,28 @@ def admit_outcome(alias, execution_id, attempt_id, record):
             "publication_pending": True,
             "external_cleanup_pending": True,
         }
-        return Execution.objects.using(alias).filter(_before_unresolved_deadline(alias), pk=execution_id).update(
-            state="outcome_recorded", evidence=evidence,
-        ) == 1
+        if execution.state == "closed":
+            attempt = Attempt.objects.using(alias).filter(pk=attempt_id, execution_id=execution_id).first()
+            if not _is_unresolved_deadline_closure(execution, attempt):
+                return False
+            gate = AttemptGate.objects.using(alias).filter(pk=attempt_id, barred_at__isnull=False).first()
+            if attempt is None or gate is None or attempt.evidence.get("conflicting_effects"):
+                return False
+            if gate.committed_at is not None:
+                if attempt.evidence.get("effects") != "committed" or record.get("reason") != "confirmed_commit":
+                    return False
+            elif (
+                attempt.ended_at is None or attempt.evidence.get("effects") != "rolled_back"
+                or record.get("reason") not in {"confirmed_rollback", "covered_rollback"}
+            ):
+                return False
+            else:
+                evidence["callback_skipped"] = True
+        else:
+            execution.state = "outcome_recorded"
+        execution.evidence = evidence
+        execution.save(using=alias, update_fields=["state", "evidence"])
+        return True
 
 
 def update_outcome_obligation(alias, execution_id, attempt_id, key, *, expected, value):
@@ -551,6 +593,8 @@ def update_outcome_obligation(alias, execution_id, attempt_id, key, *, expected,
             pk=execution_id, current_attempt=attempt_id,
         ).first()
         if execution is None or not execution.evidence.get("outcome") or execution.evidence.get(key) != expected:
+            return False
+        if key == "callback_claimed" and execution.evidence.get("callback_skipped"):
             return False
         execution.evidence = {**execution.evidence, key: value}
         execution.save(using=alias, update_fields=["evidence"])
@@ -576,6 +620,8 @@ def release_fenced_execution(alias, execution_id, attempt_id, *, actor=None, rea
         committed = gate.committed_at is not None
         rollback_ended = attempt.ended_at is not None and attempt.evidence.get("effects") == "rolled_back"
         if actor is None and (gate.barred_at is None or not (committed or rollback_ended)):
+            return False
+        if actor is None and _is_unresolved_deadline_closure(execution, attempt) and not execution.evidence.get("outcome"):
             return False
         if actor is None and not committed and attempt.stopped_at is None and execution.state in {"ended", "retry_eligible"}:
             if Execution.objects.using(alias).filter(pk=execution_id, retry_deadline__gt=Now()).exists():
