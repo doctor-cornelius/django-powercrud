@@ -113,10 +113,10 @@ def release_resources(alias, keys, execution_id, generation):
 
 
 @contextmanager
-def ordinary_write(alias, keys):
+def ordinary_write(alias, keys, *, timeout=2):
     """Hold the shared resource locks from before loading through mutation."""
     keys = set(keys)
-    initialize_for_write(alias, keys)
+    initialize_for_write(alias, keys, timeout=timeout)
     with transaction.atomic(using=alias):
         rows = lock_resources(alias, keys)
         if any(row.execution_id is not None for row in rows):

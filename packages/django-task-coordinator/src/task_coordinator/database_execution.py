@@ -1,6 +1,7 @@
 """Atomic preparation and attempt transactions for the database store."""
 
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import timedelta
 from functools import partial
 from uuid import UUID, uuid4
@@ -49,7 +50,7 @@ def read_execution_identity(alias, namespace, task_key):
 
 def read_execution_evidence(alias, execution_id):
     """Read the current execution and attempt for display without mutating either."""
-    execution = Execution.objects.using(alias).filter(pk=execution_id).first()
+    execution = Execution.objects.using(alias).annotate(database_now=Now()).filter(pk=execution_id).first()
     if execution is None:
         return None, None, False
     attempt = Attempt.objects.using(alias).annotate(database_now=Now()).filter(
@@ -59,7 +60,7 @@ def read_execution_evidence(alias, execution_id):
     return execution, attempt, expired
 
 
-def prepare_execution(alias, *, namespace, identity, keys, queue_deadline, envelope_deadline, pending_id=None):
+def prepare_execution(alias, *, namespace, identity, keys, queue_deadline=None, envelope_deadline=None, pending_id=None, timing=None):
     """Persist identity and ownership before making a delivery visible."""
     keys = set(keys)
     initialize_resources(alias, keys)
@@ -88,8 +89,21 @@ def prepare_execution(alias, *, namespace, identity, keys, queue_deadline, envel
             envelope_deadline=envelope_deadline,
         )
         generation = reserve_resources(alias, keys, execution.pk)
+        if timing is not None:
+            prepared_at = Execution.objects.using(alias).annotate(
+                database_now=Now(),
+            ).values_list("database_now", flat=True).get(pk=execution.pk)
+            execution.queue_deadline = prepared_at + timedelta(seconds=timing["QUEUE_WAIT"])
+            execution.envelope_deadline = prepared_at + timedelta(seconds=timing["DELIVERY_WINDOW"])
+            locator = {
+                **identity.execution.locator,
+                "claim_deadline": execution.envelope_deadline.timestamp(),
+                "database_timing": timing,
+            }
+            identity = replace(identity, execution=replace(identity.execution, locator=locator))
+            execution.identity = identity.to_mapping()
         execution.evidence = {"resource_generation": str(generation), "initial_resources": sorted(keys)}
-        execution.save(using=alias, update_fields=["evidence"])
+        execution.save(using=alias, update_fields=["evidence", "identity", "queue_deadline", "envelope_deadline"])
         if pending is not None:
             pending.delete(using=alias)
         return execution
@@ -115,9 +129,10 @@ def record_submission_issue(alias, namespace, task_key, issue, *, execution_id=N
                 alias, evidence["initial_resources"], execution.pk, UUID(evidence["resource_generation"]),
             )
             execution.state = "closed"
+            execution.closed_at = Now()
             evidence.update(closure_reason="submission_rejected", released=True)
         execution.evidence = evidence
-        execution.save(using=alias, update_fields=["state", "evidence"])
+        execution.save(using=alias, update_fields=["state", "evidence", "closed_at"])
         return False
 
 
@@ -163,7 +178,7 @@ def claim_execution(alias, execution_id, *, ttl, max_attempts):
             | Q(state="retry_eligible", retry_deadline__gt=Now())
         )
         eligible = executions.filter(pk=execution_id, envelope_deadline__gt=Now()).filter(admission)
-        if not eligible.exists() or not _owns_initial_resources(alias, execution):
+        if not _owns_initial_resources(alias, execution) or not eligible.filter(claim_count=execution.claim_count).update(state="running"):
             return None
         return create_attempt(alias, execution, lease_expires_at=_lease_deadline(ttl))
 
@@ -199,8 +214,9 @@ def request_stop(alias, execution_id, attempt_id):
                 UUID(execution.evidence["resource_generation"]),
             )
             execution.state = "closed"
+            execution.closed_at = Now()
             execution.evidence = {**execution.evidence, "closure_reason": "cancelled", "released": True}
-            execution.save(using=alias, update_fields=["state", "evidence"])
+            execution.save(using=alias, update_fields=["state", "evidence", "closed_at"])
             return "cancelled"
         attempt = Attempt.objects.using(alias).filter(pk=attempt_id, execution_id=execution_id)
         if not attempt.exists():
@@ -208,8 +224,9 @@ def request_stop(alias, execution_id, attempt_id):
         attempt.filter(stopped_at__isnull=True).update(stopped_at=Now())
         if execution.state == "retry_eligible":
             execution.state = "closed"
+            execution.closed_at = Now()
             execution.evidence = {**execution.evidence, "closure_reason": "retry_stopped"}
-            execution.save(using=alias, update_fields=["state", "evidence"])
+            execution.save(using=alias, update_fields=["state", "evidence", "closed_at"])
         return "accepted"
 
 
@@ -229,8 +246,9 @@ def expire_queued_execution(alias, execution_id):
             UUID(execution.evidence["resource_generation"]),
         )
         execution.state = "closed"
+        execution.closed_at = Now()
         execution.evidence = {**execution.evidence, "closure_reason": "expired", "released": True}
-        execution.save(using=alias, update_fields=["state", "evidence"])
+        execution.save(using=alias, update_fields=["state", "evidence", "closed_at"])
         return True
 
 
@@ -245,8 +263,9 @@ def close_execution_admission(alias, execution_id, reason):
             release_resources(alias, evidence["initial_resources"], execution_id, UUID(evidence["resource_generation"]))
             evidence["released"] = True
         execution.state = "closed"
+        execution.closed_at = Now()
         execution.evidence = evidence
-        execution.save(using=alias, update_fields=["state", "evidence"])
+        execution.save(using=alias, update_fields=["state", "evidence", "closed_at"])
         return bool(evidence.get("released"))
 
 
@@ -387,7 +406,7 @@ def recover_expired_attempt(alias, execution_id, attempt_id):
 
 def record_attempt_end(
     alias, execution_id, attempt_id, *,
-    stop_rollback=False, receipt=None, retry_failure=None, retry_ttl=None,
+    stop_rollback=False, receipt=None, retry_failure=None, retry_ttl=None, fixed_retry_window=False,
 ):
     """Record that the matching callable returned or completed exception handling."""
     attempts = Attempt.objects.using(alias)
@@ -411,8 +430,9 @@ def record_attempt_end(
             attempts.filter(pk=attempt_id).update(ended_at=Now(), evidence=evidence)
         if execution.state in ("running", "ownership_lost"):
             execution.state = "ended"
-            execution.retry_deadline = None
-            if retry_failure is not None:
+            if retry_failure is None:
+                execution.retry_deadline = None
+            elif execution.retry_deadline is None or not fixed_retry_window:
                 ended_at = attempts.values_list("ended_at", flat=True).get(pk=attempt_id)
                 execution.retry_deadline = min(ended_at + timedelta(seconds=retry_ttl), execution.envelope_deadline)
             execution.save(using=alias, update_fields=["state", "retry_deadline"])
@@ -522,6 +542,8 @@ def release_fenced_execution(alias, execution_id, attempt_id, *, actor=None, rea
         elif rollback_ended:
             evidence["covered_effects"] = "rolled_back"
         execution.state = "closed"
+        if execution.closed_at is None:
+            execution.closed_at = Now()
         execution.evidence = evidence
-        execution.save(using=alias, update_fields=["state", "evidence"])
+        execution.save(using=alias, update_fields=["state", "evidence", "closed_at"])
         return True

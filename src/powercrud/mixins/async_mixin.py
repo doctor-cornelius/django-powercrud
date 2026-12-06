@@ -155,6 +155,7 @@ class AsyncMixin:
         if alias is None:
             return action()
         from task_coordinator.database_resources import ResourceContention, ordinary_write, resource_key
+        from task_coordinator.config import database_timing
 
         pk = self.kwargs.get(getattr(self, "pk_url_kwarg", "pk")) or self.kwargs.get("id")
         if (pk is None and not creating) or router.db_for_write(self.model) != alias:
@@ -163,7 +164,7 @@ class AsyncMixin:
         if not creating:
             keys.add(resource_key(manager.conflict_model_prefix, self.model._meta.label_lower, self.model._meta.pk.to_python(pk)))
         try:
-            with ordinary_write(alias, keys):
+            with ordinary_write(alias, keys, timeout=database_timing(manager.conflict_ttl)["RESOURCE_INIT_WAIT"]):
                 self._database_post_alias = alias
                 try:
                     return action()
@@ -650,6 +651,7 @@ class AsyncMixin:
             database_alias = router.db_for_read(self.model)
             if coordinator_alias is not None:
                 from django.db import connections
+                from task_coordinator.config import q2_cluster_for_queue, validate_orm_timing
                 from task_coordinator.database_execution import validate_database_alias
                 from task_coordinator.database_resources import resource_key
                 from task_coordinator.models import Resource
@@ -664,6 +666,7 @@ class AsyncMixin:
                 if write_alias != coordinator_alias or foreign_transaction:
                     raise AsyncConfigurationError("Deferred submission must use the coordinator write database.")
                 validate_database_alias(write_alias)
+                validate_orm_timing(q2_cluster_for_queue(async_manager.qcluster_settings))
                 database_alias = write_alias
                 task_kwargs["ack_failure"] = True
                 if self.get_conflict_checking_enabled():

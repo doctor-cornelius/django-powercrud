@@ -5,7 +5,6 @@ import pickle
 import uuid
 from collections.abc import Mapping
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone as utc_timezone
 from typing import Any, Callable, Dict, Hashable, Optional, Set
 
 from django.apps import apps
@@ -400,14 +399,17 @@ class TaskCoordinator:
             self._require_nonempty_string(
                 getattr(self, prefix_name), f"Coordinator {prefix_name}"
             )
-        self._validate_lifetime("CONFLICT_TTL", self.conflict_ttl, optional=True)
-        if call is not None and not self.conflict_ttl:
-            raise AsyncConfigurationError("CONFLICT_TTL must be positive for managed launches.")
         self._validate_lifetime("PROGRESS_TTL", self.progress_ttl, optional=True)
-        self._validate_lifetime(
-            "CLEANUP_GRACE_PERIOD", self.cleanup_grace_period, optional=True
-        )
-        self._validate_lifetime("MAX_TASK_DURATION", self.max_task_duration, optional=True)
+        if self._coordination_config.database_alias is None:
+            self._validate_lifetime("CONFLICT_TTL", self.conflict_ttl, optional=True)
+            if call is not None and not self.conflict_ttl:
+                raise AsyncConfigurationError("CONFLICT_TTL must be positive for managed launches.")
+            self._validate_lifetime("CLEANUP_GRACE_PERIOD", self.cleanup_grace_period, optional=True)
+            self._validate_lifetime("MAX_TASK_DURATION", self.max_task_duration, optional=True)
+        else:
+            from .config import database_timing
+
+            database_timing(self.conflict_ttl)
         if isinstance(self._coordination_config.terminal_result_max_bytes, bool) or not isinstance(self._coordination_config.terminal_result_max_bytes, int) or self._coordination_config.terminal_result_max_bytes < 1024:
             raise AsyncConfigurationError("TERMINAL_RESULT_MAX_BYTES must be an integer of at least 1024.")
 
@@ -696,10 +698,13 @@ class TaskCoordinator:
 
     def _launch_database(self, call, options, *, pending_id=None):
         """Reserve a standalone call and bind the exact identity before q2 enqueue."""
+        from .config import database_timing
         from .database_execution import prepare_execution, validate_database_alias
         from .database_resources import resource_key
+        from .types import TaskIdentity
 
         config = self.get_coordination_config()
+        timing = database_timing(config.conflict_ttl)
         alias = config.database_alias
         validate_database_alias(alias)
         if call.subject is not None:
@@ -717,11 +722,9 @@ class TaskCoordinator:
             """Commit identity and the complete resource set in one transaction."""
             nonlocal execution_id
             execution_id = identity.execution.id
-            deadline = datetime.fromtimestamp(identity.execution.locator["claim_deadline"], tz=utc_timezone.utc)
-            prepare_execution(
+            execution = prepare_execution(
                 alias, namespace=config.key_namespace, identity=identity, keys=keys,
-                queue_deadline=min(timezone.now() + timedelta(seconds=config.conflict_ttl), deadline),
-                envelope_deadline=deadline, pending_id=pending_id,
+                pending_id=pending_id, timing=timing,
             )
             self._emit_lifecycle(
                 event="create",
@@ -735,6 +738,7 @@ class TaskCoordinator:
                 task_kwargs=dict(call.kwargs),
                 task_args=list(call.args),
             )
+            return TaskIdentity.from_mapping(execution.identity)
 
         try:
             self._q2_adapter.submit(call, options=options, prepare_delivery=prepare)
@@ -1052,7 +1056,7 @@ class TaskCoordinator:
             from django.utils.dateparse import parse_datetime
 
             expires_at = parse_datetime(record["expires_at"])
-            if expires_at > self._current_timestamp():
+            if expires_at > execution.database_now:
                 base.update({
                     key: record[key] for key in ("business_outcome", "details", "execution_outcome")
                 })
@@ -1218,7 +1222,7 @@ class TaskCoordinator:
 
         from .database_execution import admit_outcome, expire_queued_execution, recover_expired_attempt, release_fenced_execution
         from .database_resources import ResourceContention
-        from .models import Execution
+        from .models import Attempt, Execution
 
         alias = config.database_alias
         candidates = list(
@@ -1243,8 +1247,16 @@ class TaskCoordinator:
                         completion = Completion(
                             task_key=task_key, execution=identity.execution, attempt=attempt_id,
                             success=True, finality=True, finality_reason="confirmed_commit",
+                            finished_at=Attempt.objects.using(alias).values_list(
+                                "ended_at", flat=True,
+                            ).get(pk=attempt_id) or Attempt.objects.using(alias).values_list(
+                                "attemptgate__committed_at", flat=True,
+                            ).get(pk=attempt_id),
                         )
-                        record = terminal_snapshot(config, identity, completion)
+                        record = terminal_snapshot(
+                            CoordinatorConfig.from_snapshot(identity.coordination), identity, completion,
+                            for_cleanup=True,
+                        )
                         for key in ("finished_at", "expires_at"):
                             record[key] = record[key].isoformat()
                         if admit_outcome(alias, execution_id, attempt_id, record):
