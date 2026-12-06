@@ -15,7 +15,7 @@
 
 ## Next
 
-- 🔳 G3 deadline and retention decisions, followed by recovery proof. Present the proposed values and trade-offs for user approval. [Phase G plan](phase_G/phase_G_plan.md#g3--set-deadlines-and-retention-and-verify-recovery-and-replacement)
+- 🔳 G3 implement the approved timing and retention policy, verify worker and scheduled recovery and late delivery, and complete the WriteGuard review. [Phase G plan](phase_G/phase_G_plan.md#g3--set-deadlines-and-retention-and-verify-recovery-and-replacement)
 
 ## ✅ Phase A: Define ownership and behavior
 
