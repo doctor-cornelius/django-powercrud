@@ -1391,36 +1391,84 @@ class Q2Adapter:
             manager_config = None
         return kwargs.get("manager_class"), manager_config
 
+    def resume_database_completion(self, identity, attempt):
+        """Resume completion using the admitted outcome and retained manager."""
+        from django.utils.dateparse import parse_datetime
+
+        from .config import CoordinatorConfig
+        from .models import Execution
+
+        alias = CoordinatorConfig.from_snapshot(identity.coordination).database_alias
+        execution = Execution.objects.using(alias).filter(
+            pk=identity.execution.id, current_attempt=attempt, evidence__released=True,
+        ).first()
+        record = execution.evidence.get("outcome") if execution else None
+        if not record:
+            return
+        details = record["details"]
+        result = details.get("value")
+        if record.get("business_outcome"):
+            result = BusinessOutcome(
+                status=record["business_outcome"], message=details.get("message"),
+                processed_count=details.get("processed_count"), total_count=details.get("total_count"),
+                errors=details.get("errors"), value=result,
+            )
+        completion = Completion(
+            task_key=identity.task_key, execution=identity.execution, attempt=attempt,
+            success=record["execution_outcome"] == "success", result=result,
+            finished_at=parse_datetime(record["finished_at"]), finality=True,
+            finality_reason=record["reason"],
+        )
+        self.dispatch_completion(self._unsaved_task(completion, identity))
+
     def _dispatch_database_completion(self, manager, identity, attempt, completion, raw_task):
         """Publish admitted evidence and dispatch each independent obligation."""
+        from django.db import transaction
+        from django.utils.dateparse import parse_datetime
+
         from .database_execution import update_outcome_obligation
+        from .models import Execution
 
         alias = manager.get_coordination_config().database_alias
         execution = identity.execution.id
+        matching = Execution.objects.using(alias).filter(
+            pk=execution, current_attempt=attempt, evidence__released=True,
+        )
+        if not matching.exists():
+            return
 
         def update(key, expected, value):
             """Advance the obligation for the matching admitted attempt."""
-            return update_outcome_obligation(alias, execution, attempt, key, expected=expected, value=value)
+            return update_outcome_obligation(
+                alias, execution, attempt, key, expected=expected, value=value, nowait=True,
+            )
 
         try:
             update("publication_pending", True, False)
         except Exception:
             log.exception("Could not publish database task %s", identity.task_key)
         try:
-            if update("callback_claimed", None, True):
+            with transaction.atomic(using=alias, durable=True):
+                claimed = update("callback_claimed", None, True)
+            if claimed:
                 if manager.completion_style == "core":
                     manager.complete(replace_completion(completion, attempt=attempt, finality=True))
                 else:
                     manager.handle_task_completion(raw_task, identity.task_key)
         finally:
-            if update("external_cleanup_pending", True, "running"):
-                try:
+            with transaction.atomic(using=alias):
+                row = matching.select_for_update(nowait=True).first()
+                if row and row.evidence.get("external_cleanup_pending") in (True, "running"):
+                    record = row.evidence["outcome"]
+                    manager.cache.delete(f"{manager.progress_prefix}{identity.task_key}")
                     manager.cleanup_dashboard_data(identity.task_key)
-                    manager._emit_lifecycle(event="cleanup", task_name=identity.task_key, status=manager.get_task_status_nowait(identity.task_key))
-                except Exception:
-                    update("external_cleanup_pending", "running", True)
-                    raise
-                update("external_cleanup_pending", "running", False)
+                    manager._emit_lifecycle(
+                        event="cleanup", task_name=identity.task_key,
+                        required=manager._requires_cleanup_lifecycle,
+                        status=record["status"], timestamp=parse_datetime(record["finished_at"]),
+                        canonical_terminal=True,
+                    )
+                    update("external_cleanup_pending", row.evidence["external_cleanup_pending"], False)
 
     def dispatch_completion(
         self,

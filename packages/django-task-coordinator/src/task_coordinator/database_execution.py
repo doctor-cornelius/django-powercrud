@@ -586,10 +586,10 @@ def admit_outcome(alias, execution_id, attempt_id, record):
         return True
 
 
-def update_outcome_obligation(alias, execution_id, attempt_id, key, *, expected, value):
+def update_outcome_obligation(alias, execution_id, attempt_id, key, *, expected, value, nowait=False):
     """Change one obligation without overwriting another or touching a newer attempt."""
     with transaction.atomic(using=alias):
-        execution = Execution.objects.using(alias).select_for_update().filter(
+        execution = Execution.objects.using(alias).select_for_update(nowait=nowait).filter(
             pk=execution_id, current_attempt=attempt_id,
         ).first()
         if execution is None or not execution.evidence.get("outcome") or execution.evidence.get(key) != expected:

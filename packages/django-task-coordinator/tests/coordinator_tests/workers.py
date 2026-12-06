@@ -169,9 +169,11 @@ def run_q2_receipt_worker(
     result.put(completed.get(timeout=1))
 
 
-def run_q2_receipt_monitor(task, database_name):
+def run_q2_receipt_monitor(task, database_name, *, stop_after_callback_claim=False):
     """Persist one worker result through q2 in a separate process."""
     from queue import Queue
+    from os import _exit
+    from unittest.mock import PropertyMock, patch
 
     import django
     from django.conf import settings
@@ -184,7 +186,14 @@ def run_q2_receipt_monitor(task, database_name):
     completed = Queue()
     completed.put(task)
     completed.put("STOP")
-    monitor(completed)
+    if stop_after_callback_claim:
+        from coordinator_tests.managers import CoordinatorAsyncManager
+
+        with patch.object(CoordinatorAsyncManager, "complete", new_callable=PropertyMock) as callback:
+            callback.side_effect = lambda: _exit(79)
+            monitor(completed)
+    else:
+        monitor(completed)
 
 
 def custom_completion_hook(task):

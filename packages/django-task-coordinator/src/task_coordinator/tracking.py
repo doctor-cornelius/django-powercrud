@@ -190,10 +190,13 @@ class ModelTrackingMixin:
             observation = {"terminal": False}
         if observation.get("terminal"):
             kwargs = dict(kwargs)
+            timestamp = observation["finished_at"]
+            if timestamp is None and event == "cleanup" and kwargs.get("canonical_terminal"):
+                timestamp = kwargs.get("timestamp")
             kwargs.update(
                 status=observation["status"],
                 result=observation["details"],
-                timestamp=observation["finished_at"],
+                timestamp=timestamp,
                 canonical_terminal=True,
             )
             if event in {"create", "progress"}:

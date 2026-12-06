@@ -111,6 +111,7 @@ class TestLaunchDelivery(TransactionTestCase):
         from django_q.monitor import monitor
         from django_q.signing import SignedPackage
         from task_coordinator.config import CoordinatorConfig
+        from task_coordinator import database_execution
         from task_coordinator.models import AttemptGate, CoordinationLock, Execution, Resource
 
         if connection.vendor != "postgresql":
@@ -171,11 +172,25 @@ class TestLaunchDelivery(TransactionTestCase):
             OrmQ.objects.filter(pk=receipt).update(lock=timezone.now() - timedelta(seconds=1))
             completed = work(broker.dequeue()[0])
             delivered_result = completed.copy()
+            execution.refresh_from_db()
+            self.assertTrue(execution.evidence["released"], "The real worker releases before monitor dispatch")
+            original_deadline = execution.evidence["outcome"]["expires_at"]
+            update_obligation = database_execution.update_outcome_obligation
+
+            def interrupt_publication(alias, execution_id, attempt_id, key, **kwargs):
+                """Leave the first monitor delivery's saved result unpublished."""
+                if key == "publication_pending":
+                    raise RuntimeError("publication interrupted")
+                return update_obligation(alias, execution_id, attempt_id, key, **kwargs)
+
             with (
                 patch.object(CoordinatorAsyncManager, "complete", autospec=True, side_effect=RuntimeError("callback unavailable")) as callback,
                 patch.object(CoordinatorAsyncManager, "cleanup_dashboard_data", side_effect=[RuntimeError("cleanup unavailable"), 0]) as cleanup,
             ):
-                save(completed)
+                with patch.object(database_execution, "update_outcome_obligation", side_effect=interrupt_publication):
+                    save(completed)
+                execution.refresh_from_db()
+                self.assertTrue(execution.evidence["publication_pending"], "Interrupted publication must remain discoverable")
                 save(delivered_result)
                 self.assertEqual(callback.call_count, 1, "Duplicate monitor completion must invoke the callback at most once")
                 self.assertEqual(cleanup.call_count, 2, "Cleanup must continue independently after callback and cleanup faults")
@@ -188,6 +203,35 @@ class TestLaunchDelivery(TransactionTestCase):
             self.assertTrue(execution.evidence.get("callback_claimed"), "The monitor or hook must claim the callback")
             self.assertFalse(execution.evidence["external_cleanup_pending"], "The independently repeated cleanup must settle")
             self.assertFalse(execution.evidence["publication_pending"], "The callback and cleanup faults must leave publication intact")
+            self.assertEqual(execution.evidence["outcome"]["expires_at"], original_deadline, "Monitor replay must preserve the deadline")
+
+            interrupted_key = manager.launch(
+                "coordinator_tests.workers.receipt_retry_worker", directory, execution_options={"sync": False},
+            )
+            interrupted_receipt, payload = broker.dequeue()[0]
+            interrupted_result = work((interrupted_receipt, payload))
+            child = process_context.Process(
+                target=run_q2_receipt_monitor,
+                args=(interrupted_result, connection.settings_dict["NAME"]),
+                kwargs={"stop_after_callback_claim": True},
+            )
+            child.start()
+            child.join(10)
+            if child.is_alive():
+                child.terminate()
+                child.join(5)
+            self.assertEqual(child.exitcode, 79, "The real monitor must stop before entering the callback")
+            interrupted = Execution.objects.get(task_key=interrupted_key)
+            self.assertTrue(interrupted.evidence["callback_claimed"], "The callback claim must survive monitor exit")
+            self.assertTrue(interrupted.evidence["external_cleanup_pending"], "Cleanup must be left for recovery")
+            with patch.object(CoordinatorAsyncManager, "complete", autospec=True) as callback:
+                save(interrupted_result.copy())
+                manager.cleanup_completed_tasks()
+                callback.assert_not_called()
+            interrupted.refresh_from_db()
+            self.assertFalse(interrupted.evidence["external_cleanup_pending"], "Recovery must finish external cleanup")
+            self.assertFalse(OrmQ.objects.filter(pk=interrupted_receipt).exists(), "The matching receipt must settle")
+
             expired_key = manager.launch(
                 "coordinator_tests.workers.receipt_retry_worker", directory,
                 execution_options={"sync": False, "ack_failure": True},
