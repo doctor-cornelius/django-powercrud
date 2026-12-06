@@ -681,11 +681,9 @@ class AsyncMixin:
 
                 actor = requester(user)
                 if coordinator_alias is not None:
-                    from task_coordinator.models import PendingAccess
+                    from task_coordinator.database_execution import reserve_pending_access
 
-                    pending_id = PendingAccess.objects.using(database_alias).create(
-                        namespace=coordinator.key_namespace, task_key=task_name, principal=actor,
-                    ).pk
+                    pending_id = reserve_pending_access(database_alias, coordinator.key_namespace, task_name, actor).pk
                     task_kwargs["_pending_submission_id"] = pending_id
                 elif actor is not None:
                     async_manager.cache.set(submission_access_key(async_manager, task_name), actor, timeout=60)

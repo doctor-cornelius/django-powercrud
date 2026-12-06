@@ -743,14 +743,17 @@ class TaskCoordinator:
         try:
             self._q2_adapter.submit(call, options=options, prepare_delivery=prepare)
         except (SubmissionRejected, SubmissionUncertain) as exc:
-            from .database_execution import record_submission_issue
+            from .database_execution import record_submission_issue, settle_submission
 
             issue = "rejected" if isinstance(exc, SubmissionRejected) else "uncertain"
             try:
-                if record_submission_issue(
+                admitted = record_submission_issue(
                     alias, config.key_namespace, call.task_key, issue,
                     execution_id=execution_id, pending_id=pending_id,
-                ):
+                )
+                settle_submission(alias, config.key_namespace, call.task_key, execution_id,
+                                  "uncertain" if admitted else issue)
+                if admitted:
                     return call.task_key
             except Exception:
                 log.exception("Could not retain submission outcome for %s", call.task_key)
@@ -898,6 +901,11 @@ class TaskCoordinator:
             if identity is not None:
                 return self._observe_database_task(identity, base)
             from .models import PendingAccess
+            from .retirement import marker
+
+            retired = marker(self._coordination_config.database_alias, self._coordination_config.key_namespace, task_key)
+            if retired is not None and expected_identity is ...:
+                return {**base, **retired["evidence"], "terminal": True, "reason": "retired"}
 
             pending = PendingAccess.objects.using(self._coordination_config.database_alias).filter(
                 namespace=self._coordination_config.key_namespace, task_key=task_key,
@@ -1343,6 +1351,27 @@ class TaskCoordinator:
                         log.warning("Could not record unresolved recovery for execution %s", execution_id, exc_info=True)
             except Exception as exc:
                 summary["failed"][task_key] = str(exc)
+        from .retirement import retire_execution
+
+        eligible = Execution.objects.using(alias).filter(
+            namespace=config.key_namespace, state="closed",
+            identity__execution__locator__retirement_route__kind__in=["orm", "redis"],
+        ).values_list("task_key", "pk")
+        for task_key, execution_id in list(eligible):
+            try:
+                disposition = retire_execution(config, execution_id, self._q2_adapter)
+                if disposition == "retired":
+                    summary["cleaned"][task_key] = {"status": "cleaned", "reason": "retired"}
+                elif disposition:
+                    summary["uncertain"][task_key] = disposition
+                    log.info("Retirement deferred alias=%s namespace=%s task=%s execution=%s: %s",
+                             alias, config.key_namespace, task_key, execution_id, disposition)
+            except (DatabaseError, ResourceContention) as exc:
+                summary["uncertain"][task_key] = str(exc)
+            except Exception as exc:
+                summary["failed"][task_key] = str(exc)
+                log.exception("Retirement failed alias=%s namespace=%s task=%s execution=%s",
+                              alias, config.key_namespace, task_key, execution_id)
         return summary
 
     def _reconcile_task(self, task_key, indexed, summary):

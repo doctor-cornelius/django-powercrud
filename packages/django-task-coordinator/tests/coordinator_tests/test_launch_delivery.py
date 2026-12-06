@@ -27,6 +27,172 @@ from task_coordinator.tracking import AsyncDashboardConfig
 class TestLaunchDelivery(TransactionTestCase):
     """Use the real ORM broker and run q2 worker and monitor in a child process."""
 
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_retirement_defers_until_orm_submitter_returns(self):
+        """Keep the full execution before the insert and after an unconfirmed insert."""
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from django.db import connections
+        from django_q.brokers.orm import ORM
+        from django_q.models import OrmQ
+        from task_coordinator.config import CoordinatorConfig
+        from task_coordinator.models import CoordinationLock, Execution
+
+        if connection.vendor != "postgresql":
+            self.skipTest("Database coordination requires PostgreSQL")
+        CoordinationLock.objects.get_or_create(pk=1)
+        manager = CoordinatorAsyncManager(coordination_config=CoordinatorConfig(enabled=True, database_alias="default"))
+        before_insert, allow_insert, after_insert, allow_return = (Event() for _ in range(4))
+        enqueue = ORM.enqueue
+        key = uuid.uuid4().hex
+
+        def held_enqueue(broker, package):
+            """Expose both sides of the real broker write to recovery."""
+            before_insert.set()
+            if not allow_insert.wait(10):
+                raise TimeoutError("Test did not release the ORM insert")
+            receipt = enqueue(broker, package)
+            after_insert.set()
+            if not allow_return.wait(10):
+                raise TimeoutError("Test did not release the ORM response")
+            return receipt
+
+        def submit():
+            """Launch on an independent database connection."""
+            try:
+                return manager.launch("coordinator_tests.workers.tracked_progress_worker", "/unused",
+                                      task_key=key, execution_options={"sync": False})
+            finally:
+                connections.close_all()
+
+        with patch.object(ORM, "enqueue", held_enqueue), ThreadPoolExecutor(max_workers=1) as pool:
+            launched = pool.submit(submit)
+            try:
+                self.assertTrue(before_insert.wait(10), "The publisher must reach the pre-insert barrier")
+                row = Execution.objects.get(task_key=key)
+                past = timezone.now() - timedelta(days=2)
+                Execution.objects.filter(pk=row.pk).update(queue_deadline=past, envelope_deadline=past)
+                manager.cleanup_completed_tasks()
+                Execution.objects.filter(pk=row.pk).update(closed_at=past)
+                self.assertIn("Submission settlement", manager.cleanup_completed_tasks()["uncertain"][key])
+                self.assertFalse(OrmQ.objects.exists(), "No receipt can stand in for publisher settlement")
+                allow_insert.set()
+                self.assertTrue(after_insert.wait(10), "The publisher must reach the post-insert barrier")
+                self.assertTrue(OrmQ.objects.exists(), "The real ORM insert must be visible before response")
+                self.assertIn("Submission settlement", manager.cleanup_completed_tasks()["uncertain"][key])
+            finally:
+                allow_insert.set()
+                allow_return.set()
+            self.assertEqual(launched.result(timeout=10), key)
+        self.assertIn("matching ORM", manager.cleanup_completed_tasks()["uncertain"][key])
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_retirement_orders_real_broker_receipts_and_late_worker_copies(self):
+        """Exercise expiry and compaction around real ORM and Redis delivery."""
+        from django_q.brokers import get_broker
+        from django_q.brokers.redis_broker import Redis
+        from django_q.conf import Conf
+        from django_q.models import OrmQ, Task
+        from task_coordinator.config import CoordinatorConfig
+        from task_coordinator.models import CoordinationLock, Execution
+
+        if connection.vendor != "postgresql":
+            self.skipTest("Database coordination requires PostgreSQL")
+        CoordinationLock.objects.get_or_create(pk=1)
+        manager = CoordinatorAsyncManager(coordination_config=CoordinatorConfig(enabled=True, database_alias="default"))
+        broker = get_broker()
+        processes = get_context("spawn")
+        db_name = connection.settings_dict["NAME"]
+
+        def deliver(package, receipt, *, before_monitor=None, redis_queue=None):
+            """Send a broker copy through the existing worker and monitor harness."""
+            output = processes.Queue()
+            worker = processes.Process(
+                target=run_q2_receipt_worker, args=(package, receipt, output, settings.TEST_CACHE_DIR),
+                kwargs={"database_name": db_name, "coordinator_alias": "default"},
+            )
+            worker.start()
+            try:
+                result = output.get(timeout=15)
+                self.assertNotIn("ack_id", result, "A suppressed result cannot pass a receipt to the monitor")
+                if before_monitor is not None:
+                    before_monitor()
+                monitor = processes.Process(
+                    target=run_q2_receipt_monitor, args=(result, db_name), kwargs={"redis_queue": redis_queue},
+                )
+                monitor.start()
+                try:
+                    monitor.join(10)
+                    self.assertEqual(monitor.exitcode, 0, "The real monitor must consume the result")
+                finally:
+                    if monitor.is_alive():
+                        monitor.terminate()
+                    monitor.join()
+            finally:
+                worker.join(5)
+                if worker.is_alive():
+                    worker.terminate()
+                    worker.join()
+                output.close()
+
+        with TemporaryDirectory() as directory:
+            key = manager.launch("coordinator_tests.workers.tracked_progress_worker", directory,
+                                 execution_options={"sync": False, "cached": False})
+            row = Execution.objects.get(task_key=key)
+            self.assertEqual(row.evidence["submission_settlement"], "confirmed")
+            receipt, package = broker.dequeue()[0]
+            past = timezone.now() - timedelta(days=2)
+            Execution.objects.filter(pk=row.pk).update(queue_deadline=past, envelope_deadline=past)
+            manager.cleanup_completed_tasks()
+            Execution.objects.filter(pk=row.pk).update(closed_at=past)
+            manager.cache.set(f"{manager.progress_prefix}{key}", "stale progress")
+            summary = manager.cleanup_completed_tasks()
+            self.assertIn("receipt", summary["uncertain"][key], "A dequeued and locked ORM row still blocks retirement")
+            deliver(package, receipt, before_monitor=lambda: self.assertFalse(
+                OrmQ.objects.filter(pk=receipt).exists(), "Only the verified receipt must be removed",
+            ))
+            summary = manager.cleanup_completed_tasks()
+            self.assertEqual(summary["cleaned"][key]["reason"], "retired")
+            row.refresh_from_db()
+            self.assertEqual(row.state, "retired")
+            self.assertEqual(row.identity, {})
+            self.assertTrue(manager.get_task_observation(key)["terminal"])
+            deliver(package, receipt)
+            replay_receipt = broker.enqueue(package)
+            deliver(package, replay_receipt)
+            self.assertFalse(OrmQ.objects.filter(pk=replay_receipt).exists(), "A verified retired receipt can be acknowledged")
+            other = manager.launch("coordinator_tests.workers.tracked_progress_worker", directory,
+                                   execution_options={"sync": False})
+            wrong_receipt, _ = broker.dequeue()[0]
+            deliver(package, wrong_receipt)
+            self.assertTrue(OrmQ.objects.filter(pk=wrong_receipt).exists(), f"Preserve the receipt for {other}")
+            self.assertFalse(Task.objects.filter(id=row.pk).exists(), "Late copies must not create q2 results")
+            self.assertEqual(row.attempt_set.count(), 0, "Late copies must never be admitted")
+            password = os.environ["REDIS_PASSWORD"]
+            with patch.multiple(Conf, DJANGO_REDIS=None, REDIS={"host": "redis", "db": 15, "password": password}):
+                redis_queue = f"retirement-{uuid.uuid4().hex}"
+                redis = Redis(list_key=redis_queue)
+                try:
+                    for already_dequeued in (False, True):
+                        with self.subTest(already_dequeued=already_dequeued):
+                            key = manager.launch(
+                                "coordinator_tests.workers.tracked_progress_worker", directory,
+                                execution_options={"sync": False, "cached": False, "broker": redis},
+                            )
+                            row = Execution.objects.get(task_key=key)
+                            copy = redis.dequeue()[0] if already_dequeued else None
+                            Execution.objects.filter(pk=row.pk).update(queue_deadline=past, envelope_deadline=past)
+                            manager.cleanup_completed_tasks()
+                            Execution.objects.filter(pk=row.pk).update(closed_at=past)
+                            self.assertEqual(manager.cleanup_completed_tasks()["cleaned"][key]["reason"], "retired")
+                            self.assertEqual(redis.queue_size(), 0 if already_dequeued else 1)
+                            receipt, package = copy if already_dequeued else redis.dequeue()[0]
+                            deliver(package, receipt, redis_queue=redis_queue)
+                            self.assertFalse(Task.objects.filter(id=row.pk).exists(), "Redis late copies must not save results")
+                            self.assertEqual(row.attempt_set.count(), 0, "Redis late copies must never be admitted")
+                finally:
+                    redis.delete_queue()
+
     @override_settings(
         TASK_COORDINATOR_DATABASE_ALIAS="default",
         TASK_COORDINATOR_TIMING={"QUEUE_WAIT": 7, "RETRY_WINDOW": 1, "DELIVERY_WINDOW": 8, "LEASE_DURATION": 6},
@@ -204,6 +370,20 @@ class TestLaunchDelivery(TransactionTestCase):
             self.assertFalse(execution.evidence["external_cleanup_pending"], "The independently repeated cleanup must settle")
             self.assertFalse(execution.evidence["publication_pending"], "The callback and cleanup faults must leave publication intact")
             self.assertEqual(execution.evidence["outcome"]["expires_at"], original_deadline, "Monitor replay must preserve the deadline")
+            self.assertEqual(connection.isolation_level.name, "READ_COMMITTED")
+            self.assertNotIn(key, manager.cleanup_completed_tasks()["cleaned"], "The result deadline still protects the row")
+            execution.evidence["outcome"]["expires_at"] = (timezone.now() - timedelta(seconds=1)).isoformat()
+            execution.save(update_fields=["evidence"])
+            removed = execution.evidence.pop("initial_resources")
+            execution.save(update_fields=["evidence"])
+            self.assertIn("Resource", manager.cleanup_completed_tasks()["uncertain"][key])
+            self.assertEqual(execution.attempt_set.count(), 2, "Inconsistency preserves both attempts")
+            execution.evidence["initial_resources"] = removed
+            execution.save(update_fields=["evidence"])
+            self.assertEqual(manager.cleanup_completed_tasks()["cleaned"][key]["reason"], "retired")
+            execution.refresh_from_db()
+            self.assertEqual(execution.attempt_set.count(), 0, "A settled execution no longer needs its attempt history")
+            self.assertEqual(execution.evidence["status"], "success")
 
             interrupted_key = manager.launch(
                 "coordinator_tests.workers.receipt_retry_worker", directory, execution_options={"sync": False},

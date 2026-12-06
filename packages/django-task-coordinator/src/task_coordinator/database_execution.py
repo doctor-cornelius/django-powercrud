@@ -48,7 +48,7 @@ def read_execution_identity(alias, namespace, task_key):
 
     mapping = Execution.objects.using(alias).filter(
         namespace=namespace, task_key=task_key,
-    ).values_list("identity", flat=True).first()
+    ).exclude(state="retired").values_list("identity", flat=True).first()
     return TaskIdentity.from_mapping(mapping) if mapping is not None else None
 
 
@@ -64,6 +64,17 @@ def read_execution_evidence(alias, execution_id):
     return execution, attempt, expired
 
 
+def reserve_pending_access(alias, namespace, task_key, principal=None):
+    """Serialize preparation against other submissions for the same scoped key."""
+    with transaction.atomic(using=alias):
+        pending = PendingAccess.objects.using(alias).create(
+            namespace=namespace, task_key=task_key, principal=principal,
+        )
+        if Execution.objects.using(alias).filter(namespace=namespace, task_key=task_key).exists():
+            raise ResourceContention("The task key has already been used.")
+        return pending
+
+
 def prepare_execution(alias, *, namespace, identity, keys, queue_deadline=None, envelope_deadline=None, pending_id=None, timing=None):
     """Persist identity and ownership before making a delivery visible."""
     keys = set(keys)
@@ -75,6 +86,8 @@ def prepare_execution(alias, *, namespace, identity, keys, queue_deadline=None, 
         )
         if pending_id is None:
             matches = pending is None
+            if matches:
+                pending = reserve_pending_access(alias, namespace, identity.task_key)
         else:
             matches = (
                 pending is not None and pending.pk == pending_id
@@ -107,10 +120,24 @@ def prepare_execution(alias, *, namespace, identity, keys, queue_deadline=None, 
             identity = replace(identity, execution=replace(identity.execution, locator=locator))
             execution.identity = identity.to_mapping()
         execution.evidence = {"resource_generation": str(generation), "initial_resources": sorted(keys)}
+        if "retirement_route" in identity.execution.locator:
+            execution.evidence["submission_settlement"] = "in_flight"
         execution.save(using=alias, update_fields=["evidence", "identity", "queue_deadline", "envelope_deadline"])
         if pending is not None:
             pending.delete(using=alias)
         return execution
+
+
+def settle_submission(alias, namespace, task_key, execution_id, settlement):
+    """Record the publisher's disposition independently of worker admission."""
+    with transaction.atomic(using=alias):
+        execution = Execution.objects.using(alias).select_for_update().filter(
+            pk=execution_id, namespace=namespace, task_key=task_key,
+            evidence__submission_settlement="in_flight",
+        ).first()
+        if execution is not None:
+            execution.evidence = {**execution.evidence, "submission_settlement": settlement}
+            execution.save(using=alias, update_fields=["evidence"])
 
 
 def record_submission_issue(alias, namespace, task_key, issue, *, execution_id=None, pending_id=None):
@@ -217,7 +244,7 @@ def request_stop(alias, execution_id, attempt_id):
             return "missing"
         if execution.current_attempt != attempt_id:
             return "stale"
-        if execution.state in {"closed", "outcome_recorded"}:
+        if execution.state in {"closed", "outcome_recorded", "retired"}:
             return "final"
         if attempt_id is None:
             if execution.state != "queued" or execution.claim_count:
@@ -269,6 +296,8 @@ def close_execution_admission(alias, execution_id, reason):
     """Close admission while retaining ownership of any claimed execution."""
     with transaction.atomic(using=alias):
         execution = Execution.objects.using(alias).select_for_update().get(pk=execution_id)
+        if execution.state == "retired":
+            return True
         if execution.state in {"closed", "outcome_recorded"}:
             return bool(execution.evidence.get("released"))
         evidence = {**execution.evidence, "closure_reason": reason}

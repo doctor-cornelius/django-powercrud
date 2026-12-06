@@ -178,6 +178,8 @@ def _prepare_delivery(binding, task, task_kwargs):
         "safe_replay": binding.call.safe_replay,
         "supports_rollback_evidence": binding.call.supports_rollback_evidence,
     }
+    if binding.prepare_delivery is not None:
+        locator["retirement_route"] = options["retirement_route"]
     user = binding.call.user
     if binding.call.subject is not None:
         locator["subject"] = dict(binding.call.subject)
@@ -369,6 +371,8 @@ def _execute_reserved(*args, **kwargs):
     if task is None:
         raise RuntimeError("No coordinator delivery was bound to this worker.")
     try:
+        if _retired_delivery(task):
+            return _SUPPRESSED
         _bind_worker(task, for_delivery=True)
         _, identity, manager, _ = _worker_binding.get()
         if manager.get_coordination_config().database_alias is not None:
@@ -380,6 +384,8 @@ def _execute_reserved(*args, **kwargs):
             envelope_deadline=locator.get("claim_deadline"), classify_delivery=True,
         )
     except Exception:
+        if _retired_delivery(task):
+            return _SUPPRESSED
         _log_receipt_recovery(task)
         return _SUPPRESSED
     if status == "receipt_safe":
@@ -427,6 +433,59 @@ def _execute_reserved(*args, **kwargs):
         lease.close()
 
 
+def _retired_delivery(task):
+    """Resolve a matching marker without reconstructing the submitted manager."""
+    from .config import CoordinatorConfig
+    from .retirement import marker
+
+    try:
+        identity = TaskIdentity.from_mapping(task.get("_coordinator_identity"))
+        config = CoordinatorConfig.from_snapshot(identity.coordination)
+        if (not config.database_alias or identity.execution.backend != "q2"
+                or identity.execution.locator.get("lease_managed") is not True
+                or (task.get("name"), task.get("id")) != (identity.task_key, identity.execution.id)
+                or config.database_alias != getattr(settings, "TASK_COORDINATOR_DATABASE_ALIAS", None)):
+            return False
+        retired = marker(config.database_alias, config.key_namespace, identity.task_key)
+        if retired and retired["id"] == identity.execution.id:
+            _dispose_final_receipt(task, identity)
+            return True
+    except Exception:
+        _log_receipt_recovery(task)
+    return False
+
+
+def _dispose_final_receipt(task, identity):
+    """Remove only the verified ORM row and leave no token for monitor deletion."""
+    from .retirement import orm_queue, package_matches
+
+    route = identity.execution.locator.get("retirement_route")
+    receipt = task.get("ack_id")
+    if not receipt:
+        return
+    try:
+        if route and route["kind"] == "orm" and type(receipt) is int and receipt > 0:
+            from django_q.brokers import get_broker
+            from django_q.brokers.orm import ORM
+            from django_q.conf import Conf
+
+            broker = get_broker()
+            if (type(broker) is ORM and Conf.ORM == route["alias"] and broker.list_key == route["queue"]
+                    and task.get("cluster") in (None, route["queue"])):
+                rows = orm_queue(route).filter(pk=receipt)
+                payload = rows.values_list("payload", flat=True).first()
+                if payload is None:
+                    from django_q.models import OrmQ
+
+                    if not OrmQ.objects.using(route["alias"]).filter(pk=receipt).exists():
+                        return
+                if package_matches(payload, identity) and rows.filter(payload=payload).delete()[0] == 1:
+                    return
+    except Exception:
+        log.exception("Could not verify final ORM receipt disposition.")
+    _log_receipt_recovery(task)
+
+
 def _execute_database_reserved(task, identity, manager, args, kwargs):
     """Run a database-admitted delivery and retain its attempt evidence."""
     from functools import partial
@@ -457,13 +516,27 @@ def _execute_database_reserved(task, identity, manager, args, kwargs):
     max_attempts = timing.get("RETRY_ATTEMPTS", locator.get("max_attempts", 0)) if retry_enabled else 1
     attempt = claim_execution(alias, execution_id, ttl=lease_ttl, max_attempts=max_attempts)
     if attempt is None:
+        if _retired_delivery(task):
+            return _SUPPRESSED
         execution = Execution.objects.using(alias).filter(pk=execution_id, state="closed").first()
         if execution is not None and execution.evidence.get("released"):
             ended = Attempt.objects.using(alias).filter(
                 pk=execution.current_attempt, execution_id=execution_id, ended_at__isnull=False,
             ).exists()
-            if (execution.claim_count == 0 or ended) and _matches_orm_receipt(task, identity):
-                task["_coordinator_ack_suppressed"] = True
+            if execution.claim_count == 0 or ended:
+                if identity.execution.locator.get("retirement_route"):
+                    evidence = execution.evidence
+                    safely_final = (
+                        not evidence.get("release_override")
+                        and (evidence.get("covered_effects") in {"committed", "rolled_back"}
+                             if ended else evidence.get("closure_reason") in {"cancelled", "expired", "submission_rejected"})
+                    )
+                    if safely_final:
+                        _dispose_final_receipt(task, identity)
+                    else:
+                        _log_receipt_recovery(task)
+                elif _matches_orm_receipt(task, identity):
+                    task["_coordinator_ack_suppressed"] = True
         return _SUPPRESSED
     factory = partial(DatabaseLeaseReservations, alias, execution_id, lease_ttl)
     lease = WorkerLease(manager, identity.task_key, attempt.pk, confirmed_at, reservation_factory=factory, ttl=lease_ttl)
@@ -540,6 +613,10 @@ def _finish_database_attempt(task, identity, manager, attempt, result, failure, 
     timing = locator.get("database_timing", {})
     unsuccessful = isinstance(result, BusinessOutcome) and result.status in {"failed", "partial"}
     receipt = task.get("ack_id") if _matches_orm_receipt(task, identity, database_errors_fatal=True) else None
+    route = locator.get("retirement_route")
+    if route and route["kind"] == "orm" and task.get("ack_id") and receipt is None:
+        _log_receipt_recovery(task)
+        task.pop("ack_id", None)
     retry_failure = None
     if (
         retry_enabled and (failure is not None or unsuccessful)
@@ -1061,6 +1138,20 @@ class Q2Adapter:
         if call.manager is not None:
             cluster = self._effective_cluster_settings()
             from .config import is_orm_route, q2_cluster_for_queue
+            route = None
+            if prepare_delivery is not None and not effective_options.get("sync"):
+                from django_q.brokers import get_broker
+                from django_q.brokers.orm import ORM
+                from django_q.conf import Conf
+
+                broker = effective_options.get("broker") or get_broker(effective_options.get("cluster"))
+                async_task_kwargs["q_options"].pop("broker", None)
+                async_task_kwargs["broker"] = broker
+                if not cluster.get("broker_class"):
+                    if type(broker) is ORM:
+                        route = {"kind": "orm", "alias": Conf.ORM, "queue": broker.list_key}
+                    elif (type(broker).__module__, type(broker).__name__) == ("django_q.brokers.redis_broker", "Redis"):
+                        route = {"kind": "redis"}
             retry_requested = effective_options.get("ack_failure", cluster.get("ack_failures", False)) is False
             if (before_delivery is not None or prepare_delivery is not None) and retry_requested and not (
                 call.safe_replay or call.supports_rollback_evidence or effective_options.get("sync")
@@ -1094,6 +1185,7 @@ class Q2Adapter:
                 adapter=self,
                 call=call,
                 prepared={
+                    "retirement_route": route,
                     "cached": effective_options.get("cached", False),
                     "sync": effective_options.get("sync", False),
                     "cluster": effective_options.get("cluster"),
@@ -1138,6 +1230,24 @@ class Q2Adapter:
                 raise SubmissionUncertain(
                     call.task_key, "q2 returned an execution identifier different from its pre_enqueue identity."
                 )
+            if prepare_delivery is not None:
+                from functools import partial
+                from django.db import transaction
+                from .database_execution import settle_submission
+
+                identity = binding.identity
+                route = identity.execution.locator.get("retirement_route")
+                settle = partial(
+                    settle_submission, identity.coordination["database_alias"],
+                    identity.coordination["key_namespace"], identity.task_key, identity.execution.id, "confirmed",
+                )
+                try:
+                    if route and route["kind"] == "orm":
+                        transaction.on_commit(settle, using=route["alias"])
+                    else:
+                        settle()
+                except Exception as exc:
+                    raise SubmissionUncertain(call.task_key, "Could not record submission settlement.") from exc
             return binding.identity.execution
         # q2 applies q_options over individual values, while explicit task_name
         # remains authoritative. Preserve that effective route separately from
@@ -1421,6 +1531,24 @@ class Q2Adapter:
         )
         return self.dispatch_completion(self._unsaved_task(completion, identity))
 
+    def cleanup_database_display(self, identity, status, timestamp, *, canonical_terminal, manager=None):
+        """Run the idempotent external cleanup for a durable database closure."""
+        if manager is None:
+            from .config import CoordinatorConfig
+            from .reconstruction import construct_manager
+
+            manager = construct_manager(
+                identity.manager, coordination_config=CoordinatorConfig.from_snapshot(identity.coordination),
+                executor=self, legacy=False,
+                prepare_config=lambda manager_cls, value: manager_cls.prepare_manager_config(value),
+            )
+        manager.cache.delete(f"{manager.progress_prefix}{identity.task_key}")
+        manager.cleanup_dashboard_data(identity.task_key)
+        manager._emit_lifecycle(
+            event="cleanup", task_name=identity.task_key, required=manager._requires_cleanup_lifecycle,
+            status=status, timestamp=timestamp, canonical_terminal=canonical_terminal,
+        )
+
     def _dispatch_database_completion(self, manager, identity, attempt, completion, raw_task):
         """Publish admitted evidence and dispatch each independent obligation."""
         from django.db import transaction
@@ -1477,13 +1605,9 @@ class Q2Adapter:
                 row = lock_completion_execution(matching)
                 if row and row.evidence.get("external_cleanup_pending") in (True, "running"):
                     record = row.evidence["outcome"]
-                    manager.cache.delete(f"{manager.progress_prefix}{identity.task_key}")
-                    manager.cleanup_dashboard_data(identity.task_key)
-                    manager._emit_lifecycle(
-                        event="cleanup", task_name=identity.task_key,
-                        required=manager._requires_cleanup_lifecycle,
-                        status=record["status"], timestamp=parse_datetime(record["finished_at"]),
-                        canonical_terminal=True,
+                    self.cleanup_database_display(
+                        identity, record["status"], parse_datetime(record["finished_at"]),
+                        canonical_terminal=True, manager=manager,
                     )
                     cleaned = update("external_cleanup_pending", row.evidence["external_cleanup_pending"], False)
         except CompletionLockBusy:
@@ -1513,10 +1637,16 @@ class Q2Adapter:
             if identity.task_key != task_key:
                 raise AsyncConfigurationError("q2 completion task name does not match retained identity.")
             config = CoordinatorConfig.from_snapshot(identity.coordination)
+            task_execution_id = completion.execution.id if completion.execution else None
             retained = get_identity(config, identity.task_key)
             if retained != identity:
+                if config.database_alias and task_execution_id == identity.execution.id:
+                    from .retirement import marker
+
+                    retired = marker(config.database_alias, config.key_namespace, identity.task_key)
+                    if retired and retired["id"] == identity.execution.id:
+                        return
                 raise AsyncConfigurationError("q2 completion identity is missing, expired, or mismatched.")
-            task_execution_id = completion.execution.id if completion.execution else None
             if task_execution_id is not None and str(task_execution_id) != identity.execution.id:
                 raise AsyncConfigurationError("q2 completion execution does not match retained identity.")
             attempt = kwargs.get("_coordinator_attempt")
