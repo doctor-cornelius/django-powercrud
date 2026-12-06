@@ -132,6 +132,9 @@ def bulk_delete_task(model_path, selected_ids, user_id, **kwargs):
 
     except Exception as e:
         log.error(f"Bulk delete task failed: {e}", exc_info=True)
+        current_task = get_current_task()
+        if current_task and current_task.database_write is not None:
+            raise
         try:
             if task_name:
                 manager.update_progress(task_name, f"failed delete: {e}")
@@ -270,6 +273,9 @@ def bulk_update_task(
 
     except Exception as e:
         log.error(f"Bulk update task failed: {e}", exc_info=True)
+        current_task = get_current_task()
+        if current_task and current_task.database_write is not None:
+            raise
         try:
             if task_name:
                 manager.update_progress(task_name, f"failed update: {e}")

@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from django.conf import settings
 from django.db import connection
-from django.test import TransactionTestCase
+from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
 
 from coordinator_tests.managers import CoordinatorAsyncManager, CoordinatorTrackingManager
@@ -26,6 +26,110 @@ from task_coordinator.tracking import AsyncDashboardConfig
 
 class TestLaunchDelivery(TransactionTestCase):
     """Use the real ORM broker and run q2 worker and monitor in a child process."""
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_database_retry_requires_real_monitor(self):
+        """Retain the real ORM receipt until a fenced failure reaches the monitor."""
+        from django_q.brokers import get_broker
+        from django_q.models import OrmQ
+        from django_q.monitor import monitor
+        from django_q.signing import SignedPackage
+        from task_coordinator.config import CoordinatorConfig
+        from task_coordinator.models import AttemptGate, CoordinationLock, Execution, Resource
+
+        if connection.vendor != "postgresql":
+            self.skipTest("Database coordination requires PostgreSQL")
+        CoordinationLock.objects.get_or_create(pk=1)
+        manager = CoordinatorAsyncManager(coordination_config=CoordinatorConfig(enabled=True, database_alias="default"))
+        broker = get_broker()
+        process_context = get_context("spawn")
+
+        def work(delivery):
+            """Run the actual q2 worker on the PostgreSQL test database."""
+            receipt, payload = delivery
+            output = process_context.Queue()
+            child = process_context.Process(
+                target=run_q2_receipt_worker, args=(payload, receipt, output, settings.TEST_CACHE_DIR),
+                kwargs={"database_name": connection.settings_dict["NAME"], "coordinator_alias": "default"},
+            )
+            child.start()
+            try:
+                return output.get(timeout=15)
+            finally:
+                child.join(5)
+                if child.is_alive():
+                    child.terminate()
+                    child.join(5)
+                self.assertEqual(child.exitcode, 0, "The actual q2 worker must exit normally")
+
+        def save(task):
+            """Run q2's normal result and receipt handling."""
+            outgoing = Queue()
+            outgoing.put(task)
+            outgoing.put("STOP")
+            monitor(outgoing, broker)
+
+        with TemporaryDirectory() as directory:
+            Path(directory, "release").touch()
+            key = manager.launch(
+                "coordinator_tests.workers.receipt_retry_worker", directory, safe_replay=True,
+                conflict_ids={"test.Book": {1}}, execution_options={"sync": False, "ack_failure": False},
+            )
+            execution = Execution.objects.get(task_key=key)
+            delivery = broker.dequeue()[0]
+            first = work(delivery)
+            execution.refresh_from_db()
+            first_attempt = execution.current_attempt
+            self.assertEqual(execution.state, "ended", f"Worker failure alone must not open retry: {first!r}")
+            generation = Resource.objects.get(execution_id=execution.pk).generation
+            self.assertIsNotNone(AttemptGate.objects.get(pk=first_attempt).barred_at, "Retry requires a durable fence")
+            duplicate = work(delivery)
+            self.assertNotIn("ack_id", duplicate, "A duplicate before monitor admission must preserve the shared receipt")
+            save(duplicate)
+            self.assertTrue(OrmQ.objects.filter(pk=delivery[0]).exists(), "Saving a suppressed result must not consume the receipt")
+            save(first)
+            execution.refresh_from_db()
+            self.assertEqual(execution.state, "retry_eligible", "The real monitor must open retry")
+            self.assertEqual(Resource.objects.get(execution_id=execution.pk).generation, generation, "Retry must retain the reservation")
+            receipt, _ = delivery
+            OrmQ.objects.filter(pk=receipt).update(lock=timezone.now() - timedelta(seconds=1))
+            completed = work(broker.dequeue()[0])
+            delivered_result = completed.copy()
+            with (
+                patch.object(CoordinatorAsyncManager, "complete", autospec=True, side_effect=RuntimeError("callback unavailable")) as callback,
+                patch.object(CoordinatorAsyncManager, "cleanup_dashboard_data", side_effect=[RuntimeError("cleanup unavailable"), 0]) as cleanup,
+            ):
+                save(completed)
+                save(delivered_result)
+                self.assertEqual(callback.call_count, 1, "Duplicate monitor completion must invoke the callback at most once")
+                self.assertEqual(cleanup.call_count, 2, "Cleanup must continue independently after callback and cleanup faults")
+            execution.refresh_from_db()
+            self.assertEqual(execution.claim_count, 2, "Exactly one retry should be admitted")
+            self.assertNotEqual(execution.current_attempt, first_attempt, "Retry needs a fresh attempt")
+            self.assertFalse(OrmQ.objects.filter(pk=receipt).exists(), "Successful completion must acknowledge the receipt")
+            self.assertFalse(Resource.objects.filter(execution_id=execution.pk).exists(), "Completion must release the exact reservation")
+            self.assertEqual(execution.evidence["outcome"]["status"], "success", "The committed outcome must be durable")
+            self.assertTrue(execution.evidence.get("callback_claimed"), "The monitor or hook must claim the callback")
+            self.assertFalse(execution.evidence["external_cleanup_pending"], "The independently repeated cleanup must settle")
+            self.assertFalse(execution.evidence["publication_pending"], "The callback and cleanup faults must leave publication intact")
+            expired_key = manager.launch(
+                "coordinator_tests.workers.receipt_retry_worker", directory,
+                execution_options={"sync": False, "ack_failure": True},
+            )
+            expired = Execution.objects.get(task_key=expired_key)
+            expired_delivery = broker.dequeue()[0]
+            Execution.objects.filter(pk=expired.pk).update(queue_deadline=timezone.now() - timedelta(seconds=1))
+            manager.cleanup_completed_tasks()
+            save(work(expired_delivery))
+            expired.refresh_from_db()
+            self.assertEqual(expired.claim_count, 0, "An expired delivery must never claim")
+            self.assertFalse(OrmQ.objects.filter(pk=expired_delivery[0]).exists(), "The verified expired receipt may be acknowledged")
+
+            unbound = SignedPackage.loads(expired_delivery[1])
+            unbound.pop("_coordinator_identity")
+            unbound_receipt = broker.enqueue(SignedPackage.dumps(unbound))
+            save(work(broker.dequeue()[0]))
+            self.assertTrue(OrmQ.objects.filter(pk=unbound_receipt).exists(), "An unclassifiable receipt must be retained")
 
     def test_unproved_replay_is_disabled_at_launch(self):
         """A q2 retry request needs rollback support or a safe-replay declaration."""

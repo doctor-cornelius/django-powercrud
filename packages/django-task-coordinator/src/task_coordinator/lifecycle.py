@@ -19,6 +19,13 @@ def retry_permitted(effects, *, safe_replay):
     return effects != "committed" and (effects == "rolled_back" or safe_replay is True)
 
 
+def rollback_reason(locator):
+    """Describe rollback without claiming anything about effects outside the guard."""
+    if locator.get("supports_rollback_evidence") is True:
+        return "confirmed_rollback"
+    return "covered_rollback"
+
+
 def retry_admission_open(job):
     """A stop or confirmed commit closes replay regardless of executor policy."""
     return not job.get("stop_request") and job.get("effects", {}).get(job.get("attempt")) != "committed"

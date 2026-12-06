@@ -1,0 +1,166 @@
+"""Shared database guards for cooperating relationship writers and deletes."""
+
+from collections import defaultdict
+
+from django.apps import apps
+from django.conf import settings
+from django.db import DatabaseError, models, router, transaction
+from django.db.models.deletion import Collector, get_candidate_relations_to_delete
+
+from .database_resources import ResourceContention, initialize_for_write, lock_resources, resource_key
+
+
+class RelationshipGuard:
+    """Protect relationship changes on the caller's coordinator transaction."""
+
+    def __init__(self, manager, *, protect=None):
+        """Load the relationship declarations for this resource namespace."""
+        config = manager.get_coordination_config()
+        self.alias = config.database_alias
+        self.prefix = manager.conflict_model_prefix
+        self.protect = protect
+        declarations = getattr(settings, "TASK_COORDINATOR_PROTECTED_RELATIONSHIPS", {})
+        self.fields = []
+        for label, name in declarations.get(config.key_namespace, ()):
+            field = apps.get_model(label)._meta.get_field(name)
+            if not isinstance(field, models.ForeignKey) or not field.target_field.primary_key:
+                raise ResourceContention("Protected relationships must reference a primary key through a concrete foreign key.")
+            self.fields.append(field)
+
+    def check_route(self, model, *, instance=None):
+        """Reject a write routed away from the guarded transaction."""
+        hints = {} if instance is None else {"instance": instance}
+        if router.db_for_write(model, **hints) != self.alias:
+            raise ResourceContention("Protected relationship writes must use the coordinator database.")
+
+    def lock(self, model, ids):
+        """Use the normal resource guard for an ordinary writer or an admitted attempt."""
+        ids = {model._meta.pk.to_python(pk) for pk in ids if pk is not None}
+        if not ids:
+            return
+        self.check_route(model)
+        label = model._meta.label_lower
+        if self.protect is not None:
+            self.protect(label, ids)
+            return
+        keys = {resource_key(self.prefix, label, pk) for pk in ids}
+        initialize_for_write(self.alias, keys)
+        if any(row.execution_id is not None for row in lock_resources(self.alias, keys)):
+            raise ResourceContention("A related record is reserved by a bulk operation.")
+
+    def rows(self, queryset):
+        """Lock business rows without waiting and preserve the caller's transaction."""
+        try:
+            with transaction.atomic(using=self.alias):
+                return list(queryset.using(self.alias).order_by("pk").select_for_update(nowait=True))
+        except DatabaseError as exc:
+            raise ResourceContention("A related record is being changed.") from exc
+
+    def protect_changes(self, instance, *, foreign_keys=None, many_to_many=None):
+        """Lock both sides of each proposed change before the caller persists it."""
+        model = type(instance)
+        self.check_route(model, instance=instance)
+        self.lock(model, {instance.pk})
+        foreign_keys = foreign_keys or {}
+        prior = {}
+        for field in self.fields:
+            if field.model is model and field.name in foreign_keys:
+                old = None
+                if not instance._state.adding:
+                    old = model._base_manager.using(self.alias).values_list(field.attname, flat=True).get(pk=instance.pk)
+                new = foreign_keys[field.name]
+                self.lock(field.remote_field.model, {old, getattr(new, "pk", new)})
+                prior[field.attname] = old
+        if prior and not instance._state.adding:
+            current = self.rows(model._base_manager.filter(pk=instance.pk))
+            if not current or any(getattr(current[0], name) != old for name, old in prior.items()):
+                raise ResourceContention("A relationship changed before it could be protected.")
+        for name, values in (many_to_many or {}).items():
+            field = model._meta.get_field(name)
+            through = field.remote_field.through
+            source = through._meta.get_field(field.m2m_field_name())
+            target = through._meta.get_field(field.m2m_reverse_field_name())
+            self.check_route(through, instance=instance)
+            if source not in self.fields and target not in self.fields:
+                continue
+            self.lock(model, {instance.pk})
+            old = set()
+            if not instance._state.adding:
+                old = set(through._base_manager.using(self.alias).filter(
+                    **{source.attname: instance.pk},
+                ).values_list(target.attname, flat=True))
+            if isinstance(values, models.QuerySet):
+                values = values.using(self.alias)
+            self.lock(target.remote_field.model, old | {getattr(value, "pk", value) for value in values})
+
+    def delete(self, model, ids):
+        """Discover and lock the declared graph, then execute one verified collector."""
+        self.lock(model, ids)
+        roots = self.rows(model._base_manager.filter(pk__in=ids))
+        known = defaultdict(set)
+        visited = defaultdict(set)
+        frontier = [(model, roots)]
+        while frontier:
+            current, instances = frontier.pop()
+            fresh = [obj for obj in instances if obj.pk not in visited[current]]
+            if not fresh:
+                continue
+            current_ids = {obj.pk for obj in fresh}
+            visited[current].update(current_ids)
+            known[current].update(current_ids)
+            self.lock(current, current_ids)
+            for relation in get_candidate_relations_to_delete(current._meta):
+                action = relation.field.remote_field.on_delete
+                if action not in {
+                    models.CASCADE, models.SET_NULL, models.PROTECT, models.RESTRICT, models.DO_NOTHING,
+                }:
+                    raise ResourceContention("Protected deletion cannot run a custom cascade action.")
+                if action in {models.CASCADE, models.SET_NULL} and relation.field not in self.fields:
+                    raise ResourceContention(f"Deletion reaches undeclared relationship {relation.field}.")
+            for obj in fresh:
+                self.check_route(current, instance=obj)
+            for field in self.fields:
+                if field.model is current:
+                    self.lock(field.remote_field.model, {getattr(obj, field.attname) for obj in fresh})
+                if field.remote_field.model is current:
+                    children = self.rows(field.model._base_manager.filter(**{f"{field.attname}__in": current_ids}))
+                    self.lock(field.model, {child.pk for child in children})
+                    for child in children:
+                        self.check_route(field.model, instance=child)
+                    if field.remote_field.on_delete is models.CASCADE:
+                        frontier.append((field.model, children))
+                    else:
+                        known[field.model].update(child.pk for child in children)
+
+        for root in roots:
+            validate = getattr(root, "before_protected_delete", None)
+            if validate is not None:
+                validate()
+            elif type(root).delete is not models.Model.delete:
+                raise ResourceContention("Custom deletes must declare their guarded validation hook.")
+        collector = Collector(using=self.alias)
+        if roots:
+            collector.collect(roots)
+        for target, objects in collector.data.items():
+            self._verify(target, {obj.pk for obj in objects}, known)
+        collector.fast_deletes = [self._verify_queryset(queryset, known) for queryset in collector.fast_deletes]
+        for (field, value), groups in collector.field_updates.items():
+            for index, group in enumerate(groups):
+                if isinstance(group, models.QuerySet):
+                    groups[index] = self._verify_queryset(group, known)
+                else:
+                    self._verify(field.model, {obj.pk for obj in group}, known)
+        collector.delete()
+        return len(roots)
+
+    def _verify(self, model, ids, known):
+        """Reject a mutation outside the exact protected graph."""
+        if not ids <= known[model]:
+            raise ResourceContention(f"Deletion would mutate undeclared {model._meta.label_lower} rows.")
+        self.check_route(model)
+
+    def _verify_queryset(self, queryset, known):
+        """Bound a deferred collector operation to its verified rows."""
+        ids = set(queryset.using(self.alias).values_list("pk", flat=True))
+        self._verify(queryset.model, ids, known)
+        return queryset.using(self.alias).filter(pk__in=ids)

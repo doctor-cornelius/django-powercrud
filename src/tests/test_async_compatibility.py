@@ -135,10 +135,15 @@ class TestAsyncCompatibility(TestCase):
 
     def test_combined_app_startup_registers_each_q2_receiver_once(self):
         """Both consumer and standalone app startup can be used together."""
+        from django.apps import apps
         from django.conf import settings
         from django_q import signals
 
-        with override_settings(INSTALLED_APPS=[*settings.INSTALLED_APPS, "task_coordinator"]):
+        installed_apps = list(settings.INSTALLED_APPS)
+        if not apps.is_installed("task_coordinator"):
+            installed_apps.append("task_coordinator.apps.CoordinatorConfig")
+
+        with override_settings(INSTALLED_APPS=installed_apps):
             for name in ("pre_enqueue", "pre_execute", "post_execute_in_worker", "post_execute"):
                 with self.subTest(signal=name):
                     responses = getattr(signals, name).send(sender=None, task={})

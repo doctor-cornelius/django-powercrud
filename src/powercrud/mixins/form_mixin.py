@@ -938,6 +938,15 @@ class FormMixin:
         return super().show_form(request, *args, **kwargs)
 
     def process_form(self, request, *args, **kwargs):
+        """Hold a shared resource lock around update POST processing."""
+        guard = getattr(self, "_with_database_post_guard", None)
+        if self.role == Role.UPDATE and guard is not None:
+            return guard(lambda: self._process_form_post(request, *args, **kwargs))
+        if self.role == Role.CREATE and guard is not None:
+            return guard(lambda: self._process_form_post(request, *args, **kwargs), creating=True)
+        return self._process_form_post(request, *args, **kwargs)
+
+    def _process_form_post(self, request, *args, **kwargs):
         """
         Reject denied create/update POSTs before form construction or persistence.
         """
@@ -997,6 +1006,9 @@ class FormMixin:
                 self.object = form.instance
                 return self._render_conflict_response(self.request, pk, "update")
 
+        protect = getattr(self, "_protect_database_form", None)
+        if protect is not None:
+            protect(form)
         self.object = self.persist_single_object(
             form=form,
             mode="form",

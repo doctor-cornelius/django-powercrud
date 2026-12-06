@@ -21,6 +21,12 @@ def check_write_checkpoint(*, all_resources=False):
     """Check ownership and cooperative stop before writing or committing."""
     check_task_ownership(all_resources=all_resources)
     context = get_current_task()
+    if context and context.lease and context.coordination_config and context.coordination_config.database_alias:
+        from .database_execution import check_attempt
+
+        database = context.lease.reservations
+        check_attempt(database.alias, database.execution_id, context.lease.attempt)
+        return
     if context and context.coordination_config and context.lease and context.lease.reservations.stop_requested(
         context.task_name, context.lease.attempt
     ):
@@ -80,6 +86,19 @@ def bulk_write_transaction(model, ids, *, using):
         return
 
     guard_enabled = apps.is_installed(APP_NAME)
+    database_alias = context.coordination_config.database_alias if context.coordination_config else None
+    if database_alias is not None:
+        if using != database_alias or context.database_write is None:
+            raise AsyncConfigurationError("Managed writes must use the coordinator write boundary.")
+        with context.database_write():
+            check_write_checkpoint()
+            selected = tuple(ids() if callable(ids) else ids)
+            context.protect_resources(model._meta.label_lower, selected)
+            if guard_enabled:
+                _guard_resources(using, context.lease, model._meta.label_lower, selected)
+            yield
+            check_write_checkpoint(all_resources=True)
+        return
     handover_alias = guarded_handover_alias(context.coordination_config) if context.coordination_config else None
     if handover_alias is not None and (not guard_enabled or handover_alias != using):
         raise AsyncConfigurationError("The write transaction cannot enforce the configured handover guards.")

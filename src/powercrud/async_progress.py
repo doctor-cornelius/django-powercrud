@@ -32,6 +32,18 @@ def can_access_task(manager, request, identity, action):
     )
 
 
+def read_pending_task(manager, task_name):
+    """Read the owner and exact row identity of an unpromoted submission."""
+    config = manager.get_coordination_config()
+    if config.database_alias is None:
+        return None, manager.cache.get(submission_access_key(manager, task_name))
+    from task_coordinator.models import PendingAccess
+
+    return PendingAccess.objects.using(config.database_alias).filter(
+        namespace=config.key_namespace, task_key=task_name,
+    ).values_list("pk", "principal").first() or (None, None)
+
+
 def progress_view(*, manager_factory, template_name=None):
     """Build the existing progress response flow around an application factory."""
     @require_http_methods(["GET", "POST"])
@@ -53,6 +65,11 @@ def progress_view(*, manager_factory, template_name=None):
                 return respond(denied, status=404)
             manager = manager_factory()
             identity = manager.get_task_identity(task_name)
+            pending = None
+            if identity is None and not stopping:
+                pending = read_pending_task(manager, task_name)
+                if pending[0] is None and manager.get_coordination_config().database_alias is not None:
+                    identity = manager.get_task_identity(task_name)
             disposition = None
             if stopping:
                 if not can_access_task(manager, request, identity, "request_stop"):
@@ -63,7 +80,7 @@ def progress_view(*, manager_factory, template_name=None):
                     return respond({"error": "Stop target required"}, status=400)
                 disposition = manager.request_task_stop(identity, execution, attempt or None)
             if identity is None:
-                if manager.cache.get(submission_access_key(manager, task_name)) != actor:
+                if pending is None or pending[1] != actor:
                     return respond(denied, status=404)
             elif not can_access_task(manager, request, identity, "view_progress"):
                 if stopping:
@@ -73,7 +90,16 @@ def progress_view(*, manager_factory, template_name=None):
                     return respond({"stop_disposition": disposition, "lifecycle_status": observation.get("lifecycle_status")})
                 return respond(denied, status=404)
             observation = manager.get_task_observation(task_name, cache_only=True, expected_identity=identity)
-            if manager.get_task_identity(task_name) != identity:
+            current = manager.get_task_identity(task_name)
+            if identity is None and current is not None and pending[0] is not None and request.method == "GET":
+                identity = current
+                if not can_access_task(manager, request, identity, "view_progress"):
+                    return respond(denied, status=404)
+                observation = manager.get_task_observation(task_name, cache_only=True, expected_identity=identity)
+                current = manager.get_task_identity(task_name)
+            if current != identity:
+                return respond(denied, status=404)
+            if identity is None and read_pending_task(manager, task_name) != pending:
                 return respond(denied, status=404)
             try:
                 unknown_elapsed = int(request.GET.get("unknown_elapsed_ms", "0"))
@@ -103,7 +129,7 @@ def progress_view(*, manager_factory, template_name=None):
                 progress = None
             reason = observation["reason"] if observation["reason"] in {
                 "submission_rejected", "submission_uncertain", "confirmed_commit", "confirmed_rollback",
-                "attempt_effects_unconfirmed", "progress_missing",
+                "attempt_effects_unconfirmed", "covered_rollback", "progress_missing",
             } else None
             message = {
                 "pending": "Preparing background task.",
@@ -115,6 +141,8 @@ def progress_view(*, manager_factory, template_name=None):
                 message = "The background task was not submitted."
             elif reason == "submission_uncertain":
                 message = "Submission could not be confirmed."
+            elif reason == "covered_rollback":
+                message = "The guarded database writes rolled back. Wider effects are unknown."
             elif identity is None:
                 message = "Waiting to submit after the database commits."
             response = {

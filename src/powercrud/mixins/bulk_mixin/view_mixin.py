@@ -524,6 +524,14 @@ class ViewMixin:
             )
         if self._bulk_requires_guarded_worker():
             return self._render_bulk_edit_error(request, template_errors, "This bulk operation requires a guarded background worker.")
+        from .operation_mixin import OperationMixin
+
+        if (
+            self._database_bulk_manager(None) is not None
+            and type(self).persist_bulk_update is not OperationMixin.persist_bulk_update
+            and not getattr(self, "database_cooperating_bulk_persistence", False)
+        ):
+            return self._render_bulk_edit_error(request, template_errors, "Custom bulk persistence requires a cooperating database write guard.")
         result = self.persist_bulk_update(
             queryset=queryset,
             fields_to_update=fields_to_update,

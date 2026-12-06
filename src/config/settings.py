@@ -199,6 +199,18 @@ DATABASES = {
 
 
 # django-q2 settings
+TASK_COORDINATOR_PROTECTED_RELATIONSHIPS = {
+    "powercrud": (
+        ("sample.Book", "author"),
+        ("sample.Profile", "author"),
+        ("sample.Profile", "favorite_genre"),
+        ("sample.Author_genres", "author"),
+        ("sample.Author_genres", "genre"),
+        ("sample.Book_genres", "book"),
+        ("sample.Book_genres", "genre"),
+    ),
+}
+
 Q_CLUSTER = {
     "name": "powercrud",
     "workers": 4,

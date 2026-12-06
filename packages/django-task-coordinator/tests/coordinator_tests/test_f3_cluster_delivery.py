@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from django.conf import settings
 from django.core.cache import caches
-from django.db import connection
+from django.db import connection, models
 from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
 from django_q.brokers.orm import ORM
@@ -356,9 +356,10 @@ class TestF3ClusterDelivery(TransactionTestCase):
                     "OPTIONS": {"MAX_ENTRIES": max_entries, "CULL_FREQUENCY": 2},
                 }
                 if max_entries is not None:
+                    expires_type = models.DateTimeField().db_type(connection)
                     with connection.cursor() as cursor:
                         cursor.execute(
-                            f"CREATE TABLE {table} (cache_key varchar(255) PRIMARY KEY, value text, expires datetime)",
+                            f"CREATE TABLE {table} (cache_key varchar(255) PRIMARY KEY, value text, expires {expires_type})",
                         )
                 try:
                     with self.isolated_queue(redis if max_entries is None else database_cache):

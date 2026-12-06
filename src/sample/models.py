@@ -29,7 +29,7 @@ class Author(models.Model):
         """Slow sample background saves enough to try cooperative stop."""
         context = get_current_task()
         if context and context.lease is not None:
-            time.sleep(0.75)
+            time.sleep(0.1)
         return super().save(*args, **kwargs)
 
     @property
@@ -92,12 +92,16 @@ class Genre(models.Model):
         if self.numeric_string and not self.numeric_string.isnumeric():
             raise ValidationError("Numeric string must be numeric")
 
-    def delete(self, *args, **kwargs):
+    def before_protected_delete(self):
         """Refuse deletion for the protected demo row used by the sample app."""
         if self.name == self.PROTECTED_SAMPLE_NAME:
             raise ValidationError(
                 "Protected Sample Genre exists to demonstrate handled delete refusals."
             )
+
+    def delete(self, *args, **kwargs):
+        """Apply the same refusal to a direct sample deletion."""
+        self.before_protected_delete()
         return super().delete(*args, **kwargs)
 
     def __str__(self):
@@ -195,11 +199,15 @@ class Book(models.Model):
 
         return response
 
-    def delete(self, *args, **kwargs):
+    def before_protected_delete(self):
         """insert a delay for testing async processing"""
         log.debug(f"Delete book: {self.title}: about to start sleep")
         time.sleep(2)
         log.debug(f"Delete book: {self.title}: completed operation")
+
+    def delete(self, *args, **kwargs):
+        """Apply the sample delay to a direct deletion."""
+        self.before_protected_delete()
         return super().delete(*args, **kwargs)
 
     def __str__(self):
