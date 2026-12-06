@@ -467,11 +467,21 @@ def test_real_bulk_m2m_change_rolls_back_on_parent_contention(protected_relation
     authors = Author.objects.bulk_create([Author(name=f"M2M author {index}") for index in range(size)])
     old = Genre.objects.create(name="Existing link")
     new = Genre.objects.create(name="Proposed link")
-    Author.genres.through.objects.bulk_create([Author.genres.through(author=author, genre=old) for author in authors])
-    chosen = old if action == "remove" else new
+    proposed = old if action == "remove" else new
+    chosen = proposed
+    originals = [old] * size
+    if size > 500:
+        from task_coordinator.database_resources import resource_key
+
+        originals = Genre.objects.bulk_create([Genre(name=f"Existing genre {index}") for index in range(size)])
+        prefix = AsyncManager().conflict_model_prefix
+        chosen = max([new, *originals], key=lambda genre: resource_key(prefix, "sample.genre", genre.pk))
+    Author.genres.through.objects.bulk_create([
+        Author.genres.through(author=author, genre=genre) for author, genre in zip(authors, originals)
+    ])
     client.post(reverse("sample:author-bulk-edit"), {
         "bulk_submit": "1", "selected_ids[]": [author.pk for author in authors],
-        "fields_to_update": ["genres"], "genres_action": action, "genres": [chosen.pk],
+        "fields_to_update": ["genres"], "genres_action": action, "genres": [proposed.pk],
     }, HTTP_HX_REQUEST="true")
     execution = Execution.objects.get()
     broker = get_broker()
@@ -499,7 +509,9 @@ def test_real_bulk_m2m_change_rolls_back_on_parent_contention(protected_relation
     assert execution.evidence["outcome"]["status"] == "failed", "Contended M2M writes must report failure"
     assert execution.claim_count == 1, "The conflict must finish without retry"
     assert AttemptGate.objects.get(pk=execution.current_attempt).committed_at is None, "The failed write must leave no marker"
-    assert old.authors.count() == size and not new.authors.exists(), "The entire batch must preserve its original links"
+    assert set(Author.genres.through.objects.values_list("author_id", "genre_id")) == {
+        (author.pk, genre.pk) for author, genre in zip(authors, originals)
+    }, "The entire batch must preserve its original links"
     assert not Resource.objects.filter(execution_id=execution.pk).exists(), "The rolled-back batch must release its ownership"
 
 
