@@ -7,7 +7,7 @@ from functools import partial
 from uuid import UUID, uuid4
 
 from django.db import DatabaseError, transaction
-from django.db.models import DateTimeField, ExpressionWrapper, Q
+from django.db.models import DateTimeField, Exists, ExpressionWrapper, OuterRef, Q
 from django.db.models.functions import Now
 
 from .database_resources import (
@@ -151,11 +151,18 @@ def create_attempt(alias, execution, *, lease_expires_at):
 
 def _owns_initial_resources(alias, execution):
     """Read committed initial ownership without locking resources during renewal."""
-    keys = execution.evidence["initial_resources"]
+    keys = execution.evidence.get("initial_resources")
+    generation = execution.evidence.get("resource_generation")
+    if not isinstance(keys, list) or not generation:
+        return False
+    try:
+        generation = UUID(str(generation))
+    except ValueError:
+        return False
     return Resource.objects.using(alias).filter(
         pk__in=keys,
         execution_id=execution.pk,
-        generation=execution.evidence["resource_generation"],
+        generation=generation,
     ).count() == len(keys)
 
 
@@ -177,7 +184,9 @@ def claim_execution(alias, execution_id, *, ttl, max_attempts):
             Q(state="queued", queue_deadline__gt=Now(), claim_count=0)
             | Q(state="retry_eligible", retry_deadline__gt=Now())
         )
-        eligible = executions.filter(pk=execution_id, envelope_deadline__gt=Now()).filter(admission)
+        eligible = executions.filter(pk=execution_id, envelope_deadline__gt=Now()).filter(
+            admission, _before_unresolved_deadline(alias),
+        )
         if not _owns_initial_resources(alias, execution) or not eligible.filter(claim_count=execution.claim_count).update(state="running"):
             return None
         return create_attempt(alias, execution, lease_expires_at=_lease_deadline(ttl))
@@ -379,7 +388,7 @@ def recover_expired_attempt(alias, execution_id, attempt_id):
         gate = _lock_gate(alias, attempt_id)
         execution = Execution.objects.using(alias).select_for_update().filter(
             pk=execution_id, current_attempt=attempt_id,
-            state__in=("running", "ownership_lost", "ended", "retry_eligible", "closed"),
+            state__in=("running", "ownership_lost", "ended", "retry_eligible", "outcome_recorded", "closed"),
         ).first()
         if execution is None:
             return None
@@ -395,7 +404,7 @@ def recover_expired_attempt(alias, execution_id, attempt_id):
             attempts.update(evidence={**attempt.evidence, "conflicting_effects": [previous, effects]})
             return None
         attempts.update(evidence={**attempt.evidence, "effects": effects})
-        if effects == "committed" and execution.state not in {"closed", "ended"}:
+        if effects == "committed" and execution.state not in {"closed", "ended", "outcome_recorded"}:
             execution.state = "outcome_recorded"
             execution.save(using=alias, update_fields=["state"])
         elif execution.state == "running":
@@ -439,6 +448,51 @@ def record_attempt_end(
         return True
 
 
+def _before_unresolved_deadline(alias):
+    """Keep admission and the recovery deadline in the same SQL decision."""
+    return ~Exists(Attempt.objects.using(alias).filter(
+        pk=OuterRef("current_attempt"), execution_id=OuterRef("pk"), unresolved_deadline__lte=Now(),
+    ))
+
+
+def track_unresolved_attempt(alias, execution_id, attempt_id, *, limit, start=True):
+    """Start or close recovery for a matching attempt without taking its write gate."""
+    executions = Execution.objects.using(alias)
+    with transaction.atomic(using=alias):
+        execution = executions.select_for_update().filter(
+            pk=execution_id, current_attempt=attempt_id,
+            state__in=("running", "ownership_lost", "ended", "retry_eligible", "outcome_recorded"),
+        ).first()
+        if execution is None or execution.evidence.get("outcome") or execution.evidence.get("released"):
+            return False
+        attempts = Attempt.objects.using(alias).filter(pk=attempt_id, execution_id=execution_id)
+        eligible = attempts.filter(Q(lease_expires_at__lte=Now()) | Q(ended_at__isnull=False))
+        attempt = eligible.first()
+        if attempt is None:
+            return False
+        if attempt.unresolved_at is None:
+            if not start:
+                return False
+            if (
+                execution.state in {"ended", "retry_eligible"} and attempt.stopped_at is None
+                and attempt.evidence.get("retry_failure") and attempt.evidence.get("effects") == "rolled_back"
+                and attempt.evidence.get("receipt")
+                and not attempt.evidence.get("conflicting_effects")
+                and AttemptGate.objects.using(alias).filter(
+                    pk=attempt_id, barred_at__isnull=False, committed_at__isnull=True,
+                ).exists()
+                and _owns_initial_resources(alias, execution)
+                and executions.filter(pk=execution_id, retry_deadline__gt=Now()).exists()
+            ):
+                return False
+            eligible.filter(unresolved_at__isnull=True).update(
+                unresolved_at=Now(), unresolved_deadline=_lease_deadline(limit),
+            )
+        return bool(executions.filter(pk=execution_id).exclude(_before_unresolved_deadline(alias)).update(
+            state="closed", closed_at=Now(), evidence={**execution.evidence, "closure_reason": "unresolved"},
+        ))
+
+
 def observe_retry(alias, execution_id, attempt_id, receipt):
     """Open the retry window only for a monitor-observed, fenced failure."""
     executions = Execution.objects.using(alias)
@@ -463,7 +517,12 @@ def observe_retry(alias, execution_id, attempt_id, receipt):
             pk=attempt_id, barred_at__isnull=False, committed_at__isnull=True,
         ).exists():
             return False
-        return executions.filter(pk=execution_id, retry_deadline__gt=Now()).update(state="retry_eligible") == 1
+        opened = executions.filter(_before_unresolved_deadline(alias), pk=execution_id, retry_deadline__gt=Now()).update(
+            state="retry_eligible",
+        )
+        if opened:
+            Attempt.objects.using(alias).filter(pk=attempt_id).update(unresolved_at=None, unresolved_deadline=None)
+        return opened == 1
 
 
 def admit_outcome(alias, execution_id, attempt_id, record):
@@ -474,15 +533,15 @@ def admit_outcome(alias, execution_id, attempt_id, record):
         ).first()
         if execution is None or execution.evidence.get("outcome") is not None:
             return False
-        execution.evidence = {
+        evidence = {
             **execution.evidence,
             "outcome": record,
             "publication_pending": True,
             "external_cleanup_pending": True,
         }
-        execution.state = "outcome_recorded"
-        execution.save(using=alias, update_fields=["state", "evidence"])
-        return True
+        return Execution.objects.using(alias).filter(_before_unresolved_deadline(alias), pk=execution_id).update(
+            state="outcome_recorded", evidence=evidence,
+        ) == 1
 
 
 def update_outcome_obligation(alias, execution_id, attempt_id, key, *, expected, value):

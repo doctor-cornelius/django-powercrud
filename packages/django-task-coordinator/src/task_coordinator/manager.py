@@ -1079,10 +1079,13 @@ class TaskCoordinator:
             reason = rollback_reason(identity.execution.locator)
             if reason == "covered_rollback":
                 return {**base, "status": self.STATUSES.FAILED, "terminal": True,
-                        "reason": reason, "lifecycle_status": "failed", "outcome_unknown": True}
+                        "reason": reason, "lifecycle_status": "stopped" if stopped else "failed",
+                        "outcome_unknown": True}
             return {**base, "status": self.STATUSES.FAILED, "terminal": True,
                     "reason": "stopped" if stopped else reason,
                     "lifecycle_status": "stopped" if stopped else "failed"}
+        if execution.state == "closed" and execution.evidence.get("closure_reason") == "unresolved":
+            return {**base, "reason": "attempt_effects_unconfirmed", "outcome_unknown": True}
         if attempt is not None and attempt.stopped_at is not None:
             return {**base, "lifecycle_status": "stop_requested", "outcome_unknown": expired}
         if execution.state in {"queued", "running", "ended", "ownership_lost", "retry_eligible"}:
@@ -1220,7 +1223,11 @@ class TaskCoordinator:
         from django.db import DatabaseError
         from django.db.models import Q
 
-        from .database_execution import admit_outcome, expire_queued_execution, recover_expired_attempt, release_fenced_execution
+        from .config import database_timing
+        from .database_execution import (
+            admit_outcome, expire_queued_execution, recover_expired_attempt, release_fenced_execution,
+            track_unresolved_attempt,
+        )
         from .database_resources import ResourceContention
         from .models import Attempt, Execution
 
@@ -1231,6 +1238,25 @@ class TaskCoordinator:
             .values_list("task_key", "pk", "current_attempt")
         )
         summary["active_tasks"] = len(candidates)
+
+        def track(task_key, execution_id, attempt_id, *, start):
+            """Record the first unresolved pass or close overdue admission."""
+            from django.db import transaction
+
+            identity = read_task_identity(config, task_key)
+            if identity is None or identity.execution.id != execution_id:
+                return
+            timing = identity.execution.locator.get("database_timing")
+            limit = (timing or database_timing(config.conflict_ttl))["UNRESOLVED_LIMIT"]
+            if track_unresolved_attempt(alias, execution_id, attempt_id, limit=limit, start=start):
+                transaction.on_commit(
+                    lambda: log.warning(
+                        "Closed unresolved task admission alias=%s namespace=%s task=%s execution=%s attempt=%s",
+                        alias, config.key_namespace, task_key, execution_id, attempt_id,
+                    ),
+                    using=alias,
+                )
+
         for task_key, execution_id, attempt_id in candidates:
             try:
                 if attempt_id is None:
@@ -1239,6 +1265,7 @@ class TaskCoordinator:
                             "status": "cleaned", "reason": "expired", "execution_unknown": False,
                         }
                     continue
+                track(task_key, execution_id, attempt_id, start=False)
                 effects = recover_expired_attempt(alias, execution_id, attempt_id)
                 recovered = None
                 if effects == "committed":
@@ -1261,6 +1288,8 @@ class TaskCoordinator:
                             record[key] = record[key].isoformat()
                         if admit_outcome(alias, execution_id, attempt_id, record):
                             recovered = self._q2_adapter._unsaved_task(completion, identity)
+                        else:
+                            track(task_key, execution_id, attempt_id, start=False)
                 if effects and release_fenced_execution(alias, execution_id, attempt_id):
                     summary["cleaned"][task_key] = {
                         "status": "cleaned", "reason": effects, "execution_unknown": False,
@@ -1268,11 +1297,18 @@ class TaskCoordinator:
                     if recovered is not None:
                         self._q2_adapter.dispatch_completion(recovered)
                 elif effects:
+                    track(task_key, execution_id, attempt_id, start=True)
                     summary["uncertain"][task_key] = "Attempt end still requires matching evidence."
                 else:
+                    track(task_key, execution_id, attempt_id, start=True)
                     summary["skipped"][task_key] = "Attempt has no recoverable effects evidence yet."
             except (DatabaseError, ResourceContention) as exc:
                 summary["uncertain"][task_key] = str(exc)
+                if attempt_id is not None:
+                    try:
+                        track(task_key, execution_id, attempt_id, start=True)
+                    except (DatabaseError, ResourceContention):
+                        log.warning("Could not record unresolved recovery for execution %s", execution_id, exc_info=True)
             except Exception as exc:
                 summary["failed"][task_key] = str(exc)
         return summary

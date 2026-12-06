@@ -41,6 +41,8 @@ class Attempt(models.Model):
     lease_expires_at = models.DateTimeField(null=True)
     stopped_at = models.DateTimeField(null=True)
     ended_at = models.DateTimeField(null=True)
+    unresolved_at = models.DateTimeField(null=True)
+    unresolved_deadline = models.DateTimeField(null=True)
     evidence = models.JSONField(default=dict)
 
 

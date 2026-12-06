@@ -319,11 +319,13 @@ def _log_receipt_recovery(task):
     )
 
 
-def _matches_orm_receipt(task, identity):
+def _matches_orm_receipt(task, identity, *, database_errors_fatal=False):
     """Verify the monitor's ORM receipt refers to this signed execution."""
     from django_q.brokers import get_broker
     from django_q.brokers.orm import ORM
+    from django_q.conf import Conf
     from django_q.signing import SignedPackage
+    from django.db import DatabaseError, InterfaceError, connections
 
     receipt = task.get("ack_id")
     if type(receipt) is not int or receipt <= 0:
@@ -341,6 +343,13 @@ def _matches_orm_receipt(task, identity):
             and package.get("name") == identity.task_key
             and TaskIdentity.from_mapping(package.get("_coordinator_identity")) == identity
         )
+    except (DatabaseError, InterfaceError):
+        if database_errors_fatal:
+            if isinstance(Conf.ORM, str) and Conf.ORM in connections:
+                connections[Conf.ORM].close()
+            raise
+        log.warning("Could not verify the ORM receipt for task %s", identity.task_key, exc_info=True)
+        return False
     except Exception:
         log.warning("Could not verify the ORM receipt for task %s", identity.task_key, exc_info=True)
         return False
@@ -425,15 +434,11 @@ def _execute_database_reserved(task, identity, manager, args, kwargs):
     from contextlib import contextmanager
 
     from .context import get_current_task
-    from .database_execution import (
-        DatabaseLeaseReservations, StopRequested, admit_outcome, claim_execution, guarded_attempt,
-        record_attempt_end, recover_expired_attempt, release_fenced_execution,
-    )
+    from django.db import DatabaseError, InterfaceError, OperationalError, connections
+    from .database_execution import DatabaseLeaseReservations, claim_execution, guarded_attempt
     from .database_resources import ResourceContention, resource_key
-    from django.db.models.functions import Now
     from .lease import WorkerLease
     from .models import Attempt, Execution
-    from .state import terminal_snapshot
 
     locator = identity.execution.locator
     if locator.get("subject") is not None:
@@ -466,9 +471,11 @@ def _execute_database_reserved(task, identity, manager, args, kwargs):
     context.lease = lease
     failure = None
     result = None
+    guarded_body_completed = False
     @contextmanager
     def write():
         """Expose descendant protection only during the attempt transaction."""
+        nonlocal guarded_body_completed
         with guarded_attempt(alias, execution_id, attempt.pk) as protect:
             def protect_models(label, ids):
                 """Use the same resource keys as preparation and ordinary writes."""
@@ -483,6 +490,7 @@ def _execute_database_reserved(task, identity, manager, args, kwargs):
             try:
                 yield
                 lease.check()
+                guarded_body_completed = True
             finally:
                 context.protect_resources = None
 
@@ -502,8 +510,33 @@ def _execute_database_reserved(task, identity, manager, args, kwargs):
         context.database_write = None
         context.lease = None
         lease.close()
+    try:
+        if isinstance(failure, (OperationalError, InterfaceError)) or (
+            guarded_body_completed and isinstance(failure, DatabaseError)
+        ) or connections[alias].closed_in_transaction:
+            raise OperationalError("The guarded writer connection was lost.") from failure
+        return _finish_database_attempt(task, identity, manager, attempt, result, failure, retry_enabled, max_attempts)
+    except (DatabaseError, InterfaceError, ResourceContention):
+        connections[alias].close()
+        _log_receipt_recovery(task)
+        return _SUPPRESSED
+
+
+def _finish_database_attempt(task, identity, manager, attempt, result, failure, retry_enabled, max_attempts):
+    """Report finalisation only while the exact attempt can be checked."""
+    from django.db.models.functions import Now
+    from .database_execution import StopRequested, admit_outcome, record_attempt_end, recover_expired_attempt, release_fenced_execution
+    from .database_resources import ResourceContention
+    from .models import Attempt, Execution
+    from .state import terminal_snapshot
+
+    config = manager.get_coordination_config()
+    alias = config.database_alias
+    execution_id = identity.execution.id
+    locator = identity.execution.locator
+    timing = locator.get("database_timing", {})
     unsuccessful = isinstance(result, BusinessOutcome) and result.status in {"failed", "partial"}
-    receipt = task.get("ack_id") if _matches_orm_receipt(task, identity) else None
+    receipt = task.get("ack_id") if _matches_orm_receipt(task, identity, database_errors_fatal=True) else None
     retry_failure = None
     if (
         retry_enabled and (failure is not None or unsuccessful)
@@ -550,7 +583,7 @@ def _execute_database_reserved(task, identity, manager, args, kwargs):
     for key in ("finished_at", "expires_at"):
         record[key] = record[key].isoformat()
     admitted = admit_outcome(alias, execution_id, attempt.pk, record)
-    if not release_fenced_execution(alias, execution_id, attempt.pk) or not admitted:
+    if not admitted or not release_fenced_execution(alias, execution_id, attempt.pk):
         return _SUPPRESSED
     task["ack_failure"] = True
     task["_database_attempt_finished"] = attempt.pk
