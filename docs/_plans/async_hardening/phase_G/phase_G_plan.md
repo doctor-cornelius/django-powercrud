@@ -6,7 +6,7 @@
 
 ## Next
 
-Start G3 by bringing proposed deadline and retention values, with their trade-offs, to the user for a decision. [G3 notes](phase_G_notes.md#g3--set-policy-and-prove-recovery-and-replacement)
+Implement the approved timing and retirement policy and record the G3 verification evidence. [G3 notes](phase_G_notes.md#g3--set-policy-and-prove-recovery-and-replacement)
 
 ## G1 — Review the guarded-write design before implementation
 
@@ -24,7 +24,7 @@ Start G3 by bringing proposed deadline and retention values, with their trade-of
 
 ## G3 — Set deadlines and retention and verify recovery and replacement
 
-1. 🔳 **G3.1** Set queue, envelope, lease, retry, reconciliation, publication and retention policies and agree delivery identity retention and task-key reuse. The implementer records the proposed values and runs database-clock skew checks and real q2 receipt and reuse cases. The user approves the values, supported broker assumptions and the policy for an unbounded redelivery horizon.
+1. 🔳 **G3.1** Implement the approved queue, envelope, lease, retry, reconciliation, publication and retention policies. The implementer records PostgreSQL clock-skew checks, single-use key enforcement and real q2 ORM and Redis deliveries after retirement, including the marker lookup and receipt disposition.
 2. 🔳 **G3.2** Verify retirement with missing and stale progress payloads and block retirement when durable ownership or admission evidence is inconsistent. The implementer records active, uncertain, final and missing-record cases, the drain requirement for legacy work, and an audited recovery procedure for stranded matching ownership.
     1. 🔳 Handle database and contention errors after the guarded worker block. Close the affected connection, suppress the delivery result and let the reconciler settle the attempt. Verify recovery after a lost COMMIT reply through the worker path.
     2. 🔳 Report a stopped standalone attempt with a covered rollback as `stopped` with `outcome_unknown = True` when its wider effects remain unproved.
