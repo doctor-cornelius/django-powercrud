@@ -16,9 +16,12 @@ class powercrudConfig(AppConfig):
         from powercrud._async_dependency import coordinator_available
 
         if coordinator_available and apps.is_installed("django_q"):
+            from django.core.checks import Tags, register
             from task_coordinator.q2 import register_signals
+            from .schedules import check_recovery_schedule
 
             register_signals()
+            register(check_recovery_schedule, Tags.database)
 
     # def ready(self):
     #         # Example: ensure cleanup interval is reasonable
