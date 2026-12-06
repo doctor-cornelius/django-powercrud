@@ -1235,10 +1235,18 @@ class TaskCoordinator:
         from .models import Attempt, Execution
 
         alias = config.database_alias
+        callback_pending = Q(evidence__callback_claimed__isnull=True) & (
+            Q(evidence__callback_skipped__isnull=True) | Q(evidence__callback_skipped=False)
+        )
+        obligations_pending = Q(evidence__outcome__isnull=False) & (
+            Q(evidence__publication_pending=True)
+            | Q(evidence__external_cleanup_pending__in=[True, "running"])
+            | callback_pending
+        )
         candidates = list(
             Execution.objects.using(alias).filter(namespace=config.key_namespace)
-            .filter(Q(evidence__released__isnull=True) | Q(evidence__released=False))
-            .values_list("task_key", "pk", "current_attempt")
+            .filter(Q(evidence__released__isnull=True) | Q(evidence__released=False) | obligations_pending)
+            .values_list("task_key", "pk", "current_attempt", "evidence__released")
         )
         summary["active_tasks"] = len(candidates)
 
@@ -1260,8 +1268,14 @@ class TaskCoordinator:
                     using=alias,
                 )
 
-        for task_key, execution_id, attempt_id in candidates:
+        for task_key, execution_id, attempt_id, released in candidates:
             try:
+                if released:
+                    identity = read_task_identity(config, task_key)
+                    if identity is not None and identity.execution.id == execution_id:
+                        self._q2_adapter.resume_database_completion(identity, attempt_id)
+                        summary["cleaned"][task_key] = {"status": "cleaned", "reason": "completion"}
+                    continue
                 if attempt_id is None:
                     if expire_queued_execution(alias, execution_id):
                         summary["cleaned"][task_key] = {
@@ -1270,7 +1284,6 @@ class TaskCoordinator:
                     continue
                 track(task_key, execution_id, attempt_id, start=False)
                 effects = recover_expired_attempt(alias, execution_id, attempt_id)
-                recovered = None
                 late_rollback = effects == "rolled_back" and Execution.objects.using(alias).filter(
                     pk=execution_id, current_attempt=attempt_id, state="closed",
                     evidence__closure_reason="unresolved",
@@ -1298,14 +1311,14 @@ class TaskCoordinator:
                         )
                         for key in ("finished_at", "expires_at"):
                             record[key] = record[key].isoformat()
-                        if admit_outcome(alias, execution_id, attempt_id, record):
-                            recovered = self._q2_adapter._unsaved_task(completion, identity)
+                        admit_outcome(alias, execution_id, attempt_id, record)
                 if effects and release_fenced_execution(alias, execution_id, attempt_id):
                     summary["cleaned"][task_key] = {
                         "status": "cleaned", "reason": effects, "execution_unknown": False,
                     }
-                    if recovered is not None:
-                        self._q2_adapter.dispatch_completion(recovered)
+                    identity = read_task_identity(config, task_key)
+                    if identity is not None and identity.execution.id == execution_id:
+                        self._q2_adapter.resume_database_completion(identity, attempt_id)
                 elif effects:
                     track(task_key, execution_id, attempt_id, start=True)
                     summary["uncertain"][task_key] = "Attempt end still requires matching evidence."

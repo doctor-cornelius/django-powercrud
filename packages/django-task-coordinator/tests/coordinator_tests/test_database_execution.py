@@ -119,18 +119,76 @@ class DatabaseExecutionTests(TransactionTestCase):
         )
         with patch.object(manager._q2_adapter, "dispatch_completion") as dispatch:
             self.assertIn(key, manager.cleanup_completed_tasks()["cleaned"])
-            manager.cleanup_completed_tasks()
             dispatch.assert_called_once()
         execution.refresh_from_db()
+        self.assertTrue(execution.evidence["publication_pending"], "Interrupted dispatch must leave publication pending")
+        self.assertTrue(execution.evidence["released"], "Resources must already be released")
+        with patch.object(CoordinatorAsyncManager, "complete", autospec=True) as callback:
+            manager.cleanup_completed_tasks()
+            manager.cleanup_completed_tasks()
+            callback.assert_called_once()
+        execution.refresh_from_db()
+        self.assertFalse(execution.evidence["publication_pending"], "Recovery must publish the saved outcome")
+        self.assertFalse(execution.evidence["external_cleanup_pending"], "Recovery must settle external cleanup")
         self.assertTrue(execution.evidence["released"], "Recovery of a proven commit must release exact ownership")
         self.assertEqual(execution.evidence["closure_reason"], "unresolved")
         self.assertEqual(execution.evidence["outcome"]["reason"], "confirmed_commit")
         marker = AttemptGate.objects.get(pk=attempt.pk).committed_at
         self.assertEqual(execution.evidence["outcome"]["expires_at"], (marker + timedelta(days=1)).isoformat())
-        self.assertTrue(execution.evidence["publication_pending"])
-        self.assertTrue(execution.evidence["external_cleanup_pending"])
         self.assertNotIn("callback_skipped", execution.evidence)
         self.assertEqual(manager.get_task_observation(key)["lifecycle_status"], "completed")
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_released_cleanup_resumes_after_callback_claim_and_expiry(self):
+        """Resume a previously running cleanup without replaying a claimed callback."""
+        config = CoordinatorConfig(enabled=True, key_namespace="tests", database_alias="default")
+        manager = CoordinatorAsyncManager(coordination_config=config)
+        identity = TaskIdentity("interrupted-cleanup", manager.get_manager_spec(), config.to_snapshot(),
+                                ExecutionRef(id="interrupted-cleanup"))
+        deadline = timezone.now() + timedelta(minutes=1)
+        execution = prepare_execution("default", namespace="tests", identity=identity, keys={"resource"},
+                                      queue_deadline=deadline, envelope_deadline=deadline)
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+        with guarded_attempt("default", execution.pk, attempt.pk):
+            pass
+        record_attempt_end("default", execution.pk, attempt.pk)
+        with patch.object(manager._q2_adapter, "resume_database_completion"):
+            manager.cleanup_completed_tasks()
+        execution.refresh_from_db()
+        self.assertTrue(execution.evidence["released"], "Recovery must begin with released resources")
+        replacement = self.prepare("replacement-cleanup", {"resource"})
+        owner = Resource.objects.get(pk="resource")
+        expired = (timezone.now() - timedelta(seconds=1)).isoformat()
+        evidence = execution.evidence
+        evidence["outcome"]["expires_at"] = expired
+        evidence.update(callback_claimed=True, external_cleanup_pending="running")
+        Execution.objects.filter(pk=execution.pk).update(evidence=evidence)
+        progress_key = manager.create_progress_key(identity.task_key)
+
+        def reconcile():
+            """Run reconciliation on a connection independent of the row lock holder."""
+            try:
+                return manager.cleanup_completed_tasks()
+            finally:
+                connections.close_all()
+
+        with patch.object(CoordinatorAsyncManager, "complete", autospec=True) as callback:
+            with ThreadPoolExecutor(max_workers=1) as pool, transaction.atomic():
+                Execution.objects.select_for_update().get(pk=execution.pk)
+                result = pool.submit(reconcile).result(timeout=5)
+                self.assertIn(identity.task_key, result["uncertain"], "A held cleanup row must defer promptly")
+            self.assertIsNotNone(manager.cache.get(progress_key), "A deferred pass must leave the progress artifact")
+            manager.cleanup_completed_tasks()
+            manager.cleanup_completed_tasks()
+            callback.assert_not_called()
+        execution.refresh_from_db()
+        self.assertFalse(execution.evidence["external_cleanup_pending"], "Abandoned cleanup must finish")
+        self.assertIsNone(manager.cache.get(progress_key), "The old progress artifact must be removed")
+        self.assertEqual(execution.evidence["outcome"]["expires_at"], expired, "Publication must preserve expiry")
+        self.assertIsNone(manager.get_task_observation(identity.task_key)["details"], "Expired details must stay hidden")
+        current_owner = Resource.objects.get(pk="resource")
+        self.assertEqual(current_owner.execution_id, replacement.pk, "The replacement must keep its resource")
+        self.assertEqual(current_owner.generation, owner.generation, "Cleanup must preserve the replacement generation")
 
     @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
     def test_guarded_lock_timeout_keeps_connection_and_allows_retry(self):
@@ -317,6 +375,12 @@ class DatabaseExecutionTests(TransactionTestCase):
         self.assertTrue(execution.evidence["callback_skipped"])
         self.assertEqual(execution.evidence["closure_reason"], "unresolved")
         self.assertEqual(manager.get_task_observation(key)["lifecycle_status"], "failed")
+        with patch.object(CoordinatorAsyncManager, "complete", autospec=True) as callback:
+            manager.cleanup_completed_tasks()
+            callback.assert_not_called()
+        execution.refresh_from_db()
+        self.assertFalse(execution.evidence["external_cleanup_pending"], "Late rollback must finish cleanup")
+        self.assertEqual(execution.evidence["closure_reason"], "unresolved", "Cleanup must preserve closure evidence")
 
     def test_unresolved_deadline_is_checked_when_admitting_retry(self):
         """Protect a valid retry and refuse it at the unresolved cutoff."""
