@@ -72,9 +72,9 @@
     }
 
     function addStopButton(element, state, data) {
-        if (!data.stop_target || element.dataset.powercrudAsyncProgress !== 'bulk') return;
-        const container = element.closest('[data-powercrud-bulk-outcome="queued"]');
-        const token = container?.nextElementSibling?.querySelector('[name="csrfmiddlewaretoken"]');
+        if (!data.stop_target) return;
+        const container = element.closest('[data-powercrud-bulk-outcome="queued"]') || element;
+        const token = container.nextElementSibling?.querySelector('[name="csrfmiddlewaretoken"]');
         if (!token) return;
         const button = document.createElement('button');
         button.type = 'button';

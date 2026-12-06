@@ -86,15 +86,17 @@ class TestProgressPolling(AsyncManagerTestMixin, TestCase):
         # Setup progress data
         manager = AsyncManager()
         self._retain_identity(self.task_name, "progress-view-execution")
-        manager.update_progress(self.task_name, self.progress_data)
-
         view = AsyncManager.as_view()
         request = self.factory.get(f"/progress/?task_name={self.task_name}")
+        manager.update_progress(self.task_name, "starting update")
+        starting = json.loads(view(request).content)
+        self.assertEqual(starting["message"], "Preparing records for update…")
+        self.assertIsNone(starting["progress"], "Preparation must not look like a processed count")
+
+        manager.update_progress(self.task_name, self.progress_data)
         response = view(request)
 
         self.assertEqual(response.status_code, 200)
-        import json
-
         data = json.loads(response.content.decode("utf-8"))
         self.assertEqual(data["status"], "in_progress")
         self.assertEqual(data["progress"], self.progress_data)

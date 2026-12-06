@@ -125,6 +125,10 @@ def progress_view(*, manager_factory, template_name=None):
                     except (ValueError, TypeError):
                         log.warning("Progress details policy returned invalid JSON for task %s", task_name)
             progress = observation["progress"]
+            starting_message = {
+                "starting update": "Preparing records for update…",
+                "starting delete": "Preparing records for deletion…",
+            }.get(progress) if isinstance(progress, str) else None
             if not isinstance(progress, str) or not re.fullmatch(r"(?:updating|deleting): [0-9]+/[0-9]+", progress):
                 progress = None
             reason = observation["reason"] if observation["reason"] in {
@@ -137,7 +141,11 @@ def progress_view(*, manager_factory, template_name=None):
                 "success": "Task completed.",
                 "failed": "Task failed.",
             }.get(observation["status"])
-            if submission_rejected:
+            if observation["status"] == "in_progress" and starting_message:
+                message = starting_message
+            if lifecycle == "stopped":
+                message = "Task stopped."
+            elif submission_rejected:
                 message = "The background task was not submitted."
             elif reason == "submission_uncertain":
                 message = "Submission could not be confirmed."

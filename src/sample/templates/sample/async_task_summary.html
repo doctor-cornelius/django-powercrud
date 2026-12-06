@@ -21,6 +21,7 @@
              data-powercrud-async-progress="dashboard" data-powercrud-pack="{{ pack }}" aria-live="polite">
             {{ record.progress_payload|default:record.get_status_display }}
         </div>
+        <span hidden>{% csrf_token %}</span>
     {% else %}
         {% if no_changes or errors %}
             {% if no_changes or errors|length == 1 %}
