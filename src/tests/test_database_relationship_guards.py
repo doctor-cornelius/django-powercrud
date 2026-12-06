@@ -501,3 +501,126 @@ def test_real_bulk_m2m_change_rolls_back_on_parent_contention(protected_relation
     assert AttemptGate.objects.get(pk=execution.current_attempt).committed_at is None, "The failed write must leave no marker"
     assert old.authors.count() == size and not new.authors.exists(), "The entire batch must preserve its original links"
     assert not Resource.objects.filter(execution_id=execution.pk).exists(), "The rolled-back batch must release its ownership"
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("scenario", ["old", "new", "busy", "reparent", "stop_preparing", "stop_writing"])
+def test_bulk_foreign_key_preparation_guards_writes(protected_relationships, client, monkeypatch, scenario):
+    """Exercise the real worker against overlapping FK writes and Stop."""
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
+    from datetime import date
+    from multiprocessing import Value
+    from queue import Queue
+    from types import SimpleNamespace
+
+    from django.db import connections
+    from django_q.brokers import get_broker
+    from django_q.monitor import monitor
+    from django_q.signing import SignedPackage
+    from django_q.worker import worker
+    from sample.models import Author, Book
+    from sample.views import BookCRUDView
+    from sample.async_manager import SampleAsyncManager
+    from task_coordinator.models import AttemptGate, Execution, Resource
+    from task_coordinator.relationships import RelationshipGuard
+
+    monkeypatch.setattr("sample.models.time", SimpleNamespace(sleep=lambda _: None))
+    monkeypatch.setattr(BookCRUDView, "bulk_update_persistence_backend_path", None)
+    old, new, competing = Author.objects.bulk_create([Author(name=name) for name in ("Old", "New", "Competing")])
+    books = Book.objects.bulk_create([
+        Book(author=old, title=f"Book {i}", isbn=f"{i:013}", pages=100, published_date=date(2020, 1, 1))
+        for i in range(2)
+    ])
+    client.post(reverse("sample:bigbook-bulk-edit"), {
+        "bulk_submit": "1", "selected_ids[]": [book.pk for book in books],
+        "fields_to_update": ["author"], "author": new.pk,
+    }, HTTP_HX_REQUEST="true")
+    execution = Execution.objects.get()
+    broker = get_broker()
+    [(receipt, package)] = broker.dequeue()
+    manager = SampleAsyncManager()
+
+    def intervene():
+        """Commit the competing change independently of the guarded write."""
+        try:
+            if scenario == "reparent":
+                Book.objects.filter(pk=books[0].pk).update(author=competing)
+            else:
+                identity = manager.get_task_identity(execution.task_key)
+                attempt = Execution.objects.get(pk=execution.pk).current_attempt
+                assert manager.request_task_stop(identity, execution.pk, attempt) == "accepted", "Stop must win before commit"
+        finally:
+            connections.close_all()
+
+    rows, save = RelationshipGuard.rows, Book.save
+
+    def before_row_lock(guard, queryset):
+        """Intervene after FK discovery and before the locked reread."""
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(intervene).result(timeout=5)
+        return rows(guard, queryset)
+
+    def after_save(book, *args, **kwargs):
+        """Request Stop after the first write has happened."""
+        result = save(book, *args, **kwargs)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(intervene).result(timeout=5)
+        return result
+
+    if scenario in {"reparent", "stop_preparing"}:
+        monkeypatch.setattr(RelationshipGuard, "rows", before_row_lock)
+    if scenario == "stop_writing":
+        monkeypatch.setattr(Book, "save", after_save)
+
+    def deliver():
+        """Deliver the queued edit through q2 and persist its result."""
+        try:
+            incoming, outgoing = Queue(), Queue()
+            incoming.put({**SignedPackage.loads(package), "ack_id": receipt})
+            incoming.put("STOP")
+            worker(incoming, outgoing, Value("d", 0))
+            outgoing.put("STOP")
+            monitor(outgoing, broker)
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with transaction.atomic() if scenario in {"old", "new", "busy"} else nullcontext():
+            if scenario in {"old", "new"}:
+                RelationshipGuard(manager).lock(Author, {old.pk if scenario == "old" else new.pk})
+            elif scenario == "busy":
+                Book.objects.select_for_update().get(pk=books[0].pk)
+            pool.submit(deliver).result(timeout=12)
+
+    from sample.models import AsyncTaskRecord
+
+    status = AsyncTaskRecord.objects.get(task_name=execution.task_key).status
+    expected = "stopped" if scenario.startswith("stop") else "failed"
+    assert status == expected, "The dashboard must distinguish Stop from a conflict"
+    owners = list(Book.objects.order_by("pk").values_list("author_id", flat=True))
+    assert owners == [competing.pk if scenario == "reparent" else old.pk, old.pk], "Only competing commits may persist"
+    execution.refresh_from_db()
+    assert AttemptGate.objects.get(pk=execution.current_attempt).committed_at is None, "Failed FK edits must not commit"
+    assert not Resource.objects.filter(execution_id=execution.pk).exists(), "The worker must release its resources"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_fk_batch_protects_old_parent_when_clearing_nullable_field(protected_relationships):
+    """Clearing a nullable FK still requires protection of its existing target."""
+    from sample.async_manager import SampleAsyncManager
+    from sample.models import Author, Genre, Profile
+    from task_coordinator.relationships import RelationshipGuard
+
+    parent = Genre.objects.create(name="Original")
+    author = Author.objects.create(name="Author")
+    profile = Profile.objects.create(author=author, nickname="Profile", favorite_genre=parent)
+    guard = RelationshipGuard(SampleAsyncManager())
+    with transaction.atomic():
+        guard.lock(Profile, {profile.pk})
+        assert guard.protect_foreign_keys_batch(
+            Profile, [profile], {"favorite_genre": None}, checkpoint=lambda: None,
+        ), "A declared nullable FK must use batch preparation"
+        Profile.objects.filter(pk=profile.pk).update(favorite_genre=None)
+    profile.refresh_from_db()
+    assert profile.favorite_genre_id is None, "The cleared value must persist"
