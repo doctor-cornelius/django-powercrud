@@ -1,10 +1,11 @@
 """Exercise coordinator backend configuration checks without live backends."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import pytest
 from django.core.checks import Error, Tags, Warning, registry
+from django.db import OperationalError
 
 from task_coordinator.checks import check_coordinator_database
 
@@ -40,7 +41,7 @@ def test_coordinator_database_check(settings, vendor, isolation, locking, nowait
         settings_dict={"OPTIONS": {} if isolation is None else {"isolation_level": isolation}},
     )
     with patch("task_coordinator.checks.connections", {"writer": connection}):
-        messages = check_coordinator_database()
+        messages = check_coordinator_database(databases=["writer"])
     if kind is None:
         assert messages == [], "A verified PostgreSQL configuration must be silent"
         return
@@ -49,6 +50,8 @@ def test_coordinator_database_check(settings, vendor, isolation, locking, nowait
     assert messages[0].id == ("task_coordinator.W001" if kind is Warning else "task_coordinator.E002"), "Operators must have a stable check ID"
     if kind is Error:
         assert "POWERCRUD_SETTINGS['ASYNC_ENABLED'] = False" in messages[0].hint, "Explain the synchronous PowerCRUD option"
+        if vendor == "mysql":
+            assert "OPTIONS['isolation_level'] = 'read committed' explicitly" in messages[0].hint, "Tell MySQL operators how to configure explicit isolation"
     else:
         settings.SILENCED_SYSTEM_CHECKS = ["task_coordinator.W001"]
         assert messages[0].is_silenced(), "Deployments must be able to silence the unverified backend warning"
@@ -62,3 +65,45 @@ def test_coordinator_database_check_registered_and_opt_in(settings):
     assert check_coordinator_database() == [], "An unset alias must preserve legacy mode"
     settings.TASK_COORDINATOR_DATABASE_ALIAS = "unknown"
     assert check_coordinator_database()[0].id == "task_coordinator.E001", "An unknown alias must receive a startup configuration error"
+
+
+def test_live_features_follow_databases_argument(settings):
+    """Skip live features for settings-only checks and warn on connection failures."""
+    settings.TASK_COORDINATOR_DATABASE_ALIAS = "writer"
+
+    class Writer:
+        """Simulate a MySQL connection whose feature lookup needs a live server."""
+
+        vendor = "mysql"
+        settings_dict = {"OPTIONS": {"isolation_level": "read committed"}}
+
+    with (
+        patch("task_coordinator.checks.connections", {"writer": Writer()}),
+        patch.object(Writer, "features", create=True, new_callable=PropertyMock, side_effect=OperationalError),
+    ):
+        for databases in (None, ["reader"]):
+            assert check_coordinator_database(databases=databases)[0].id == "task_coordinator.W001", "Settings-only checks must not touch the live feature"
+        assert check_coordinator_database(databases=["writer"])[0].id == "task_coordinator.W002", "An unavailable live check must warn"
+
+
+@pytest.mark.parametrize(
+    ("timing", "retry", "expected"),
+    [
+        ({"DELIVERY_WINDOW": 4500}, 61, None),
+        ({"DELIVERY_WINDOW": 4499}, 61, "DELIVERY_WINDOW"),
+        ({"LEASE_DURATION": 2}, 61, "LEASE_DURATION"),
+        ({"LEASE_DURATION": 3}, 60, "strictly greater"),
+    ],
+)
+def test_timing_constraints_at_startup(settings, timing, retry, expected):
+    """Validate each timing relationship with a settings-only check."""
+    settings.TASK_COORDINATOR_DATABASE_ALIAS = "writer"
+    settings.TASK_COORDINATOR_TIMING = timing
+    settings.Q_CLUSTER = {"orm": "writer", "timeout": 60, "retry": retry}
+    connection = SimpleNamespace(vendor="mysql", settings_dict={"OPTIONS": {"isolation_level": "read committed"}})
+    with patch("task_coordinator.checks.connections", {"writer": connection}):
+        message = check_coordinator_database()[0]
+    if expected is None:
+        assert message.id == "task_coordinator.W001", "An exact fit must pass timing validation"
+    else:
+        assert message.id == "task_coordinator.E002" and expected in message.msg, "Reject the specific invalid timing setting"
