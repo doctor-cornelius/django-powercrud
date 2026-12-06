@@ -479,7 +479,7 @@ def _dispose_final_receipt(task, identity):
 
                     if not OrmQ.objects.using(route["alias"]).filter(pk=receipt).exists():
                         return
-                if package_matches(payload, identity) and rows.filter(payload=payload).delete()[0] == 1:
+                if payload is not None and package_matches(payload, identity) and rows.filter(payload=payload).delete()[0] == 1:
                     return
     except Exception:
         log.exception("Could not verify final ORM receipt disposition.")

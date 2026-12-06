@@ -197,9 +197,12 @@ def run_q2_receipt_monitor(task, database_name, *, stop_after_callback_claim=Fal
         from django_q.brokers.redis_broker import Redis
         from django_q.conf import Conf
 
-        with patch.multiple(Conf, DJANGO_REDIS=None, REDIS={
-            "host": "redis", "db": 15, "password": environ["REDIS_PASSWORD"],
-        }):
+        with (
+            patch.multiple(Conf, DJANGO_REDIS=None, REDIS={
+                "host": "redis", "db": 15, "password": environ["REDIS_PASSWORD"],
+            }),
+            patch("django_q.monitor.save_cached", side_effect=ConnectionError("Optional result cache unavailable")),
+        ):
             monitor(completed, broker=Redis(list_key=redis_queue))
     else:
         monitor(completed)
