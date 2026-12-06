@@ -155,7 +155,7 @@ Retire tasks only when durable evidence excludes live admitted attempts and pend
 | Completion callback | Preserve a durable claim for at most one callback attempt. Inject interruption after claim and duplicate delivery. Record callback counts. An interruption after claim can leave the callback undone. Any retry contract requires separate user agreement on idempotency and failure semantics. |
 | Resource release and external cleanup | Release matching resource ownership atomically when safe. Interrupt after release, resume external work, and verify replacement ownership, dashboard state, display artifact cleanup and independent callback count. Record the durable obligation and how recoverable cleanup steps are repeated safely. |
 
-Keep WriteGuard until replacement protection is demonstrated and reviewed. Consolidation is eligible only when the replacement covers the same resources and write aliases for managed and single-record workflows, resolves the stale-worker cases and preserves exact-owner cleanup. The user approves the disposition after G3.4.
+Keep WriteGuard until replacement protection is demonstrated and reviewed. Consolidation is eligible only when the replacement covers the same resources and write aliases for managed and single-record workflows, resolves the stale-worker cases and preserves exact-owner cleanup. The user approves the disposition after G3.5.
 
 ### G4 — Measure resource and query costs
 
@@ -171,10 +171,10 @@ Use the evidence map below with the [canonical F6 inventory](../phase_F/phase_F_
 | --- | --- |
 | Pending acquisition journal and internal release steps | G2.1 and G3.3 replace internal cache compensation with atomic acquisition and release. Preserve external cleanup separately. |
 | Registries, cache CAS and DatabaseCache raw SQL | G2.1 replaces them with conditional database operations and queries. Show concurrent members survive unrelated changes. |
-| Handover markers, including orphaned markers | G2.2–G2.3 and G3.2–G3.4 prove durable write exclusion and exact-owner recovery. |
-| Identity loss after cache loss | G3.1 proves durable receipt classification with missing cache and safe handling of genuinely unclassifiable deliveries. |
+| Handover markers, including orphaned markers | G2.2–G2.3 and G3.2–G3.5 prove durable write exclusion and exact-owner recovery. |
+| Identity loss after cache loss | G3.4 proves durable receipt classification with missing cache and safe handling of genuinely unclassifiable deliveries. |
 | Cache-capacity validation | G5.2–G5.3 removes coordination validation and checks any display-only settings separately. |
-| Permanent retirement keys and legacy readers | G3.1–G3.2 proves retention and safe retirement. G5.3 records reader removal and the H drain dependency. |
+| Permanent retirement keys and legacy readers | G3.4 proves retention and safe retirement. G5.3 records reader removal and the H drain dependency. |
 | Execution ownership and deferred-submission authorisation | G2.1 and G5.2 prove access based on durable identity and trusted grants even before delivery. |
 | Per-row stop checkpoint | G2.2 and G4 compare costs and preserve stop and ownership ordering. |
 | Lifecycle decisions over reservation fields | G1.3 and G2.1–G2.2 map the evidence needed by T1–T13 and preserve the pure tests and database-fixture equivalents. |
@@ -182,10 +182,10 @@ Use the evidence map below with the [canonical F6 inventory](../phase_F/phase_F_
 | Dispatch claim | G3.3 proves a durable claim and at most one callback attempt. |
 | External cleanup | G3.3 proves recovery after atomic release without changing replacement ownership. |
 | Submission and worker-start markers | G2.1 proves late submission responses cannot clobber an admitted or newer execution. |
-| Progress key as a retirement guard | G3.2 proves missing and stale display cache have no authority and durable inconsistencies block retirement. |
+| Progress key as a retirement guard | G3.4 proves missing and stale display cache have no authority and durable inconsistencies block retirement. |
 | Cross-host wall-clock deadlines | G3.1 proves database-clock conditional decisions and conservative local monotonic cutoffs. |
-| Legacy resource and active keys | G3.2 and G5.3 document the drain prerequisite, including interrupted cleanup, and verify absence of legacy readers on the release path. |
-| q2 result and callable envelope | G3.1 and G3.3 verify real receipt safety and outcome recovery with the optional result cache disabled or unavailable. Record retained q2 coupling and any optional retrieval use. |
+| Legacy resource and active keys | G3.4 and G5.3 document the drain prerequisite, including interrupted cleanup, and verify absence of legacy readers on the release path. |
+| q2 result and callable envelope | G3.1, G3.3 and G3.4 verify deadline enforcement, outcome recovery and real receipt safety with the optional result cache disabled or unavailable. Record retained q2 coupling and any optional retrieval use. |
 
 Publish the comparison at named commits against F6's **5,491 lines in 21 coordinator Python files**, **29 reservation fields**, and **17 first-party correctness key families**, plus the separately tracked q2 result cache. Follow the [F6 counting rules](../phase_F/phase_F_notes.md#reproducible-f6-baseline), report other record counts and moved responsibilities, and pair the source counts with G4 workload results. Audit all correctness paths from launch and access to retirement. Run cache absent or unavailable, evicted and stale-cache scenarios, including deferred authorisation and polling without progress, and confirm that failures or stale values affect only optional display or retrieval. Keep observational polling free of lifecycle writes. Verify the final tree has no cache-backed coordination fallback, with any exception explicitly approved and justified by the user.
 
@@ -195,7 +195,7 @@ Publish the comparison at named commits against F6's **5,491 lines in 21 coordin
 | --- | --- | --- |
 | 1. Agree the protocol | G1.1–G1.3. Start with the routed write and recovery boundary. | Reviewer findings and user approval of the gate, state and support scope, with backend proof cases identified. |
 | 2. Build the database store and prove write safety | G2.1–G2.3 after G1. Keep existing safeguards while proving replacements. | Database-fixture lifecycle results and separate-connection write/recovery races on the agreed backends. Show atomic acquisition, safe replacement, no stale commits after fencing, and cross-path exclusion. |
-| 3. Prove deadlines, delivery and recovery | G3.1–G3.4 against the new store. Agree policy values as evidence becomes available. | Clock and retirement tests, real broker receipt and reuse runs, and separate outcome publication, callback and cleanup fault results. Reviewer records the replacement proof and the user approves the guard disposition. |
+| 3. Prove deadlines, delivery and recovery | G3.1 timing and configuration, G3.2 worker failure and operator recovery, G3.3 interrupted completion and scheduled recovery, G3.4 retirement and late delivery, then G3.5 acceptance and WriteGuard review. | Clock and retirement tests, real broker receipt and single-use key runs, and separate outcome publication, callback and cleanup fault results. Reviewer records the replacement proof and the user approves the guard disposition. |
 | 4. Measure and tune | G4.1–G4.2 after the recovery path is complete. Capture comparable baseline runs before changing the measured paths. | Costs recorded on the agreed backends, material limits addressed and affected correctness cases rerun. If retirement changes a measured path, repeat that measurement on the final tree. |
 | 5. Retire cache coordination and close | G5.1–G5.3 after the safety and cost evidence. Verify the final candidate after removing fallback and applying the approved guard disposition. | Approved disposition for every inventory row, published comparison, and cache-independent correctness and authorisation. Record the drain prerequisites for H. |
 
