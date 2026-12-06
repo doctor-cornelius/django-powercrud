@@ -20,12 +20,88 @@ from django.utils import timezone
 
 from coordinator_tests.managers import CoordinatorAsyncManager, CoordinatorTrackingManager
 from coordinator_tests.testapp.models import AsyncTaskRecord, Book
-from coordinator_tests.workers import run_q2_receipt_worker
+from coordinator_tests.workers import run_q2_receipt_monitor, run_q2_receipt_worker
 from task_coordinator.tracking import AsyncDashboardConfig
 
 
 class TestLaunchDelivery(TransactionTestCase):
     """Use the real ORM broker and run q2 worker and monitor in a child process."""
+
+    @override_settings(
+        TASK_COORDINATOR_DATABASE_ALIAS="default",
+        TASK_COORDINATOR_TIMING={"QUEUE_WAIT": 7, "RETRY_WINDOW": 1, "DELIVERY_WINDOW": 8, "LEASE_DURATION": 6},
+    )
+    def test_admitted_worker_renews_past_signed_delivery_deadline(self):
+        """Observe the same admitted attempt renewing before releasing its callable."""
+        from django.db.models.functions import Now
+        from django_q.brokers import get_broker
+        from django_q.models import OrmQ
+        from django_q.signing import SignedPackage
+        from task_coordinator.config import CoordinatorConfig
+        from task_coordinator.models import Attempt, CoordinationLock, Execution
+
+        if connection.vendor != "postgresql":
+            self.skipTest("Database coordination requires PostgreSQL")
+        CoordinationLock.objects.get_or_create(pk=1)
+        manager = CoordinatorAsyncManager(coordination_config=CoordinatorConfig(enabled=True, database_alias="default"))
+        process_context = get_context("spawn")
+        database_name = connection.settings_dict["NAME"]
+        with TemporaryDirectory() as directory:
+            key = manager.launch(
+                "coordinator_tests.workers.tracked_progress_worker", directory,
+                execution_options={"sync": False, "ack_failure": True},
+            )
+            execution = Execution.objects.get(task_key=key)
+            receipt, package = get_broker().dequeue()[0]
+            locator = SignedPackage.loads(package)["_coordinator_identity"]["execution"]["locator"]
+            self.assertEqual(locator["claim_deadline"], execution.envelope_deadline.timestamp())
+            output = process_context.Queue()
+            worker = process_context.Process(
+                target=run_q2_receipt_worker, args=(package, receipt, output, settings.TEST_CACHE_DIR),
+                kwargs={"database_name": database_name, "coordinator_alias": "default", "application_clock_offset": 7200},
+            )
+            worker.start()
+            try:
+                limit = monotonic() + 14
+                renewed = False
+                while monotonic() < limit:
+                    renewed = Attempt.objects.filter(
+                        execution=execution, execution__envelope_deadline__lte=Now(),
+                        lease_expires_at__gt=execution.envelope_deadline + timedelta(seconds=6),
+                        ended_at__isnull=True,
+                    ).exists()
+                    if renewed:
+                        break
+                    sleep(0.05)
+                attempts = list(Attempt.objects.filter(execution=execution).values("lease_expires_at", "ended_at", "evidence"))
+                Path(directory, "release").touch()
+                result = output.get(timeout=8)
+                self.assertTrue(renewed, f"Expected a valid lease after {execution.envelope_deadline}; attempts={attempts!r}, result={result.get('result')!r}")
+                self.assertTrue(result["success"], "The original worker must finish successfully")
+            finally:
+                worker.join(5)
+                if worker.is_alive():
+                    worker.terminate()
+                    worker.join(5)
+            monitor = process_context.Process(target=run_q2_receipt_monitor, args=(result, database_name))
+            monitor.start()
+            monitor.join(8)
+            if monitor.is_alive():
+                monitor.terminate()
+                monitor.join(5)
+            self.assertEqual(monitor.exitcode, 0, "q2 monitor must finish successfully")
+            execution.refresh_from_db()
+            self.assertEqual(execution.claim_count, 1, "Renewal must keep the original attempt")
+            self.assertTrue(execution.evidence["released"], "The completed attempt must release its protection")
+            self.assertFalse(OrmQ.objects.filter(pk=receipt).exists(), "The monitor must acknowledge the receipt")
+            with patch.object(manager, "_current_timestamp", return_value=timezone.now() + timedelta(days=2)):
+                self.assertIsNotNone(manager.get_task_observation(key)["finished_at"], "A fast observer must not hide a current result")
+            execution.evidence["outcome"]["expires_at"] = (timezone.now() - timedelta(seconds=1)).isoformat()
+            execution.save(update_fields=["evidence"])
+            with patch.object(manager, "_current_timestamp", return_value=timezone.now() - timedelta(days=2)):
+                observation = manager.get_task_observation(key)
+            self.assertIsNone(observation["finished_at"], "A slow observer must not expose expired details")
+            self.assertTrue(observation["terminal"], "Basic terminal status must remain visible")
 
     @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
     def test_database_retry_requires_real_monitor(self):

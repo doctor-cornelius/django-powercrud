@@ -22,6 +22,7 @@ class Execution(models.Model):
     queue_deadline = models.DateTimeField(null=True)
     envelope_deadline = models.DateTimeField(null=True)
     retry_deadline = models.DateTimeField(null=True)
+    closed_at = models.DateTimeField(null=True)
     evidence = models.JSONField(default=dict)
 
     class Meta:

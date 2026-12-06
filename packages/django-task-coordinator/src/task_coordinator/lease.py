@@ -12,14 +12,14 @@ from .reservations import ReservationError, Reservations
 class WorkerLease:
     """Renew a reservation while the callable holds the current attempt token."""
 
-    def __init__(self, manager, task, attempt, confirmed_at, *, reservation_factory=None):
+    def __init__(self, manager, task, attempt, confirmed_at, *, reservation_factory=None, ttl=None):
         """Start with a lease already confirmed by the caller."""
         self._reservation_factory = reservation_factory
         self.reservations = reservation_factory() if reservation_factory else Reservations(manager)
         self.manager = manager
         self.task = task
         self.attempt = attempt
-        self.ttl = manager.conflict_ttl
+        self.ttl = manager.conflict_ttl if ttl is None else ttl
         self.cutoff = confirmed_at + 0.9 * self.ttl
         self.stopping = Event()
         self.wake = Event()

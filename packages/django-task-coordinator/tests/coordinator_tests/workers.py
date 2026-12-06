@@ -119,10 +119,14 @@ def tracked_progress_worker(directory, **kwargs):
     return "Coordinator job finished"
 
 
-def run_q2_receipt_worker(package, receipt, result, cache_directory, advance_clock=False, *, database_name=None, coordinator_alias=None):
+def run_q2_receipt_worker(
+    package, receipt, result, cache_directory, advance_clock=False, *,
+    database_name=None, coordinator_alias=None, application_clock_offset=0,
+):
     """Process one real broker delivery with q2's asynchronous worker."""
     import os
     from contextlib import nullcontext
+    from datetime import timedelta
     from multiprocessing import Value
     from queue import Queue
     from time import time
@@ -142,6 +146,7 @@ def run_q2_receipt_worker(package, receipt, result, cache_directory, advance_clo
     django.setup()
     from django_q.signing import SignedPackage
     from django_q.worker import worker
+    from django.utils import timezone
 
     task = SignedPackage.loads(package)
     task["ack_id"] = receipt
@@ -152,10 +157,34 @@ def run_q2_receipt_worker(package, receipt, result, cache_directory, advance_clo
         patch("task_coordinator.reservations.time", return_value=time() + 7200)
         if advance_clock else nullcontext()
     )
-    with clock:
+    now = timezone.now
+
+    def skewed_now():
+        """Shift the worker's wall clock while preserving monotonic time."""
+        return now() + timedelta(seconds=application_clock_offset)
+
+    with clock, patch("django.utils.timezone.now", side_effect=skewed_now):
         worker(incoming, completed, Value("d", 0))
     assert_no_consumer_imports()
     result.put(completed.get(timeout=1))
+
+
+def run_q2_receipt_monitor(task, database_name):
+    """Persist one worker result through q2 in a separate process."""
+    from queue import Queue
+
+    import django
+    from django.conf import settings
+
+    settings.DATABASES["default"]["NAME"] = database_name
+    settings.TASK_COORDINATOR_DATABASE_ALIAS = "default"
+    django.setup()
+    from django_q.monitor import monitor
+
+    completed = Queue()
+    completed.put(task)
+    completed.put("STOP")
+    monitor(completed)
 
 
 def custom_completion_hook(task):

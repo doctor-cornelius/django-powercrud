@@ -34,7 +34,7 @@ class _SubmissionBinding:
     identity: TaskIdentity | None = None
     sync_failure: Completion | None = None
     before_delivery: Callable[[TaskIdentity], None] | None = None
-    prepare_delivery: Callable[[TaskIdentity], None] | None = None
+    prepare_delivery: Callable[[TaskIdentity], TaskIdentity] | None = None
 
     @property
     def managed(self):
@@ -196,13 +196,13 @@ def _prepare_delivery(binding, task, task_kwargs):
     from .state import put_identity
 
     config = CoordinatorConfig.from_snapshot(identity.coordination)
-    if binding.managed:
+    if binding.managed and binding.prepare_delivery is None:
         locator["claim_deadline"] = time.time() + 2 * config.conflict_ttl
     if binding.prepare_delivery is not None:
         from .database_execution import validate_database_alias
 
         validate_database_alias(config.database_alias)
-        binding.prepare_delivery(identity)
+        identity = binding.prepare_delivery(identity)
     else:
         if config.database_alias is not None:
             raise AsyncConfigurationError("Database-backed delivery requires atomic preparation.")
@@ -430,6 +430,7 @@ def _execute_database_reserved(task, identity, manager, args, kwargs):
         record_attempt_end, recover_expired_attempt, release_fenced_execution,
     )
     from .database_resources import ResourceContention, resource_key
+    from django.db.models.functions import Now
     from .lease import WorkerLease
     from .models import Attempt, Execution
     from .state import terminal_snapshot
@@ -446,8 +447,10 @@ def _execute_database_reserved(task, identity, manager, args, kwargs):
     execution_id = identity.execution.id
     confirmed_at = time.monotonic()
     retry_enabled = locator.get("retry_enabled") and not task.get("sync")
-    max_attempts = locator.get("max_attempts", 0) if retry_enabled else 1
-    attempt = claim_execution(alias, execution_id, ttl=manager.conflict_ttl, max_attempts=max_attempts)
+    timing = locator.get("database_timing", {})
+    lease_ttl = timing.get("LEASE_DURATION", manager.conflict_ttl)
+    max_attempts = timing.get("RETRY_ATTEMPTS", locator.get("max_attempts", 0)) if retry_enabled else 1
+    attempt = claim_execution(alias, execution_id, ttl=lease_ttl, max_attempts=max_attempts)
     if attempt is None:
         execution = Execution.objects.using(alias).filter(pk=execution_id, state="closed").first()
         if execution is not None and execution.evidence.get("released"):
@@ -457,8 +460,8 @@ def _execute_database_reserved(task, identity, manager, args, kwargs):
             if (execution.claim_count == 0 or ended) and _matches_orm_receipt(task, identity):
                 task["_coordinator_ack_suppressed"] = True
         return _SUPPRESSED
-    factory = partial(DatabaseLeaseReservations, alias, execution_id, manager.conflict_ttl)
-    lease = WorkerLease(manager, identity.task_key, attempt.pk, confirmed_at, reservation_factory=factory)
+    factory = partial(DatabaseLeaseReservations, alias, execution_id, lease_ttl)
+    lease = WorkerLease(manager, identity.task_key, attempt.pk, confirmed_at, reservation_factory=factory, ttl=lease_ttl)
     context = get_current_task()
     context.lease = lease
     failure = None
@@ -512,7 +515,8 @@ def _execute_database_reserved(task, identity, manager, args, kwargs):
     if not record_attempt_end(
         alias, execution_id, attempt.pk,
         stop_rollback=isinstance(failure, StopRequested), receipt=receipt, retry_failure=retry_failure,
-        retry_ttl=manager.conflict_ttl,
+        retry_ttl=timing.get("RETRY_WINDOW", manager.conflict_ttl),
+        fixed_retry_window=bool(timing),
     ):
         return _SUPPRESSED
     effects = recover_expired_attempt(alias, execution_id, attempt.pk)
@@ -523,6 +527,7 @@ def _execute_database_reserved(task, identity, manager, args, kwargs):
         if (
             (not max_attempts or execution.claim_count < max_attempts)
             and execution.state == "ended"
+            and Execution.objects.using(alias).filter(pk=execution_id, retry_deadline__gt=Now()).exists()
             and Attempt.objects.using(alias).filter(pk=attempt.pk, stopped_at__isnull=True).exists()
         ):
             task["_database_retry_candidate"] = attempt.pk
@@ -539,8 +544,9 @@ def _execute_database_reserved(task, identity, manager, args, kwargs):
         task_key=identity.task_key, execution=identity.execution, attempt=attempt.pk,
         success=effects == "committed", result=result, finality=True,
         finality_reason=reason,
+        finished_at=Attempt.objects.using(alias).values_list("ended_at", flat=True).get(pk=attempt.pk),
     )
-    record = terminal_snapshot(manager.get_coordination_config(), identity, completion)
+    record = terminal_snapshot(manager.get_coordination_config(), identity, completion, for_cleanup=True)
     for key in ("finished_at", "expires_at"):
         record[key] = record[key].isoformat()
     admitted = admit_outcome(alias, execution_id, attempt.pk, record)
@@ -986,6 +992,13 @@ class Q2Adapter:
         if call is None:
             return
         _, q_options, effective = self._prepared_submission(call, options)
+        if call.coordination.get("database_alias") is not None and not effective.get("sync"):
+            from .config import q2_cluster_for_queue, validate_orm_timing
+
+            validate_orm_timing(
+                q2_cluster_for_queue(cluster, effective.get("cluster")),
+                timeout=effective.get("timeout"),
+            )
         for source in (q_options, effective):
             for name in (
                 "timeout", "sync", "cached", "save", "ack_failure", "group",
@@ -1000,7 +1013,7 @@ class Q2Adapter:
         *,
         options: dict[str, Any] | None = None,
         before_delivery: Callable[[TaskIdentity], None] | None = None,
-        prepare_delivery: Callable[[TaskIdentity], None] | None = None,
+        prepare_delivery: Callable[[TaskIdentity], TaskIdentity] | None = None,
     ) -> ExecutionRef:
         """Submit the original callable and arguments directly to q2."""
         if prepare_delivery is not None and (call.manager is None or before_delivery is not None):
@@ -1011,6 +1024,7 @@ class Q2Adapter:
         binding = None
         if call.manager is not None:
             cluster = self._effective_cluster_settings()
+            from .config import is_orm_route, q2_cluster_for_queue
             retry_requested = effective_options.get("ack_failure", cluster.get("ack_failures", False)) is False
             if (before_delivery is not None or prepare_delivery is not None) and retry_requested and not (
                 call.safe_replay or call.supports_rollback_evidence or effective_options.get("sync")
@@ -1050,7 +1064,12 @@ class Q2Adapter:
                     "q2_result_cache": cache_name,
                     "locator_options": locator_options,
                     "retry_enabled": (
-                        effective_options.get("ack_failure", cluster.get("ack_failures")) is False
+                        effective_options.get("ack_failure", cluster.get(
+                            "ack_failures", False if prepare_delivery is not None else None,
+                        )) is False
+                        and (prepare_delivery is None or is_orm_route(
+                            q2_cluster_for_queue(cluster, effective_options.get("cluster"))
+                        ))
                     ),
                     "max_attempts": cluster.get("max_attempts", 0),
                 },

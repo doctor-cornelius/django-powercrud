@@ -52,6 +52,44 @@ class DatabaseExecutionTests(TransactionTestCase):
         CoordinationLock.objects.get_or_create(pk=1)
 
     @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_signed_deadline_uses_database_time_with_skewed_submitters(self):
+        """Compare persisted and signed deadlines with the database clock."""
+        if connection.vendor != "postgresql":
+            self.skipTest("Requires PostgreSQL behavioural verification")
+        manager = CoordinatorAsyncManager(coordination_config=CoordinatorConfig(enabled=True, database_alias="default"))
+        broker = get_broker()
+        for offset in (-7200, 7200):
+            with self.subTest(offset=offset):
+                application_now = timezone.now() + timedelta(seconds=offset)
+                with (
+                    patch("task_coordinator.q2.time", SimpleNamespace(time=application_now.timestamp)),
+                    patch("django.utils.timezone.now", return_value=application_now),
+                ):
+                    key = manager.launch(save_covered_effect, "clock-test", execution_options={"sync": False})
+                execution = Execution.objects.annotate(database_now=Now()).get(task_key=key)
+                self.assertAlmostEqual((execution.queue_deadline - execution.database_now).total_seconds(), 3600, delta=5)
+                self.assertEqual(execution.envelope_deadline - execution.queue_deadline, timedelta(hours=1))
+                receipts = broker.get_connection().filter(key=broker.list_key)
+                package = SignedPackage.loads(receipts.latest("id").payload)
+                locator = package["_coordinator_identity"]["execution"]["locator"]
+                self.assertEqual(locator["claim_deadline"], execution.envelope_deadline.timestamp())
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_q2_timeout_override_is_rejected_before_reservation(self):
+        """Use the resolved q2 option, including the override in q_options."""
+        if connection.vendor != "postgresql":
+            self.skipTest("Requires PostgreSQL behavioural verification")
+        manager = CoordinatorAsyncManager(coordination_config=CoordinatorConfig(enabled=True, database_alias="default"))
+        with self.assertRaisesRegex(AsyncConfigurationError, "strictly greater"):
+            manager.launch(
+                save_covered_effect, "timeout-test", task_key="timeout-test",
+                conflict_ids={"test.Book": {1}},
+                execution_options={"sync": False, "timeout": 20, "q_options": {"timeout": 60}},
+            )
+        self.assertFalse(Execution.objects.filter(task_key="timeout-test").exists(), "An invalid timeout must not create an execution")
+        self.assertFalse(Resource.objects.filter(execution_id__isnull=False).exists(), "An invalid timeout must not reserve resources")
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
     def test_standalone_worker_reports_only_covered_rollback(self):
         """Keep outside effects unknown in the durable outcome and later polling."""
         if connection.vendor != "postgresql":
