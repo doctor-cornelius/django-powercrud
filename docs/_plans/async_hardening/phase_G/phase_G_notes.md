@@ -229,6 +229,25 @@ Use comparable datasets and settings for the pinned baseline and the candidate. 
 
 Record commits, backend and alias, isolation, broker and cache setup, data size, batch boundaries, query counts and timings, lock waits and timeouts, and connection usage during job, heartbeat and reconciliation. Check backend parameter limits and transaction-wide atomicity when batching. Measure connection lifetime across long-lived workers, connection failure and reconnection. Record the effect of each material change and re-run ordering, ownership and rollback tests when it changes checkpoint, lock or transaction behaviour.
 
+#### Bulk foreign-key preparation
+
+Implementation `3ac9b7fc` batches snapshots and locked re-reads of selected rows and deduplicates the old and new parent resources. It preserves the source reservation, the comparison after row locking and the single write transaction. Mixed FK/M2M edits retain the per-record path. The 61-test PostgreSQL relationship and sample lifecycle selection passed, including independent reparenting before the locked re-read, a busy source, protected old and new parents, clearing a nullable FK, and confirmed Stop during preparation or writing.
+
+The temporary benchmark used the Books bulk-edit POST and three q2 worker/monitor deliveries per size on PostgreSQL `default` at Read Committed. It scoped a no-op sleep to `sample.models.time` and selected the built-in bulk backend for the test only. The demo's custom backend is rejected by the guarded write path. The fixture used unique Book titles and ISBNs, five original Authors, one destination Author and no Genre links. It reset the original Author IDs before each repetition. Baseline was `df704bed`; the batched run used `3ac9b7fc`. Runs overlapped on the same server with separate test databases and caches.
+
+| Books | FK preparation | First save (s) | Total worker (s) | Statements before first save | FK protection statements | FK source reads |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 10 | Baseline | 0.211 | 0.980 | 381 | 229 | 20 |
+| 10 | Batched | 0.146 | 1.023 | 192 | 40 | 2 |
+| 200 | Baseline | 2.558 | 22.504 | 4,561 | 4,409 | 400 |
+| 200 | Batched | 0.195 | 21.840 | 192 | 40 | 2 |
+| 990 | Baseline | 30.584 | — | 21,941 | 21,789 | 1,980 |
+| 990 | Batched | 0.486 | — | 208 | 56 | 4 |
+
+At 990 Books the benchmark rolled back immediately after the first save in each repetition, as requested. It verified that no Book retained the proposed Author. Time to the first save fell about 63-fold and preparation statements fell 99.7%. The small and medium runs completed normally. No full-job median is reported for 990 Books.
+
+The correctness run selected `src/tests/test_database_relationship_guards.py` and `src/sample/tests/test_async_samples.py` using `./runproj exec` and `runtests --pytest` with an isolated PostgreSQL test database and file cache. The benchmark was selected explicitly with `runtests --pytest src/tests/bench_fk_preparation.py` before the temporary harness was removed.
+
 ### G5 — Close the F6 inventory and verify removal
 
 Use the evidence map below with the [canonical F6 inventory](../phase_F/phase_F_notes.md#cache-compensation-inventory). At closeout, enter a disposition, justification, replacement code, evidence and user approval for each row. The mapping is preliminary and records no approvals.
