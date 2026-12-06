@@ -180,6 +180,31 @@ The first G3.3 implementation step switches the dev sample to database-backed co
 
 The follow-up implementation is `03959b93`. The PostgreSQL focused run passed 36 tests. The full regression run (`./runproj exec 'TASK_COORDINATOR_TEST_POSTGRES=1 ./runtests --pytest --suite all'`) passed 243 coordinator, 1,243 main PowerCRUD, 5 minimal-settings and 32 Bootstrap tests. A separate PostgreSQL connection held a business row against the guarded worker's 200 ms lock timeout. The worker kept its usable connection, recorded the attempt end and retained the ORM receipt. q2's monitor opened retry. The late-settlement cases checked the unresolved audit reason, original commit-based visibility deadline, canonical outcomes and durable obligations, while the earlier admitted-outcome case preserved its result after a failed release and elapsed recovery deadline.
 
+#### G3.3 — Dev sample and interrupted completion
+
+The sample switched to database coordination in `f692a1b3`. The dev Django, q2 ORM broker and coordinator use PostgreSQL on `default` at Read Committed. Coordinator migrations `0001` through `0004` were applied. The database check reported three existing legacy timing warnings.
+
+The completion pass finds released executions with unsettled outcomes. Publication keeps the saved expiry, a durable callback claim permits one attempt, and cleanup can resume an abandoned `running` state. The cleanup transaction takes the execution row lock without waiting and deletes only that task's display artifacts. Exact resource release remains part of attempt settlement.
+
+| Interruption | Evidence recorded by the PostgreSQL tests |
+| --- | --- |
+| Lost guarded COMMIT reply, then interrupted outcome dispatch | A real COMMIT preserved the business row and gate marker. The suppressed worker preserved the ORM receipt. The lease and unresolved deadline elapsed, recovery preserved the closure reason, and late commit settlement saved the outcome before release. A controlled dispatch interruption left publication pending. A later pass published it with the marker-based deadline, called completion once and settled cleanup. |
+| Publication and cleanup errors during q2 delivery | The real ORM worker admitted an outcome and released protection before the monitor ran. Controlled faults left publication and cleanup pending on the first monitor delivery. Duplicate monitor delivery settled both with the same expiry and the same single callback attempt. The verified receipt was acknowledged and a deliberately unclassifiable receipt was retained. |
+| Process exit after callback claim | A separate real q2 monitor exited after the durable claim, before calling the callback. The duplicate result and reconciliation ran no callback, finished cleanup and left the matching receipt settled. |
+| Cleanup after release and after expiry | A controlled fixture kept cleanup in the legacy `running` state, admitted a replacement with a new generation and expired the saved details. A separate connection held the execution row and reconciliation deferred. The next pass removed the old progress artifact, kept the details expired, ran no claimed callback and preserved the replacement generation. |
+| Late rollback | A separate connection held the gate through unresolved closure. Matching attempt-end evidence arrived after release of the gate and admitted the rollback with its callback skipped. Cleanup settled on the next pass and preserved the closure reason. |
+
+Recovery implementation `bc688cb6` passed the final focused PostgreSQL run with 38 tests. The full server regression run during implementation passed 244 coordinator, 1,243 main PowerCRUD, 5 minimal-settings and 32 Bootstrap tests. The final focused runs cover the process-exit and contention assertions and the schedule installer test added after the full run started.
+
+- Full server suites used `./runproj exec 'TASK_COORDINATOR_TEST_POSTGRES=1 ./runtests --pytest --suite all'`.
+- The final coordinator run used `./runproj exec 'TASK_COORDINATOR_TEST_POSTGRES=1 ./runtests --pytest --suite coordinator packages/django-task-coordinator/tests/coordinator_tests/test_database_execution.py packages/django-task-coordinator/tests/coordinator_tests/test_launch_delivery.py::TestLaunchDelivery::test_database_retry_requires_real_monitor'`.
+- Schedule installation and existing cleanup entry point tests passed 17 cases with `./runproj exec './runtests --pytest src/sample/tests/test_recovery_schedule.py src/tests/test_powercrud_tasks_and_utils.py'`.
+- After the server tests, `./runproj exec './runtests --playwright src/tests/playwright/test_async_progress.py'` passed all eight daisyUI cases. The same selection with `DJANGO_SETTINGS_MODULE=tests.settings_bootstrap` passed all eight on repeat. The first Bootstrap run passed seven and timed out waiting for the saved-job dialog heading. That test passed in isolation on baseline `f692a1b3`. The trigger for the first failure remains unconfirmed.
+
+Schedule implementation `bbfb1c2b` was installed with `./runproj exec 'python src/manage.py install_recovery_schedule && python src/manage.py check --database default'`. Dev schedule row 1 is a five-minute unlimited repeat on the default cluster. After restarting `powercrud_q2_dev`, a controlled fixture created through the normal attempt, admission and release functions left execution `de179229e5644736a74d0dc86e94c88b` with publication and cleanup pending, a pending progress key and an uncleaned dashboard row.
+
+The scheduler advanced `next_run` from 07:08:57 to 07:13:57 AEDT on 7 December 2026. q2 saved a successful result at 07:09:02 for scheduled task `e6059601f6544a4b92057da624c82bb1`. The worker published the outcome, claimed completion and settled cleanup. The result expiry remained 07:04:49 AEDT on 8 December. The dashboard row showed success and was marked cleaned, and the progress key was absent. The dev connection reported `read committed`.
+
 #### Agreed retirement policy
 
 Task keys are single-use within their coordinator namespace. After public result expiry, compact an eligible execution to a permanent marker containing the scoped task key, immutable execution ID and basic terminal status. Reserve the same key atomically through retirement. Retain full identity for brokers whose retirement checks have no supporting evidence.
