@@ -11,10 +11,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
-from django.db import OperationalError, connection, connections, transaction
+from django.db import DatabaseError, OperationalError, connection, connections, transaction
 from django.core.management import call_command
 from django.db.models.functions import Now
-from django.test import TransactionTestCase, override_settings
+from django.test import SimpleTestCase, TransactionTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from django_q.brokers import get_broker
@@ -23,7 +23,7 @@ from django_q.signals import post_execute_in_worker, pre_execute
 
 from task_coordinator.config import CoordinatorConfig
 from task_coordinator.database_execution import (
-    admit_outcome, claim_execution, close_execution_admission, create_attempt, expire_queued_execution,
+    _is_completion_lock_collision, admit_outcome, claim_execution, close_execution_admission, create_attempt, expire_queued_execution,
     guarded_attempt, guarded_write, observe_retry, prepare_execution,
     reconcile_gate, record_attempt_end, record_submission_issue, recover_expired_attempt,
     release_fenced_execution, renew_attempt, request_stop, validate_database_alias,
@@ -31,8 +31,9 @@ from task_coordinator.database_execution import (
 from task_coordinator.database_resources import ResourceContention, initialize_resources, ordinary_write, resource_key
 from task_coordinator.exceptions import AsyncConfigurationError
 from task_coordinator.models import Attempt, AttemptGate, CoordinationLock, Execution, PendingAccess, Resource
+from task_coordinator.q2 import _post_execute_monitor
 from task_coordinator.state import get_identity
-from task_coordinator.types import ExecutionRef, TaskIdentity
+from task_coordinator.types import Completion, ExecutionRef, TaskIdentity
 from coordinator_tests.managers import CoordinatorAsyncManager
 
 
@@ -72,6 +73,30 @@ def time_out_on_resource_lock(key, *, task_key):
     with connection.cursor() as cursor:
         cursor.execute("SET LOCAL lock_timeout = '200ms'")
     Resource.objects.select_for_update().get(pk=key)
+
+
+class CompletionLockDiagnosticsTests(SimpleTestCase):
+    """Check driver error classification independently of server availability."""
+
+    def test_only_known_lock_diagnostics_are_deferred(self):
+        """Recognize expected contention without hiding unrelated database errors."""
+        postgres = Exception("lock unavailable")
+        postgres.sqlstate = "55P03"
+        for vendor, cause in (
+            ("postgresql", postgres),
+            ("mysql", Exception(3572, "NOWAIT")),
+            ("mysql", Exception(1205, "lock wait timeout")),
+            ("oracle", Exception(SimpleNamespace(code=54))),
+            ("microsoft", Exception("42000", "[SQL Server]Lock request time out period exceeded. (1222) (SQLExecDirectW)")),
+        ):
+            with self.subTest(vendor=vendor, cause=cause):
+                wrapped = DatabaseError(*cause.args)
+                wrapped.__cause__ = cause
+                self.assertTrue(_is_completion_lock_collision(vendor, wrapped), "Expected lock contention must defer")
+                self.assertFalse(
+                    _is_completion_lock_collision(vendor, OperationalError("connection closed")),
+                    "Connection failures must remain visible",
+                )
 
 
 class DatabaseExecutionTests(TransactionTestCase):
@@ -123,10 +148,46 @@ class DatabaseExecutionTests(TransactionTestCase):
         execution.refresh_from_db()
         self.assertTrue(execution.evidence["publication_pending"], "Interrupted dispatch must leave publication pending")
         self.assertTrue(execution.evidence["released"], "Resources must already be released")
-        with patch.object(CoordinatorAsyncManager, "complete", autospec=True) as callback:
-            manager.cleanup_completed_tasks()
-            manager.cleanup_completed_tasks()
-            callback.assert_called_once()
+        ready, release = Event(), Event()
+
+        def hold_cleanup_row():
+            """Contend with cleanup only after the callback claim has committed."""
+            try:
+                with transaction.atomic():
+                    Execution.objects.select_for_update().get(pk=execution.pk)
+                    ready.set()
+                    if not release.wait(10):
+                        raise TimeoutError("The test did not release the cleanup row.")
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            holder = None
+
+            def fail_callback(*args):
+                """Fail the claimed callback while another connection blocks cleanup."""
+                nonlocal holder
+                holder = pool.submit(hold_cleanup_row)
+                self.assertTrue(ready.wait(5), "The cleanup row must be held before callback failure")
+                raise RuntimeError("Callback probe failed")
+
+            with patch.object(CoordinatorAsyncManager, "complete", autospec=True, side_effect=fail_callback) as callback:
+                try:
+                    with self.assertLogs("task_coordinator.q2", level="INFO") as captured:
+                        summary = manager.cleanup_completed_tasks()
+                    self.assertIn(key, summary["uncertain"], "Busy cleanup must remain pending")
+                    self.assertTrue(
+                        any(record.exc_info and isinstance(record.exc_info[1], RuntimeError)
+                            and str(record.exc_info[1]) == "Callback probe failed" for record in captured.records),
+                        "The cleanup collision must preserve the callback error",
+                    )
+                    self.assertTrue(any("deferred to recovery" in entry for entry in captured.output))
+                finally:
+                    release.set()
+                self.assertIsNotNone(holder, "The callback must have started the competing lock holder")
+                holder.result(timeout=5)
+                manager.cleanup_completed_tasks()
+                callback.assert_called_once()
         execution.refresh_from_db()
         self.assertFalse(execution.evidence["publication_pending"], "Recovery must publish the saved outcome")
         self.assertFalse(execution.evidence["external_cleanup_pending"], "Recovery must settle external cleanup")
@@ -137,6 +198,11 @@ class DatabaseExecutionTests(TransactionTestCase):
         self.assertEqual(execution.evidence["outcome"]["expires_at"], (marker + timedelta(days=1)).isoformat())
         self.assertNotIn("callback_skipped", execution.evidence)
         self.assertEqual(manager.get_task_observation(key)["lifecycle_status"], "completed")
+        self.assertFalse(observe_retry("default", execution.pk, attempt.pk, receipt), "Late commit must leave retry barred")
+        self.assertIsNone(
+            claim_execution("default", execution.pk, ttl=60, max_attempts=2),
+            "Late commit must leave claims barred",
+        )
 
     @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
     def test_released_cleanup_resumes_after_callback_claim_and_expiry(self):
@@ -164,6 +230,10 @@ class DatabaseExecutionTests(TransactionTestCase):
         evidence.update(callback_claimed=True, external_cleanup_pending="running")
         Execution.objects.filter(pk=execution.pk).update(evidence=evidence)
         progress_key = manager.create_progress_key(identity.task_key)
+        raw_task = manager._q2_adapter._unsaved_task(
+            Completion(task_key=identity.task_key, execution=identity.execution, attempt=attempt.pk, success=True),
+            identity,
+        )
 
         def reconcile():
             """Run reconciliation on a connection independent of the row lock holder."""
@@ -172,13 +242,31 @@ class DatabaseExecutionTests(TransactionTestCase):
             finally:
                 connections.close_all()
 
+        def monitor():
+            """Call the normal monitor receiver on its own database connection."""
+            try:
+                _post_execute_monitor(None, task=raw_task)
+            finally:
+                connections.close_all()
+
         with patch.object(CoordinatorAsyncManager, "complete", autospec=True) as callback:
             with ThreadPoolExecutor(max_workers=1) as pool, transaction.atomic():
                 Execution.objects.select_for_update().get(pk=execution.pk)
+                with self.assertLogs("task_coordinator.q2", level="INFO") as captured:
+                    pool.submit(monitor).result(timeout=5)
+                self.assertEqual(len(captured.records), 1, "The monitor must only report the deferral")
+                self.assertIn("deferred to recovery", captured.output[0])
+                self.assertIsNone(captured.records[0].exc_info, "Expected contention must not log a traceback")
                 result = pool.submit(reconcile).result(timeout=5)
                 self.assertIn(identity.task_key, result["uncertain"], "A held cleanup row must defer promptly")
+                self.assertNotIn(identity.task_key, result["cleaned"], "Deferral must not be counted as cleanup")
             self.assertIsNotNone(manager.cache.get(progress_key), "A deferred pass must leave the progress artifact")
-            manager.cleanup_completed_tasks()
+            with patch.object(manager._q2_adapter, "resume_database_completion", return_value=None):
+                result = manager.cleanup_completed_tasks()
+                self.assertIn(identity.task_key, result["skipped"], "A no-op recovery must be recorded as skipped")
+                self.assertNotIn(identity.task_key, result["cleaned"], "A no-op must not be counted as cleanup")
+            result = manager.cleanup_completed_tasks()
+            self.assertIn(identity.task_key, result["cleaned"], "The resumed obligations must be counted as cleaned")
             manager.cleanup_completed_tasks()
             callback.assert_not_called()
         execution.refresh_from_db()
@@ -362,10 +450,12 @@ class DatabaseExecutionTests(TransactionTestCase):
                 release.set()
             holder.result(timeout=5)
 
-        record_attempt_end("default", execution.pk, attempt.pk)
+        record_attempt_end(
+            "default", execution.pk, attempt.pk,
+            receipt=7, retry_failure={"message": "retry candidate"}, retry_ttl=60,
+        )
         execution.refresh_from_db()
-        del execution.evidence["unresolved_closure"]
-        execution.save(update_fields=["evidence"])
+        self.assertTrue(execution.evidence["unresolved_closure"], "Exercise the current automatic closure marker")
         with patch.object(manager._q2_adapter, "dispatch_completion"):
             self.assertIn(key, manager.cleanup_completed_tasks()["cleaned"])
         self.assertFalse(Resource.objects.filter(execution_id=execution.pk).exists(), "Late matching end evidence permits ordinary release")
@@ -381,6 +471,11 @@ class DatabaseExecutionTests(TransactionTestCase):
         execution.refresh_from_db()
         self.assertFalse(execution.evidence["external_cleanup_pending"], "Late rollback must finish cleanup")
         self.assertEqual(execution.evidence["closure_reason"], "unresolved", "Cleanup must preserve closure evidence")
+        self.assertFalse(observe_retry("default", execution.pk, attempt.pk, 7), "Late settlement must leave retry barred")
+        self.assertIsNone(
+            claim_execution("default", execution.pk, ttl=60, max_attempts=2),
+            "Late settlement must leave claims barred",
+        )
 
     def test_unresolved_deadline_is_checked_when_admitting_retry(self):
         """Protect a valid retry and refuse it at the unresolved cutoff."""

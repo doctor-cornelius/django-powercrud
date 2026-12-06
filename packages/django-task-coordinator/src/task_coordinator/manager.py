@@ -1272,9 +1272,16 @@ class TaskCoordinator:
             try:
                 if released:
                     identity = read_task_identity(config, task_key)
-                    if identity is not None and identity.execution.id == execution_id:
-                        self._q2_adapter.resume_database_completion(identity, attempt_id)
+                    if identity is None or identity.execution.id != execution_id:
+                        summary["uncertain"][task_key] = "Released execution identity is missing or mismatched."
+                        continue
+                    completion = self._q2_adapter.resume_database_completion(identity, attempt_id)
+                    if completion == "settled":
                         summary["cleaned"][task_key] = {"status": "cleaned", "reason": "completion"}
+                    elif completion in {"deferred", "pending"}:
+                        summary["uncertain"][task_key] = "Completion obligations remain pending."
+                    else:
+                        summary["skipped"][task_key] = "No matching completion obligation advanced."
                     continue
                 if attempt_id is None:
                     if expire_queued_execution(alias, execution_id):
@@ -1318,7 +1325,9 @@ class TaskCoordinator:
                     }
                     identity = read_task_identity(config, task_key)
                     if identity is not None and identity.execution.id == execution_id:
-                        self._q2_adapter.resume_database_completion(identity, attempt_id)
+                        completion = self._q2_adapter.resume_database_completion(identity, attempt_id)
+                        if completion in {"deferred", "pending"}:
+                            summary["uncertain"][task_key] = "Resources released. Completion obligations remain pending."
                 elif effects:
                     track(task_key, execution_id, attempt_id, start=True)
                     summary["uncertain"][task_key] = "Attempt end still requires matching evidence."

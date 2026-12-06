@@ -1419,14 +1419,14 @@ class Q2Adapter:
             finished_at=parse_datetime(record["finished_at"]), finality=True,
             finality_reason=record["reason"],
         )
-        self.dispatch_completion(self._unsaved_task(completion, identity))
+        return self.dispatch_completion(self._unsaved_task(completion, identity))
 
     def _dispatch_database_completion(self, manager, identity, attempt, completion, raw_task):
         """Publish admitted evidence and dispatch each independent obligation."""
         from django.db import transaction
         from django.utils.dateparse import parse_datetime
 
-        from .database_execution import update_outcome_obligation
+        from .database_execution import CompletionLockBusy, lock_completion_execution, update_outcome_obligation
         from .models import Execution
 
         alias = manager.get_coordination_config().database_alias
@@ -1443,21 +1443,38 @@ class Q2Adapter:
                 alias, execution, attempt, key, expected=expected, value=value, nowait=True,
             )
 
+        def deferred():
+            """Leave the busy execution for the next scheduled recovery pass."""
+            log.info("Completion for database task %s deferred to recovery because its row is busy.", identity.task_key)
+            return "deferred"
+
+        publication_failed = False
         try:
-            update("publication_pending", True, False)
+            published = update("publication_pending", True, False)
+        except CompletionLockBusy:
+            return deferred()
         except Exception:
+            published = False
+            publication_failed = True
             log.exception("Could not publish database task %s", identity.task_key)
         try:
             with transaction.atomic(using=alias, durable=True):
                 claimed = update("callback_claimed", None, True)
-            if claimed:
+        except CompletionLockBusy:
+            return deferred()
+        if claimed:
+            try:
                 if manager.completion_style == "core":
                     manager.complete(replace_completion(completion, attempt=attempt, finality=True))
                 else:
                     manager.handle_task_completion(raw_task, identity.task_key)
-        finally:
+            except Exception:
+                log.exception("Coordinator completion callback failed for task %s", identity.task_key)
+
+        cleaned = False
+        try:
             with transaction.atomic(using=alias):
-                row = matching.select_for_update(nowait=True).first()
+                row = lock_completion_execution(matching)
                 if row and row.evidence.get("external_cleanup_pending") in (True, "running"):
                     record = row.evidence["outcome"]
                     manager.cache.delete(f"{manager.progress_prefix}{identity.task_key}")
@@ -1468,7 +1485,13 @@ class Q2Adapter:
                         status=record["status"], timestamp=parse_datetime(record["finished_at"]),
                         canonical_terminal=True,
                     )
-                    update("external_cleanup_pending", row.evidence["external_cleanup_pending"], False)
+                    cleaned = update("external_cleanup_pending", row.evidence["external_cleanup_pending"], False)
+        except CompletionLockBusy:
+            return deferred()
+        if publication_failed:
+            return "pending"
+        if published or claimed or cleaned:
+            return "settled"
 
     def dispatch_completion(
         self,
@@ -1505,8 +1528,7 @@ class Q2Adapter:
                 prepare_config=lambda manager_cls, value: manager_cls.prepare_manager_config(value),
             )
             if config.database_alias is not None:
-                self._dispatch_database_completion(manager, identity, attempt, completion, raw_task)
-                return
+                return self._dispatch_database_completion(manager, identity, attempt, completion, raw_task)
             reservations = Reservations(manager)
             if reservations.is_closed(task_key, identity.execution.id):
                 return
