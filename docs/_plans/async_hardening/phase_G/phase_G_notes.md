@@ -229,6 +229,23 @@ Use comparable datasets and settings for the pinned baseline and the candidate. 
 
 Record commits, backend and alias, isolation, broker and cache setup, data size, batch boundaries, query counts and timings, lock waits and timeouts, and connection usage during job, heartbeat and reconciliation. Check backend parameter limits and transaction-wide atomicity when batching. Measure connection lifetime across long-lived workers, connection failure and reconnection. Record the effect of each material change and re-run ordering, ownership and rollback tests when it changes checkpoint, lock or transaction behaviour.
 
+#### Bulk many-to-many preparation
+
+Implementation `df704bed` reads existing links in groups of 500 source rows and protects deduplicated targets in deterministic groups of 500. The existing transaction covers all groups and all application writes. The sample Authors → Genres workload exercises shared target resources, existing links and Authors without links. The fast path is model-independent and also accepts scalar changes in the same edit. The separate FK batching change is recorded below. Mixed FK/M2M edits retain the per-record path.
+
+The benchmark uses three real q2 worker/monitor deliveries per case on PostgreSQL at Read Committed with the ORM broker and a file cache. It resets the links before every run and suppresses only the sample's intentional 100 ms delay inside each Author save. Measurements count statements on the worker connection and separate time to the first completed save from total worker time. Baseline `3686375a` and the candidate ran in separate test databases and caches on the same dev PostgreSQL host. Treat elapsed times as local comparisons because runs overlapped. The sample's benchmark settings did not enable WriteGuard.
+
+The benchmark ran through `./runproj exec` with `POWERCRUD_MEASURE_PREPARATION=1 PYTEST_ADDOPTS=-s ./runtests --pytest src/tests/test_bulk_preparation_cost.py` before the temporary harness was removed. The focused relationship-guard and sample lifecycle selection passed 54 tests, including add/remove/replace contention, a conflict in the second target batch of a 501-Author edit, and an independently committed Stop during either preparation or writes.
+
+| Authors | Coordination and implementation | First save (s) | Total worker (s) | Statements before first save | Relationship protection statements | Existing link reads |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 10 | Database baseline | 0.200 | 0.476 | 349 | 289 | 10 |
+| 10 | Database batched | 0.067 | 0.309 | 91 | 31 | 1 |
+| 200 | Database baseline | 3.883 | 8.650 | 5,669 | 5,609 | 200 |
+| 200 | Database batched | 0.092 | 4.992 | 91 | 31 | 1 |
+| 990 | Database baseline | 33.122 | 76.140 | 27,789 | 27,729 | 990 |
+| 990 | Database batched | 0.236 | 43.111 | 98 | 38 | 2 |
+
 #### Bulk foreign-key preparation
 
 Implementation `3ac9b7fc` batches snapshots and locked re-reads of selected rows and deduplicates the old and new parent resources. It preserves the source reservation, the comparison after row locking and the single write transaction. Mixed FK/M2M edits retain the per-record path. The 61-test PostgreSQL relationship and sample lifecycle selection passed, including independent reparenting before the locked re-read, a busy source, protected old and new parents, clearing a nullable FK, and confirmed Stop during preparation or writing.
