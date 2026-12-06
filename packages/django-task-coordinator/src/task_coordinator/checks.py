@@ -87,7 +87,7 @@ def check_coordinator_database(app_configs=None, **kwargs):
         if alias in (kwargs.get("databases") or ()):
             validate_database_features(connection)
     except DatabaseError:
-        return [Warning(
+        return notices + [Warning(
             f"Coordinator database {alias!r}: capabilities could not be verified.",
             id="task_coordinator.W002",
         )]

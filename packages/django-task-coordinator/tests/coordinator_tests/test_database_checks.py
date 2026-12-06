@@ -8,6 +8,7 @@ from django.core.checks import Error, Tags, Warning, registry
 from django.db import OperationalError
 
 from task_coordinator.checks import check_coordinator_database
+from task_coordinator.config import database_timing
 
 
 @pytest.mark.parametrize(
@@ -84,6 +85,26 @@ def test_live_features_follow_databases_argument(settings):
         for databases in (None, ["reader"]):
             assert check_coordinator_database(databases=databases)[0].id == "task_coordinator.W001", "Settings-only checks must not touch the live feature"
         assert check_coordinator_database(databases=["writer"])[0].id == "task_coordinator.W002", "An unavailable live check must warn"
+        settings.POWERCRUD_SETTINGS = {
+            "CONFLICT_TTL": 7200, "CLEANUP_GRACE_PERIOD": 86400, "MAX_TASK_DURATION": 3600,
+        }
+        messages = check_coordinator_database(databases=["writer"])
+        assert {message.id for message in messages} == {
+            "task_coordinator.W002", "task_coordinator.W003", "task_coordinator.W004", "task_coordinator.W005",
+        }, "A live connection failure must preserve the settings warnings"
+
+
+def test_legacy_queue_wait_extends_default_delivery_window(settings):
+    """Accommodate longer legacy waits unless a delivery window was explicitly set."""
+    settings.TASK_COORDINATOR_DATABASE_ALIAS = "writer"
+    settings.POWERCRUD_SETTINGS = {"CONFLICT_TTL": 7200}
+    settings.TASK_COORDINATOR_TIMING = {}
+    connection = SimpleNamespace(vendor="mysql", settings_dict={"OPTIONS": {"isolation_level": "read committed"}})
+    with patch("task_coordinator.checks.connections", {"writer": connection}):
+        assert all(isinstance(message, Warning) for message in check_coordinator_database()), "A long legacy queue wait must pass startup validation"
+        assert database_timing(7200)["DELIVERY_WINDOW"] == 8100, "The default delivery window must cover queue wait plus retry time"
+        settings.TASK_COORDINATOR_TIMING = {"DELIVERY_WINDOW": 7200}
+        assert check_coordinator_database()[0].id == "task_coordinator.E002", "An explicitly short delivery window must still fail"
 
 
 @pytest.mark.parametrize(
