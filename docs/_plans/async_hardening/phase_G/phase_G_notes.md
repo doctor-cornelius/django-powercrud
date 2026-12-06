@@ -141,6 +141,15 @@ Deprecate `CONFLICT_TTL` as an alias for the queue-wait setting on the new datab
 
 Use database time in the conditional statement that decides a cross-host expiry, claim or closure. Verify against PostgreSQL with deliberately fast and slow application clocks and cases near each deadline. Show an admitted worker renewing beyond the signed delivery deadline. Use pinned django-q2 1.11.1 with the real ORM broker and separate worker and monitor processes for receipt evidence.
 
+#### G3.1 — Implementation and verification
+
+Settings and startup checks were pushed at `f81c84e2`. Deadline enforcement, result visibility and the additive `0003_execution_closed_at` migration were committed at `31a0b44c`. The test runner applied the migration to its test databases. The dev sample does not install the coordinator app.
+
+- `./runproj exec 'TASK_COORDINATOR_TEST_POSTGRES=1 ./runtests --pytest --suite all'` passed 232 coordinator, 1,243 main PowerCRUD, 5 minimal-settings and 32 Bootstrap tests. The main and minimal selections reported 24 and 2 skips respectively. The PostgreSQL coordinator timing tests ran on `default` at Read Committed. The existing named-alias regression ran in the server selection.
+- The startup fixture suite passed 19 checks without live MySQL/MariaDB. It tested alias selection, connection failure, explicit isolation guidance, the delivery-window sum, lease minimum and q2 timeout ordering. A final targeted PostgreSQL check of `test_q2_timeout_override_is_rejected_before_reservation` passed and left no execution or held resource rows for the rejected launch.
+- Submitter clocks shifted two hours in either direction produced the same queue and envelope intervals relative to database time. The signed q2 identity matched the retained deadline. Existing separate-connection expiry checks held the execution lock while the deadline passed and evaluated expiry after lock acquisition.
+- With the real q2 ORM broker, a separate worker with its wall clock two hours fast held the callable at a file barrier. PostgreSQL recorded renewal of its six-second lease after the eight-second signed delivery window closed. The test then released the callable. The original attempt finished, the execution released its protection, and a separate real monitor acknowledged the receipt. A fast observer still saw a current result. After the test moved the saved visibility deadline into the past, a slow observer saw terminal status without result details. This was controlled delivery through the real broker, worker and monitor processes.
+
 #### Agreed retirement policy
 
 Task keys are single-use within their coordinator namespace. After public result expiry, compact an eligible execution to a permanent marker containing the scoped task key, immutable execution ID and basic terminal status. Reserve the same key atomically through retirement. Retain full identity for brokers whose retirement checks have no supporting evidence.
