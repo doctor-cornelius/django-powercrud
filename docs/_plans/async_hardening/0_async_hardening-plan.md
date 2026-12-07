@@ -15,7 +15,7 @@
 
 ## Next
 
-- 🔳 G3 implement the approved timing and retention policy, verify worker and scheduled recovery and late delivery, and complete the WriteGuard review. [Phase G plan](phase_G/phase_G_plan.md#g3--set-deadlines-and-retention-and-verify-recovery-and-replacement)
+- ✅ G3 implement the approved timing and retention policy, verify worker and scheduled recovery and late delivery, and complete the WriteGuard review. [Phase G plan](phase_G/phase_G_plan.md#g3--set-deadlines-and-retention-and-verify-recovery-and-replacement)
 
 ## ✅ Phase A: Define ownership and behavior
 
@@ -80,8 +80,8 @@ Detailed work: [Phase C plan](phase_C/phase_C_plan.md) and [notes](phase_C/phase
 
 1. ✅ Review and approve the portable guarded-write design before implementation. Specify commit and rollback evidence, safe writer handover, and the write alias and isolation boundaries. [Approved G1 design](phase_G/phase_G_g1_design_draft.md)
 2. ✅ Replace authoritative cache records with coordinator-owned database tables. Define and test atomic acquisition, renewal, replacement, release, reconciliation and stale-worker rollback under the same lifecycle contract.
-3. 🔳 Set timeout, delivery identity retention and key reuse policies. Verify publication and cleanup recovery, and prove the replacement guarantees before consolidating WriteGuard or removing cache mechanisms.
-4. 🔳 Measure resource and query costs, and address material contention, batching, parameter limits and connection-lifetime risks using the portable implementation.
+3. ✅ Set timeout, delivery identity retention and key reuse policies. Verify publication and cleanup recovery. G3.5 records the proven replacement and Michael's approval. G5.1 records the removal disposition and G5.3 executes deletion with the cache fallback.
+4. ✅ G4 measured resource and query costs and completed the approved tuning. [Results and review closeout](phase_G/phase_G_g4_results.md#reviewer-acceptance-and-bind-diagnostics)
 5. 🔳 Verify removal of the cache-backed coordination store against the [F6 inventory and baseline](phase_F/phase_F_notes.md#phase-g-acceptance).
     1. 🔳 Resolve every inventory item through deletion or retention with a written justification approved by the user.
     2. 🔳 Publish the measured comparison against the F6 baseline and demonstrate zero cache-dependent correctness paths, including authorisation.
@@ -89,7 +89,7 @@ Detailed work: [Phase C plan](phase_C/phase_C_plan.md) and [notes](phase_C/phase
 
 ## Phase H — Validate, rehearse and release
 
-1. 🔳 Run PostgreSQL concurrency acceptance, including large overlapping tasks, rollback and timeouts. Benchmark representative workloads against the cache-based baseline and record the PostgreSQL configurations exercised. [Database verification scope](0_async_hardening-notes.md#database-verification-scope)
+1. 🔳 Run automated concurrency acceptance (PostgreSQL is the only automated backend), including large overlapping tasks, rollback and timeouts. Benchmark representative workloads against the cache-based baseline and record the PostgreSQL configurations exercised. [Database verification scope](0_async_hardening-notes.md#database-verification-scope)
     1. 🔳 Before release, run the existing race and recovery tests manually against containerized SQL Server with mssql-django. Configure a dedicated test database and adapt PostgreSQL-only fixtures and skips so the required cases actually run. Record the command, versions, settings and results. If the checks pass, mark SQL Server verified and remove its warning. MySQL/MariaDB and Oracle remain supported and unverified.
 2. 🔳 Verify built artifacts, real q2 delivery, the standalone example and PowerCRUD integrations, including authorised progress and stop, synchronous dependency-free use and both template packs.
 3. 🔳 Rehearse a drained cutover and rollback using a draft downstream upgrade guide. Record the queue, schedule, migration and old-process checks, and carry rehearsal corrections into H4.

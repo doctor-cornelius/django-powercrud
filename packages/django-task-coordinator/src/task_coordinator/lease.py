@@ -81,6 +81,20 @@ class WorkerLease:
         self.lost.set()
         raise ReservationError("The background task lost its reservation.")
 
+    def wait_for_checkpoint(self):
+        """Wait for local lease confirmation before the writer checks the database."""
+        while not self.lost.is_set() and monotonic() < self.cutoff:
+            if not self.available.wait(max(0, self.cutoff - monotonic())):
+                break
+            if self.available.is_set() and not self.lost.is_set() and monotonic() < self.cutoff:
+                return
+        self.reject_ownership()
+
+    def reject_ownership(self):
+        """Mark definitive loss using the normal lease failure classification."""
+        self.lost.set()
+        raise ReservationError("The background task lost its reservation.")
+
     def close(self):
         """Ask the renewal thread to stop before the attempt is marked stopped."""
         self.stopping.set()

@@ -8,14 +8,21 @@ from django.urls import reverse
 @pytest.fixture
 def protected_relationships(settings, monkeypatch, client, record_property):
     """Enable the normal PowerCRUD factory and the sample relationship graph."""
+    from django.apps import apps
     from django.db.backends.postgresql.psycopg_any import IsolationLevel
     from task_coordinator.models import CoordinationLock
+    from task_coordinator.write_protection import APP_NAME
 
     if connection.vendor != "postgresql":
         pytest.skip("Database coordination requires PostgreSQL")
     record_property("postgresql_version", connection.pg_version)
     record_property("database_driver", f"{connection.Database.__name__} {connection.Database.__version__}")
     monkeypatch.setitem(connection.settings_dict, "OPTIONS", {"isolation_level": IsolationLevel.READ_COMMITTED})
+    assert not apps.is_installed(APP_NAME), "Replacement coverage must run with WriteGuard absent"
+    with connection.cursor() as cursor:
+        cursor.execute("SHOW transaction_isolation")
+        isolation, = cursor.fetchone()
+    assert isolation == "read committed", "Replacement coverage requires PostgreSQL Read Committed"
     settings.TASK_COORDINATOR_DATABASE_ALIAS = "default"
     settings.TASK_COORDINATOR_PROTECTED_RELATIONSHIPS = {
         "powercrud": (
@@ -30,6 +37,133 @@ def protected_relationships(settings, monkeypatch, client, record_property):
     }
     CoordinationLock.objects.get_or_create(pk=1)
     client.post(reverse("sample:demo-login", args=["manager"]))
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("scenario", ["late_pk", "alias", "stop", "stop_before_write", "stop_next_batch", "rollback"])
+def test_scalar_source_lock_reuse(protected_relationships, client, monkeypatch, scenario):
+    """Prove exact source coverage and preserve the guarded scalar failure paths."""
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import date
+    from multiprocessing import Value
+    from queue import Queue
+    from types import SimpleNamespace
+
+    from django.db import connections, router
+    from django_q.brokers import get_broker
+    from django_q.monitor import monitor
+    from django_q.signing import SignedPackage
+    from django_q.worker import worker
+    from powercrud.mixins.bulk_mixin.operation_mixin import OperationMixin
+    from sample.models import Author, Book
+    from sample.views import BookCRUDView
+    from task_coordinator.context import get_current_task
+    from task_coordinator.database_execution import request_stop
+    from task_coordinator.models import AttemptGate, Execution
+    from task_coordinator.relationships import RelationshipGuard
+
+    monkeypatch.setattr("sample.models.time", SimpleNamespace(sleep=lambda _: None))
+    monkeypatch.setattr(BookCRUDView, "bulk_update_persistence_backend_path", None)
+    author = Author.objects.create(name="Scalar batch")
+    size = 501 if scenario == "stop_next_batch" else 2
+    books = Book.objects.bulk_create([
+        Book(author=author, title=str(index), isbn=f"{index:013}", published_date=date(2020, 1, 1),
+             pages=99 if index == 2 and scenario == "late_pk" else 100)
+        for index in range(1, size + 1)
+    ])
+    first, second = books[:2]
+    ids = [book.pk for book in books]
+    response = client.post(reverse("sample:bigbook-bulk-edit"), {
+        "bulk_submit": "1", "selected_ids[]": ids, "fields_to_update": ["pages"], "pages": 250,
+    }, HTTP_HX_REQUEST="true")
+    assert response.status_code == 200, "The bulk edit must queue"
+    execution = Execution.objects.get()
+    fallback = []
+    reached = []
+    routed = []
+    protect_changes, check_route = RelationshipGuard.protect_changes, RelationshipGuard.check_route
+    selected_ids, perform = OperationMixin._get_bulk_update_selected_ids, OperationMixin._perform_bulk_update
+    write_route, save = router.db_for_write, Book.save
+
+    def independent(operation):
+        """Commit the intervention on a separate connection."""
+        def run():
+            """Keep the helper connection out of the worker."""
+            try:
+                return operation()
+            finally:
+                connections.close_all()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(run).result(timeout=5)
+
+    def record_fallback(guard, instance, **kwargs):
+        """Record rows explicitly protected by the per-row path."""
+        fallback.append(instance.pk)
+        return protect_changes(guard, instance, **kwargs)
+
+    def select_then_expand(mixin, queryset):
+        """Make the second row enter the filtered queryset after initial selection."""
+        selected = selected_ids(mixin, queryset)
+        if not reached:
+            reached.append(selected)
+            independent(lambda: Book.objects.filter(pk=second.pk).update(pages=100))
+        return selected
+
+    def stop_while_preparing(guard, model, *, instance=None):
+        """Request Stop at the retained per-instance alias check."""
+        check_route(guard, model, instance=instance)
+        if instance is not None:
+            routed.append(instance.pk)
+        stop_at = first if scenario == "stop" else second
+        if instance is not None and instance.pk == stop_at.pk and not reached:
+            reached.append(instance.pk)
+            attempt = get_current_task().lease.attempt
+            assert independent(lambda: request_stop("default", execution.pk, attempt)) == "accepted", "Stop must commit"
+
+    def fail_later_save(book, *args, **kwargs):
+        """Fail the second save after the first row has been written."""
+        if book.pk == second.pk:
+            assert reached == [first.pk], "The first row must have been written before failure"
+            raise RuntimeError("Later scalar save failed")
+        result = save(book, *args, **kwargs)
+        reached.append(book.pk)
+        return result
+
+    monkeypatch.setattr(RelationshipGuard, "protect_changes", record_fallback)
+    if scenario == "late_pk":
+        monkeypatch.setattr(OperationMixin, "_get_bulk_update_selected_ids", select_then_expand)
+        monkeypatch.setattr(OperationMixin, "_perform_bulk_update", lambda mixin, queryset, *args, **kwargs:
+                            perform(mixin, queryset.filter(pages=100), *args, **kwargs))
+    elif scenario == "alias":
+        monkeypatch.setattr(router, "db_for_write", lambda model, **hints:
+                            "wrong" if isinstance(hints.get("instance"), Book) else write_route(model, **hints))
+    elif scenario.startswith("stop"):
+        monkeypatch.setattr(RelationshipGuard, "check_route", stop_while_preparing)
+    else:
+        monkeypatch.setattr(Book, "save", fail_later_save)
+
+    broker = get_broker()
+    [(receipt, package)] = broker.dequeue()
+    incoming, outgoing = Queue(), Queue()
+    incoming.put({**SignedPackage.loads(package), "ack_id": receipt})
+    incoming.put("STOP")
+    worker(incoming, outgoing, Value("d", 0))
+    outgoing.put("STOP")
+    monitor(outgoing, broker)
+    execution.refresh_from_db()
+    committed = AttemptGate.objects.get(pk=execution.current_attempt).committed_at
+    pages = list(Book.objects.order_by("pk").values_list("pages", flat=True))
+    if scenario == "late_pk":
+        assert reached == [(first.pk,)], "Only the first PK must be in the initial lock set"
+        assert fallback == [second.pk], "Only the late source needs per-row protection"
+        assert committed and pages == [250, 250], "Both guarded updates must commit"
+    else:
+        assert committed is None and pages == [100] * size, "The complete scalar batch must roll back"
+        if scenario == "stop":
+            assert reached == [first.pk], "Stop was requested at the first preparation checkpoint"
+        elif scenario.startswith("stop"):
+            assert reached == [second.pk], "Stop must arrive after the first preparation check"
+            assert routed == ids, "Preparation must reach the next batch boundary or the first write check"
 
 
 @pytest.mark.django_db(transaction=True)
@@ -516,9 +650,10 @@ def test_real_bulk_m2m_change_rolls_back_on_parent_contention(protected_relation
 
 
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize("scenario", ["old", "new", "busy", "reparent", "stop_preparing", "stop_writing"])
-def test_bulk_foreign_key_preparation_guards_writes(protected_relationships, client, monkeypatch, scenario):
-    """Exercise the real worker against overlapping FK writes and Stop."""
+@pytest.mark.parametrize("mixed", [False, True], ids=["fk", "mixed"])
+@pytest.mark.parametrize("scenario", ["old", "new", "busy", "reparent", "stop_preparing", "stop_writing", "alias", "rollback"])
+def test_bulk_foreign_key_preparation_guards_writes(protected_relationships, client, monkeypatch, scenario, mixed):
+    """Exercise the real worker against overlapping FK and mixed writes and Stop."""
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import nullcontext
     from datetime import date
@@ -526,12 +661,12 @@ def test_bulk_foreign_key_preparation_guards_writes(protected_relationships, cli
     from queue import Queue
     from types import SimpleNamespace
 
-    from django.db import connections
+    from django.db import connections, router
     from django_q.brokers import get_broker
     from django_q.monitor import monitor
     from django_q.signing import SignedPackage
     from django_q.worker import worker
-    from sample.models import Author, Book
+    from sample.models import Author, Book, Genre
     from sample.views import BookCRUDView
     from sample.async_manager import SampleAsyncManager
     from task_coordinator.models import AttemptGate, Execution, Resource
@@ -544,9 +679,16 @@ def test_bulk_foreign_key_preparation_guards_writes(protected_relationships, cli
         Book(author=old, title=f"Book {i}", isbn=f"{i:013}", pages=100, published_date=date(2020, 1, 1))
         for i in range(2)
     ])
+    fields = {"fields_to_update": ["author"], "author": new.pk}
+    if mixed:
+        original_genre = Genre.objects.create(name="Original")
+        target_genre = Genre.objects.create(name="Replacement")
+        for book in books:
+            book.genres.add(original_genre)
+        fields.update(fields_to_update=["author", "genres"], genres_action="replace", genres=[target_genre.pk])
     client.post(reverse("sample:bigbook-bulk-edit"), {
         "bulk_submit": "1", "selected_ids[]": [book.pk for book in books],
-        "fields_to_update": ["author"], "author": new.pk,
+        **fields,
     }, HTTP_HX_REQUEST="true")
     execution = Execution.objects.get()
     broker = get_broker()
@@ -566,6 +708,7 @@ def test_bulk_foreign_key_preparation_guards_writes(protected_relationships, cli
             connections.close_all()
 
     rows, save = RelationshipGuard.rows, Book.save
+    completed_first_write = []
 
     def before_row_lock(guard, queryset):
         """Intervene after FK discovery and before the locked reread."""
@@ -584,6 +727,20 @@ def test_bulk_foreign_key_preparation_guards_writes(protected_relationships, cli
         monkeypatch.setattr(RelationshipGuard, "rows", before_row_lock)
     if scenario == "stop_writing":
         monkeypatch.setattr(Book, "save", after_save)
+    elif scenario == "alias":
+        route = router.db_for_write
+        monkeypatch.setattr(router, "db_for_write", lambda model, **hints:
+                            "wrong" if isinstance(hints.get("instance"), Book) else route(model, **hints))
+    elif scenario == "rollback":
+        def fail_second_save(book, *args, **kwargs):
+            """Fail after the first row and its through updates."""
+            if book.pk == books[1].pk:
+                if mixed:
+                    completed_first_write.extend(books[0].genres.values_list("pk", flat=True))
+                raise RuntimeError("Second relationship save failed")
+            return save(book, *args, **kwargs)
+
+        monkeypatch.setattr(Book, "save", fail_second_save)
 
     def deliver():
         """Deliver the queued edit through q2 and persist its result."""
@@ -616,6 +773,13 @@ def test_bulk_foreign_key_preparation_guards_writes(protected_relationships, cli
     assert AttemptGate.objects.get(pk=execution.current_attempt).committed_at is None, "Failed FK edits must not commit"
     assert not Resource.objects.filter(execution_id=execution.pk).exists(), "The worker must release its resources"
 
+    if mixed and scenario == "rollback":
+        assert completed_first_write == [target_genre.pk], "First through update must precede failure"
+    if mixed:
+        assert all(
+            list(book.genres.values_list("pk", flat=True)) == [original_genre.pk] for book in books
+        ), "Failed mixed edits must preserve the original through links"
+
 
 @pytest.mark.django_db(transaction=True)
 def test_fk_batch_protects_old_parent_when_clearing_nullable_field(protected_relationships):
@@ -636,3 +800,103 @@ def test_fk_batch_protects_old_parent_when_clearing_nullable_field(protected_rel
         Profile.objects.filter(pk=profile.pk).update(favorite_genre=None)
     profile.refresh_from_db()
     assert profile.favorite_genre_id is None, "The cleared value must persist"
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("scenario", ["union", "stop-between-chunks", "later-target-conflict"])
+def test_mixed_batch_combines_targets_after_chunked_discovery(protected_relationships, scenario):
+    """Collect both relationship shapes once and observe Stop between source chunks."""
+    from datetime import date
+
+    from sample.async_manager import SampleAsyncManager
+    from sample.models import Author, Book, Genre
+    from task_coordinator.database_execution import StopRequested
+    from task_coordinator.database_resources import ResourceContention
+    from task_coordinator.relationships import RelationshipGuard
+
+    old, new = Author.objects.bulk_create([Author(name=name) for name in ("Old", "New")])
+    existing, proposed = Genre.objects.bulk_create([Genre(name=name) for name in ("Existing", "Proposed")])
+    books = Book.objects.bulk_create([
+        Book(author=old, title=str(i), isbn=f"{i:013}", pages=100, published_date=date(2020, 1, 1))
+        for i in range(501)
+    ])
+    for book in (books[0], books[-1]):
+        book.genres.add(existing, proposed)
+    proposed_ids = [proposed.pk]
+    if scenario == "later-target-conflict":
+        proposed_ids.extend(genre.pk for genre in Genre.objects.bulk_create([Genre(name=f"Fanout {i}") for i in range(500)]))
+    protected = []
+    checks = 0
+
+    def checkpoint():
+        """Interrupt the second FK source chunk when requested."""
+        nonlocal checks
+        checks += 1
+        if scenario == "stop-between-chunks" and checks == 2:
+            raise StopRequested("between source chunks")
+
+    def protect(label, ids):
+        """Record the order and deduplicated target sets."""
+        protected.append((label, set(ids)))
+        if scenario == "later-target-conflict" and len(protected) == 3:
+            raise ResourceContention("later target chunk")
+
+    guard = RelationshipGuard(SampleAsyncManager(), protect=protect)
+    with transaction.atomic():
+        if scenario == "stop-between-chunks":
+            with pytest.raises(StopRequested, match="between source chunks"):
+                guard.protect_foreign_keys_batch(
+                    Book, books, {"author": new.pk}, many_to_many={"genres": proposed_ids},
+                    checkpoint=checkpoint,
+                )
+            assert not protected, "Stop during discovery must precede target protection"
+        elif scenario == "later-target-conflict":
+            with pytest.raises(ResourceContention, match="later target chunk"):
+                guard.protect_foreign_keys_batch(
+                    Book, books, {"author": new.pk}, many_to_many={"genres": proposed_ids},
+                    checkpoint=checkpoint,
+                )
+            assert [len(ids) for _, ids in protected] == [2, 500, 2], "The later chunk must abort the whole preparation"
+        else:
+            assert guard.protect_foreign_keys_batch(
+                Book, books, {"author": new.pk}, many_to_many={"genres": proposed_ids},
+                checkpoint=checkpoint,
+            ), "Supported FK and M2M changes must use the combined path"
+            assert protected == [
+                ("sample.author", {old.pk, new.pk}),
+                ("sample.genre", {existing.pk, proposed.pk}),
+            ], "The union must include old, existing and proposed targets in model order"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("held_key", "keys", "expected_queries"),
+    [
+        ("a", "abcdef", 1),
+        ("c", "abcdef", 2),
+        ("f", "abcdef", 3),
+        (None, "abcdef", 3),
+        (None, "", 0),
+    ],
+    ids=["first", "middle", "last", "unheld", "empty"],
+)
+def test_bulk_launch_preflight_respects_resource_bind_budget(monkeypatch, held_key, keys, expected_queries):
+    """Bound the launch query, including the EXISTS projection, and short-circuit."""
+    from powercrud.mixins.async_mixin import _has_held_bulk_resources
+    from task_coordinator import database_resources
+    from task_coordinator.models import Resource
+
+    monkeypatch.setattr(database_resources, "RESOURCE_STATEMENT_BINDS", 3)
+    Resource.objects.bulk_create([
+        Resource(pk=key, execution_id="held" if key == held_key else None) for key in keys
+    ])
+    binds = []
+
+    def record(execute, sql, params, many, context):
+        """Capture the actual parameter count before execution."""
+        binds.append(len(params))
+        return execute(sql, params, many, context)
+
+    with connection.execute_wrapper(record):
+        assert _has_held_bulk_resources("default", reversed(keys)) is (held_key is not None), "Any held key must block launch"
+    assert binds == [3] * expected_queries, "Only chunks up to the first hit should be queried within budget"

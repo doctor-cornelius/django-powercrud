@@ -93,11 +93,15 @@ class RelationshipGuard:
                 values = values.using(self.alias)
             self.lock(target.remote_field.model, old | {getattr(value, "pk", value) for value in values})
 
-    def protect_foreign_keys_batch(self, model, instances, changes, *, checkpoint):
+    def protect_foreign_keys_batch(self, model, instances, changes, *, checkpoint, many_to_many=None):
         """Protect declared FK changes after the caller has locked all source resources."""
         fields = [model._meta.get_field(name) for name in changes]
         if any(field not in self.fields or field.model is not model for field in fields):
             return False
+        relations = self._many_to_many_batch_relations(model, many_to_many or {})
+        if relations is None:
+            return False
+        self._check_through_batch_routes(relations, instances)
         for instance in instances:
             self.check_route(model, instance=instance)
 
@@ -120,6 +124,8 @@ class RelationshipGuard:
                 for field, value in zip(fields, values):
                     targets[field.remote_field.model].add(value)
 
+        if relations:
+            self._collect_many_to_many_targets(relations, many_to_many, source_ids, targets, checkpoint)
         self._protect_target_batches(targets, checkpoint)
 
         for ids in batches:
@@ -133,26 +139,44 @@ class RelationshipGuard:
 
     def protect_many_to_many_batch(self, model, instances, changes, *, checkpoint):
         """Protect shared forward M2M changes after the caller has locked all source rows."""
+        relations = self._many_to_many_batch_relations(model, changes)
+        if relations is None:
+            return False
+        for instance in instances:
+            self.check_route(model, instance=instance)
+        self._check_through_batch_routes(relations, instances)
+        source_ids = sorted({instance.pk for instance in instances})
+        targets = defaultdict(set)
+        self._collect_many_to_many_targets(relations, changes, source_ids, targets, checkpoint)
+        self._protect_target_batches(targets, checkpoint)
+        return True
+
+    def _many_to_many_batch_relations(self, model, changes):
+        """Resolve supported forward through relations before protection."""
         fields = [model._meta.get_field(name) for name in changes]
         if any(not isinstance(field, models.ManyToManyField) or field.model is not model for field in fields):
-            return False
+            return None
         relations = []
         for field in fields:
             through = field.remote_field.through
             source = through._meta.get_field(field.m2m_field_name())
             target = through._meta.get_field(field.m2m_reverse_field_name())
             if not source.target_field.primary_key or not target.target_field.primary_key:
-                return False
+                return None
             relations.append((field, through, source, target))
 
-        for instance in instances:
-            self.check_route(model, instance=instance)
-        source_ids = sorted({instance.pk for instance in instances})
-        targets = defaultdict(set)
-        batch_size = 500
-        for field, through, source, target in relations:
+        return relations
+
+    def _check_through_batch_routes(self, relations, instances):
+        """Check every instance route before locking relationship targets."""
+        for _, through, _, _ in relations:
             for instance in instances:
                 self.check_route(through, instance=instance)
+
+    def _collect_many_to_many_targets(self, relations, changes, source_ids, targets, checkpoint):
+        """Collect existing through links and proposed targets into the shared set."""
+        batch_size = 500
+        for field, through, source, target in relations:
             if source not in self.fields and target not in self.fields:
                 continue
 
@@ -166,9 +190,6 @@ class RelationshipGuard:
                 targets[target_model].update(through._base_manager.using(self.alias).filter(
                     **{f"{source.attname}__in": source_ids[offset:offset + batch_size]},
                 ).values_list(target.attname, flat=True))
-
-        self._protect_target_batches(targets, checkpoint)
-        return True
 
     def _protect_target_batches(self, targets, checkpoint):
         """Lock each distinct target in a bounded, deterministic order."""

@@ -430,13 +430,21 @@ class OperationMixin:
 
         error_occurred = False
         error_message = None
+        locked_source_ids = ()
+
+        def select_write_ids():
+            """Retain the exact source IDs passed to the initial guarded lock."""
+            nonlocal locked_source_ids
+            locked_source_ids = self._get_bulk_update_selected_ids(queryset)
+            return locked_source_ids
 
         try:
             write_transaction = (
-                bulk_write_transaction(queryset.model, lambda: self._get_bulk_update_selected_ids(queryset), using=alias)
+                bulk_write_transaction(queryset.model, select_write_ids, using=alias)
                 if protected else transaction.atomic(using=alias)
             )
             with write_transaction:
+                reusable_source_ids = set(locked_source_ids) if task and task.database_write is not None else set()
                 guard = None
                 if manager is not None:
                     from task_coordinator.relationships import RelationshipGuard
@@ -501,12 +509,14 @@ class OperationMixin:
                             queryset.model, [update["object"] for update in updates_to_apply], many_to_many,
                             checkpoint=check_write_checkpoint,
                         )
-                    elif foreign_keys and not many_to_many:
+                    elif foreign_keys:
                         batch_protected = guard.protect_foreign_keys_batch(
                             queryset.model, [update["object"] for update in updates_to_apply], foreign_keys,
                             checkpoint=check_write_checkpoint,
+                            many_to_many=many_to_many,
                         )
                 if guard is not None and not batch_protected:
+                    reused_scalar_rows = 0
                     for update in updates_to_apply:
                         obj = update["object"]
                         foreign_keys = {}
@@ -517,7 +527,16 @@ class OperationMixin:
                             elif change["info"].get("is_relation"):
                                 value = change["value"]
                                 foreign_keys[field] = None if value in (None, "", "null") else value
-                        guard.protect_changes(obj, foreign_keys=foreign_keys, many_to_many=many_to_many)
+                        if not foreign_keys and not many_to_many and obj.pk in reusable_source_ids:
+                            from task_coordinator.database_execution import check_attempt
+
+                            guard.check_route(type(obj), instance=obj)
+                            reservation = task.lease.reservations
+                            if reused_scalar_rows % 500 == 0:
+                                check_attempt(reservation.alias, reservation.execution_id, task.lease.attempt)
+                            reused_scalar_rows += 1
+                        else:
+                            guard.protect_changes(obj, foreign_keys=foreign_keys, many_to_many=many_to_many)
 
                 for update in updates_to_apply:
                     check_write_checkpoint()

@@ -11,6 +11,9 @@ from django.db import DatabaseError, connections, transaction
 from .models import CoordinationLock, Resource
 
 
+RESOURCE_STATEMENT_BINDS = 500
+
+
 class ResourceContention(Exception):
     """The requested resources could not be safely acquired."""
 
@@ -22,18 +25,38 @@ def resource_key(namespace, model_label, pk):
     return sha256(encoded.encode()).hexdigest()
 
 
+def resource_key_batches(keys, *, fixed_binds=0):
+    """Yield resource keys in lock order within the statement bind budget."""
+    ordered = sorted(set(keys))
+    size = RESOURCE_STATEMENT_BINDS - fixed_binds
+    for offset in range(0, len(ordered), size):
+        yield ordered[offset:offset + size]
+
+
+def _existing_resource_keys(resources, keys):
+    """Read existing stable keys without using an unbounded IN list."""
+    return {
+        key
+        for batch in resource_key_batches(keys)
+        for key in resources.filter(pk__in=batch).values_list("pk", flat=True)
+    }
+
+
 def initialize_resources(alias, keys):
     """Create stable unowned rows in an independent outer transaction."""
     resources = Resource.objects.using(alias)
     keys = set(keys)
-    existing = set(resources.filter(pk__in=keys).values_list("pk", flat=True))
+    existing = _existing_resource_keys(resources, keys)
     if keys == existing:
         return
     try:
         with transaction.atomic(using=alias, durable=True):
             CoordinationLock.objects.using(alias).select_for_update(nowait=True).get(pk=1)
-            existing = set(resources.filter(pk__in=keys).values_list("pk", flat=True))
-            resources.bulk_create([Resource(key=key) for key in sorted(keys - existing)])
+            existing = _existing_resource_keys(resources, keys)
+            resources.bulk_create(
+                [Resource(key=key) for key in sorted(keys - existing)],
+                batch_size=RESOURCE_STATEMENT_BINDS // len(Resource._meta.concrete_fields),
+            )
     except DatabaseError as exc:
         raise ResourceContention("Could not initialize the requested resources.") from exc
 
@@ -44,7 +67,7 @@ def initialize_for_write(alias, keys, *, timeout=2):
     if not transaction.get_connection(alias).in_atomic_block:
         initialize_resources(alias, keys)
         return
-    existing = set(Resource.objects.using(alias).filter(pk__in=keys).values_list("pk", flat=True))
+    existing = _existing_resource_keys(Resource.objects.using(alias), keys)
     missing = keys - existing
     if not missing:
         return
@@ -77,12 +100,14 @@ def lock_resources(alias, keys):
         raise RuntimeError("Resource locks require an application transaction.")
     try:
         with transaction.atomic(using=alias):
-            rows = list(
-                Resource.objects.using(alias)
-                .filter(pk__in=keys)
-                .order_by("pk")
-                .select_for_update(nowait=True)
-            )
+            rows = []
+            for batch in resource_key_batches(keys):
+                rows.extend(
+                    Resource.objects.using(alias)
+                    .filter(pk__in=batch)
+                    .order_by("pk")
+                    .select_for_update(nowait=True)
+                )
     except DatabaseError as exc:
         raise ResourceContention("Could not lock the requested resources.") from exc
     if len(rows) != len(keys):
@@ -96,9 +121,8 @@ def reserve_resources(alias, keys, execution_id):
     if any(row.execution_id is not None for row in rows):
         raise ResourceContention("One or more resources are already reserved.")
     generation = uuid4()
-    Resource.objects.using(alias).filter(pk__in=[row.pk for row in rows]).update(
-        execution_id=execution_id, generation=generation,
-    )
+    for batch in resource_key_batches((row.pk for row in rows), fixed_binds=2):
+        Resource.objects.using(alias).filter(pk__in=batch).update(execution_id=execution_id, generation=generation)
     return generation
 
 
@@ -107,9 +131,8 @@ def release_resources(alias, keys, execution_id, generation):
     rows = lock_resources(alias, keys)
     if any(row.execution_id != execution_id or row.generation != generation for row in rows):
         raise ResourceContention("Resource ownership has changed.")
-    Resource.objects.using(alias).filter(pk__in=[row.pk for row in rows]).update(
-        execution_id=None, generation=None,
-    )
+    for batch in resource_key_batches((row.pk for row in rows), fixed_binds=2):
+        Resource.objects.using(alias).filter(pk__in=batch).update(execution_id=None, generation=None)
 
 
 @contextmanager
