@@ -1,8 +1,10 @@
 # G5.2 — Cache fault isolation
 
-Implementation base `e4ef9c94`. Product candidate `8363b1aa`. G5.1 is complete. G5.2 awaits review. G5.3 owns deletion of the legacy store and WriteGuard.
+Implementation base `e4ef9c94`. Product candidate `8363b1aa`. G5.1 is complete. The reviewer accepted G5.2 without blockers for `e4ef9c94..cbcdec1a`. G5.3 owns deletion of the legacy store and WriteGuard.
 
 ## Regression and fix
+
+The reviewer reproduced the failing regression at `0564dd32` and its pass at `644018ed`. Their PostgreSQL sandbox had no Redis and reported the same eight Redis-dependent failures at both ends of the range, with coordinator passes increasing from 248 to 253. Their focused PowerCRUD selection reported 118 passes and two skips at the tip, up from 115 passes. They did not run benchmarks or the Bootstrap and minimal-settings selections. The proposal to move optional cache deletion after commit remains a separate decision for Michael.
 
 - `0564dd32` reproduced the completion defect on PostgreSQL. The test failed because the cache exception prevented required cleanup and recovery returned no cleaned execution. `644018ed` scoped a logged exception handler and savepoint to optional cache deletion. The same test passed after the fix.
 - The follow-up test in `03e79a44` reproduced a separate transaction failure. A missing Django DatabaseCache table caused subsequent SQL in the enclosing transaction to fail with PostgreSQL's aborted-transaction error. `8363b1aa` isolated progress reads, writes and invalidation on a transactional DatabaseCache route. The focused test passed. Ordinary Redis and file-backed progress do not take this progress-operation savepoint.

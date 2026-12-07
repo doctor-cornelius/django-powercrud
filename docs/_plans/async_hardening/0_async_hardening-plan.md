@@ -84,7 +84,7 @@ Detailed work: [Phase C plan](phase_C/phase_C_plan.md) and [notes](phase_C/phase
 4. ✅ G4 measured resource and query costs and completed the approved tuning. [Results and review closeout](phase_G/phase_G_g4_results.md#reviewer-acceptance-and-bind-diagnostics)
 5. 🔳 Verify removal of the cache-backed coordination store against the [F6 inventory and baseline](phase_F/phase_F_notes.md#phase-g-acceptance).
     1. 🔳 Resolve every inventory item through deletion or retention with a written justification approved by the user.
-    2. 🔳 Publish the measured comparison against the F6 baseline and demonstrate zero cache-dependent correctness paths, including authorisation.
+    2. ✅ Publish the measured comparison against the F6 baseline and demonstrate zero cache-dependent correctness paths, including authorisation.
     3. 🔳 Verify capability-based database validation and the coordinator startup check before deleting the cache-backed fallback. Any exception to fallback removal requires explicit user approval and a stated reason.
 
 ## Phase H — Validate, rehearse and release
