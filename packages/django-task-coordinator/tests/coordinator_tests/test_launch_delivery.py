@@ -16,7 +16,6 @@ from unittest.mock import patch
 from django.conf import settings
 from django.db import connection
 from django.test import TransactionTestCase, override_settings
-from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from coordinator_tests.managers import CoordinatorAsyncManager, CoordinatorTrackingManager, ReceiptRecordingManager
@@ -90,6 +89,8 @@ class TestLaunchDelivery(TransactionTestCase):
     @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
     def test_retirement_orders_real_broker_receipts_and_late_worker_copies(self):
         """Exercise expiry and compaction around real ORM and Redis delivery."""
+        from concurrent.futures import ThreadPoolExecutor
+        from django.db import connections, transaction
         from django_q.brokers import get_broker
         from django_q.brokers.redis_broker import Redis
         from django_q.conf import Conf
@@ -150,7 +151,8 @@ class TestLaunchDelivery(TransactionTestCase):
             Execution.objects.filter(pk=row.pk).update(queue_deadline=past, envelope_deadline=past)
             manager.cleanup_completed_tasks()
             Execution.objects.filter(pk=row.pk).update(closed_at=past)
-            manager.cache.set(f"{manager.progress_prefix}{key}", "stale progress")
+            progress_key = f"{manager.progress_prefix}{key}"
+            manager.cache.set(progress_key, (row.pk, "updating: 1/2"), timeout=None)
             from django.db import DatabaseError
             from task_coordinator import retirement
 
@@ -174,7 +176,7 @@ class TestLaunchDelivery(TransactionTestCase):
                 OrmQ.objects.filter(pk=receipt).exists(), "Only the verified receipt must be removed",
             ))
             with (
-                patch.object(type(manager.cache), "delete", side_effect=OSError("cache unavailable")),
+                patch.object(type(manager.cache), "delete", side_effect=OSError("cache unavailable")) as failed_hook_delete,
                 patch.object(ReceiptRecordingManager, "cleanup_dashboard_data", side_effect=RuntimeError("hook failed")),
             ):
                 summary = manager.cleanup_completed_tasks()
@@ -182,20 +184,36 @@ class TestLaunchDelivery(TransactionTestCase):
             row.refresh_from_db()
             self.assertEqual(row.state, "closed")
             self.assertTrue(row.identity)
-            with (
-                patch.object(type(manager.cache), "delete", side_effect=OSError("cache unavailable")),
-                CaptureQueriesContext(connection) as retirement_queries,
-            ):
-                summary = manager.cleanup_completed_tasks()
+            def probe():
+                """Read the committed marker while the delete is still waiting."""
+                try:
+                    with transaction.atomic():
+                        retired = Execution.objects.select_for_update(nowait=True).get(pk=row.pk)
+                        return retired.state, retired.identity
+                finally:
+                    connections.close_all()
+
+            probes = []
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                def delete(*args):
+                    """Leave stale progress as if the post-commit delete failed."""
+                    waiting = pool.submit(probe)
+                    probes.append(waiting)
+                    waiting.exception(timeout=2)
+                    raise TimeoutError("bounded cache wait")
+
+                with patch.object(type(manager.cache), "delete", side_effect=delete):
+                    summary = manager.cleanup_completed_tasks()
+                self.assertEqual(len(probes), 1)
+                self.assertEqual(probes[0].result(timeout=2), ("retired", {}))
             self.assertEqual(summary["cleaned"][key]["reason"], "retired")
-            self.assertEqual(
-                sum(entry["sql"].startswith("ROLLBACK TO SAVEPOINT") for entry in retirement_queries), 1,
-                "Retirement must isolate the cache fault in one savepoint",
-            )
+            failed_hook_delete.assert_not_called()
             row.refresh_from_db()
             self.assertEqual(row.state, "retired")
             self.assertEqual(row.identity, {})
             self.assertTrue(manager.get_task_observation(key)["terminal"])
+            self.assertIsNotNone(manager.cache.get(progress_key))
+            self.assertIsNone(manager.get_task_observation(key)["progress"])
             with self.assertRaises(SubmissionRejected):
                 manager.launch("coordinator_tests.workers.tracked_progress_worker", directory,
                                task_key=key, execution_options={"sync": False})
