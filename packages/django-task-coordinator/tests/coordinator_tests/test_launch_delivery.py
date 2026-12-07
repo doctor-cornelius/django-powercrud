@@ -184,6 +184,27 @@ class TestLaunchDelivery(TransactionTestCase):
             row.refresh_from_db()
             self.assertEqual(row.state, "closed")
             self.assertTrue(row.identity)
+            schedule_delete = type(manager._q2_adapter).delete_database_progress_on_commit
+
+            def roll_back_retirement(adapter, cleanup_manager, task_key):
+                """Force rollback after registering the commit callback."""
+                schedule_delete(adapter, cleanup_manager, task_key)
+                raise RuntimeError("retirement transaction rolled back")
+
+            with (
+                patch.object(type(manager.cache), "delete") as rolled_back_delete,
+                patch.object(ReceiptRecordingManager, "cleanup_dashboard_data") as rolled_back_cleanup,
+                patch.object(type(manager._q2_adapter), "delete_database_progress_on_commit",
+                             autospec=True, side_effect=roll_back_retirement),
+            ):
+                summary = manager.cleanup_completed_tasks()
+            rolled_back_delete.assert_not_called()
+            rolled_back_cleanup.assert_called_once_with(key)
+            self.assertIn(key, summary["failed"])
+            row.refresh_from_db()
+            self.assertEqual(row.state, "closed")
+            self.assertTrue(row.identity)
+
             def probe():
                 """Read the committed marker while the delete is still waiting."""
                 try:

@@ -349,6 +349,22 @@ class DatabaseExecutionTests(TransactionTestCase):
         self._assert_cache_fault_cleanup(OSError("cache unreachable"), hook_failure=True)
 
     @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_recovery_rollback_does_not_delete_progress(self):
+        """A failure writing the cleanup flag leaves progress and recovery intact."""
+        from task_coordinator import database_execution
+
+        update = database_execution.update_outcome_obligation
+
+        def reject_cleanup_flag(alias, execution, attempt, key, *args, **kwargs):
+            """Fail the durable update after the required cleanup hook succeeds."""
+            if key == "external_cleanup_pending":
+                raise RuntimeError("cleanup flag write failed")
+            return update(alias, execution, attempt, key, *args, **kwargs)
+
+        with patch.object(database_execution, "update_outcome_obligation", side_effect=reject_cleanup_flag):
+            self._assert_cache_fault_cleanup(OSError("cache unreachable"), rollback=True)
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
     def test_database_progress_cache_sql_fault_does_not_abort_write(self):
         """Optional progress reads and writes cannot abort the surrounding transaction."""
         from django.core.cache.backends.db import DatabaseCache
@@ -365,7 +381,7 @@ class DatabaseExecutionTests(TransactionTestCase):
                 cache_call.assert_called_once()
                 self.assertTrue(CoordinationLock.objects.filter(pk=1).exists(), "The real cache SQL error must leave the write transaction usable")
 
-    def _assert_cache_fault_cleanup(self, fault, *, hook_failure=False):
+    def _assert_cache_fault_cleanup(self, fault, *, hook_failure=False, rollback=False):
         """Exercise the real recovery path with one injected cache fault."""
         config = CoordinatorConfig(enabled=True, key_namespace="tests", database_alias="default")
         manager = CoordinatorAsyncManager(coordination_config=config)
@@ -385,6 +401,9 @@ class DatabaseExecutionTests(TransactionTestCase):
         Execution.objects.filter(pk=execution.pk).update(
             evidence={**execution.evidence, "callback_claimed": True},
         )
+        progress_key = f"{manager.progress_prefix}{identity.task_key}"
+        stale = (execution.pk, "updating: 1/2")
+        manager.cache.set(progress_key, stale, timeout=None)
         with (
             patch.object(type(manager.cache), "delete", side_effect=fault) as delete,
             patch.object(
@@ -394,18 +413,22 @@ class DatabaseExecutionTests(TransactionTestCase):
             patch.object(CoordinatorAsyncManager, "complete", autospec=True) as callback,
         ):
             result = manager.cleanup_completed_tasks()
-        if hook_failure:
+        if hook_failure or rollback:
             delete.assert_not_called()
-            self.assertIn(identity.task_key, result["failed"], "Required hook failures must remain visible")
+            self.assertIn(identity.task_key, result["failed"], "Cleanup failures must remain visible")
         else:
             delete.assert_called_once_with(f"{manager.progress_prefix}{identity.task_key}")
             self.assertIn(identity.task_key, result["cleaned"], "Cache failure must not stop required cleanup")
         cleanup.assert_called_once_with(ANY, identity.task_key)
         callback.assert_not_called()
         execution.refresh_from_db()
-        self.assertIs(execution.evidence["external_cleanup_pending"], hook_failure)
+        self.assertIs(execution.evidence["external_cleanup_pending"], hook_failure or rollback)
         self.assertEqual(execution.evidence["outcome"], outcome)
         self.assertIs(execution.evidence["callback_claimed"], True)
+        self.assertEqual(manager.cache.get(progress_key), stale)
+        observation = manager.get_task_observation(identity.task_key)
+        self.assertTrue(observation["terminal"])
+        self.assertIsNone(observation["progress"])
 
     @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
     def test_guarded_lock_timeout_keeps_connection_and_allows_retry(self):
