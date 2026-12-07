@@ -1744,6 +1744,20 @@ class TaskCoordinator:
         except Exception as e:
             log.warning(f"Failed to remove progress key for {task_name}: {e}")
 
+    def _progress_cache_call(self, method, *args):
+        """Isolate optional DatabaseCache SQL inside a caller's transaction."""
+        from django.core.cache.backends.db import DatabaseCache
+        from django.db import connections, router, transaction
+
+        operation = getattr(self.cache, method)
+        if self._coordination_config.database_alias is not None and isinstance(self.cache, DatabaseCache):
+            route = router.db_for_read if method == "get" else router.db_for_write
+            alias = route(self.cache.cache_model_class)
+            if connections[alias].in_atomic_block:
+                with transaction.atomic(using=alias):
+                    return operation(*args)
+        return operation(*args)
+
     def update_progress(self, task_name: str, progress_data: str) -> None:
         """Update task progress information.
 
@@ -1784,12 +1798,12 @@ class TaskCoordinator:
                 payload = (identity.execution.id, progress_data)
             else:
                 payload = progress_data
-            self.cache.set(progress_key, payload, self.progress_ttl)
+            self._progress_cache_call("set", progress_key, payload, self.progress_ttl)
             if lease is not None:
                 try:
                     lease.check()
                 except Exception:
-                    self.cache.delete(progress_key)
+                    self._progress_cache_call("delete", progress_key)
                     return
             reservation = reservations.read(task_name) if reservations is not None else None
             retired = config.database_alias is None and self.cache.get(retired_key(config, task_name)) is not None
@@ -1825,7 +1839,7 @@ class TaskCoordinator:
             config = self.get_coordination_config()
             if config.database_alias is None and self.cache.get(retired_key(config, task_name)) is not None:
                 return None
-            result = self.cache.get(progress_key, None)
+            result = self._progress_cache_call("get", progress_key, None)
             if isinstance(result, tuple):
                 stored_execution, payload = result
                 return payload if execution_id in (None, stored_execution) else None
