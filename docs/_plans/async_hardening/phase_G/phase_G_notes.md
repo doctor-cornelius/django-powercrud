@@ -407,6 +407,16 @@ Reviewer base revision `ad5d9eae`. The canary and inventory are recorded in the 
 
 3. **G5.3 — Verify prerequisites, then delete.** Delete the unreleased WriteGuard app, model and migration outright under Michael’s approved disposition. Verify startup and explicit-use capability checks before removing the fallback. After deletion, audit the final tree and run the full coordinator and PowerCRUD server suites serially through `./runproj exec` and `runtests`. Record pass, skip and failure counts and reasons separately from the reviewer's sandbox results. Phase H owns the actual drain, rehearsal and downstream cutover.
 
+#### G5.3 commit sequence and release gate
+
+Michael approved the sequence in principle. Start only after the post-commit cache deletion change has been reviewed and Michael separately releases G5.3. Keep each commit green and run the relevant test selections before pushing it. Remove each legacy test with its mechanism. Reserve the fixture-only commit for orphaned fixtures.
+
+1. Verify database-only startup, including explicit failure when coordination is enabled without an alias and continued synchronous-only operation. Remove legacy settings and checks, preserving settings still consumed by the database path.
+2. Remove the cache coordination store, conditional cache operations and their runtime callers. Preserve optional progress and result retrieval.
+3. Remove legacy readers and helpers, including the cached retirement check in `create_progress_key`. Remove the unused database-path `all_resources` argument without changing ownership checks. Reword the custom-backend refusal as specified below.
+4. Before changing WriteGuard, list every `AsyncMixin` branch conditioned on `get_guarded_handover_alias` or `TASK_COORDINATOR_GUARDED_HANDOVER`. For each, compare before and after database-mode behavior with the setting present and absent. Include conflict-check enablement, the fail-closed return from `_check_for_conflicts`, and the form, delete and submission branches. Stop for Michael on any behavior change. Delete the unreleased app, model and migration with their remaining references.
+5. Remove orphaned test fixtures. After the last deletion, run the full coordinator and PowerCRUD suites serially. Investigate every failure as a possible hidden dependency before changing a test. Rerun the G5.1 searches and explain every surviving hit, run the final database-only 990-row matrix once, and publish the F6 comparison for Michael's review.
+
 #### G5.3 user-facing refusal wording
 
 Split the custom persistence rejection in `AsyncManager.validate_guarded_callable` from the unsupported-worker rejection. Use “A custom persistence backend cannot be used for background bulk updates.” Keep enforcement at launch and worker admission.

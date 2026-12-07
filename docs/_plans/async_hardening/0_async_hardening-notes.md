@@ -211,6 +211,7 @@ release design.
 | F4 delegation in `reference/async.md` | Recheck task ownership, per-action grants, legacy tasks and host route responsibilities. |
 | F5 Request stop in `reference/async.md` | Recheck the supported write boundary, permissions and reported outcomes against the released modal and endpoint. |
 | Cache design in `reference/async.md` | Describe the verified database-backed lifecycle and the cache's role in progress display. |
+| Cache client timeout | Recommend a finite socket timeout for the cache client. Post-commit cache cleanup releases database row locks first, but a stalled client still delays the calling worker, monitor or recovery thread. |
 | F3 cache-capacity guidance | Remove coordination-capacity guidance and retired settings. Retain accurate progress-cache guidance. |
 | Managed submission under ordinary-write contention | Document that when an ordinary writer holds a protected resource first, the managed submission is refused immediately under NOWAIT. |
 | Receipt recovery procedure | Rewrite it against verified delivery identity retention and q2 recovery evidence. |

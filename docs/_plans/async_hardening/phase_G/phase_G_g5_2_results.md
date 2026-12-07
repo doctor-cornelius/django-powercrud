@@ -24,6 +24,16 @@ The bounded timeout test held the injected cache call while a separate PostgreSQ
 
 Legacy correctness cache families remain in source until G5.3. They do not supply authority to the normal database-backed paths audited here. The G5.1 progress-helper finding remains in the removal inventory; a direct call to that legacy-oriented helper can still consult the cached retirement marker for display setup.
 
+## Approved follow-up — delete optional progress after commit
+
+Michael approved moving only the optional progress delete out of the locked cleanup transaction. Completion schedules it after writing the settled cleanup flag. Retirement schedules it after writing the compact marker. Both use `transaction.on_commit` on the coordinator database alias. The callback logs its own cache errors. Required cleanup stays in the transaction, and a failed hook or rollback cannot trigger the delete.
+
+- The separate completion regression commit `0e529a1c` and retirement regression commit `7292d633` both failed before the fix with PostgreSQL NOWAIT lock refusal. After the product fix in `bc81556f`, a separate connection acquired the execution row while the injected cache delete waited. It saw the committed cleanup flag in completion and the committed retired marker in retirement. These are actual commits in transaction tests.
+- The tests verify that a failed required hook leaves cleanup unsettled, a failed completion flag write suppresses deletion, and callbacks registered in a rolled-back retirement transaction do not run. Deliberately retained progress entries with no expiry remain in cache after the injected failure. Database observation still reports the durable final state without returning that stale progress.
+- A hung cache still stalls the calling worker, monitor or recovery thread. The database row lock is already free. The Phase H documentation register now calls for a finite cache socket timeout. The earlier lock measurement above is historical evidence from before this follow-up.
+
+Focused serial verification on the follow-up passed 51 coordinator tests on PostgreSQL and 36 PowerCRUD tests with zero failures or skips. The coordinator selection was `test_database_execution.py` plus the real ORM and Redis retirement test in `test_launch_delivery.py`. The PowerCRUD selection was the Authors Stop fault cases, the deferred Books bulk POST cases, and `test_async_polling.py`. The full suites below are the reviewed G5.2 baseline. No benchmark was rerun.
+
 ## F6 comparison
 
 Baseline `bbf98cef`, available at `refs/heads/benchmarks/g4-f6-baseline`. Count physical Python lines in tracked coordinator package source including migrations and initializers, using the F6 rules. [Counting rules](../phase_F/phase_F_notes.md#reproducible-f6-baseline)
