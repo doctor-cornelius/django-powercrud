@@ -6,6 +6,8 @@ Implementation base `a4aaf7b1`. Reviewer product reference `ad5d9eae`. F6 baseli
 
 Coordinator source references below are relative to `packages/django-task-coordinator/src/task_coordinator/` unless identified as PowerCRUD. The search terms are also the audit and final removal search seeds.
 
+Search scope was `packages/django-task-coordinator`, `src` and `docs/mkdocs`. Each row was searched with fixed-string alternatives from its last column. Searches for `CoordinatorConfig.from_snapshot`, `construct_manager`, `task_coordinator_write_guard`, `task_coordinator.write_guard` and `MIGRATION_MODULES` checked reconstructed entry points and WriteGuard registration separately.
+
 | F6 mechanism | Proposed disposition and rare case | Replacement and evidence | Search terms |
 | --- | --- | --- | --- |
 | Pending acquisition journal and internal release | Remove cache journal; atomic reserve/release covers crash between resource updates; keep external cleanup separately | database_resources.py, database_execution.py; G2.1/G3.3 | Reservations.prepare, pending, cleanup_pending |
@@ -44,4 +46,35 @@ Coordinator source references below are relative to `packages/django-task-coordi
 
 ## Verification
 
-Canary results will be added after the focused baseline and instrumented runs.
+The commands below ran serially. The canary run used the same selections with `-p g5_canary_temp` appended to `PYTEST_ADDOPTS`.
+
+```bash
+./runproj exec 'export PYTHONPATH=".:$PYTHONPATH" PYTEST_ADDOPTS="--no-cov -q"
+TASK_COORDINATOR_TEST_POSTGRES=1 ./runtests --pytest --suite coordinator \
+    packages/django-task-coordinator/tests/coordinator_tests/test_database_execution.py \
+    packages/django-task-coordinator/tests/coordinator_tests/test_launch_delivery.py::TestLaunchDelivery::test_retirement_defers_until_orm_submitter_returns \
+    packages/django-task-coordinator/tests/coordinator_tests/test_launch_delivery.py::TestLaunchDelivery::test_retirement_orders_real_broker_receipts_and_late_worker_copies \
+    packages/django-task-coordinator/tests/coordinator_tests/test_launch_delivery.py::TestLaunchDelivery::test_admitted_worker_renews_past_signed_delivery_deadline \
+    packages/django-task-coordinator/tests/coordinator_tests/test_launch_delivery.py::TestLaunchDelivery::test_database_retry_requires_real_monitor
+./runtests --pytest --suite powercrud \
+    src/tests/test_c5_bulk_reservations.py::test_database_bulk_post_defers_real_delivery \
+    src/tests/test_c5_bulk_reservations.py::test_database_coordinator_runs_builtin_bulk_update \
+    src/tests/test_async_polling.py::TestProgressPolling::test_database_pending_access_requires_matching_principal_and_row \
+    src/tests/test_database_relationship_guards.py'
+```
+
+The temporary pytest fixture patched the shared `Reservations` and `ConditionalCache` constructors, the legacy backend validation path, the state key constructors and cache-only helpers, the PowerCRUD temporary grant key helper, and common Django cache operations for the identified legacy key families. It raised before entering the store and failed at teardown if application code caught a hit. Durable identity reads and normal progress cache access remained available. Instrumentation covered pytest's process only. Thread-local cache backend instances that were created later and separately spawned q2 workers were outside its direct cache interception. The broker cases still exercised real receipts, but a clean parent result supplies no additional canary evidence for the child process.
+
+| Selection | Baseline | Strict canary |
+| --- | --- | --- |
+| Coordinator | 48 passed | 47 passed, 1 failed, 1 teardown error on the same test |
+| PowerCRUD | 67 passed | 66 passed, 1 failed, 1 teardown error on the same test |
+
+There were no skips in these selections. A broader coordinator baseline covering both entire test modules passed 58 tests with no skips or failures.
+
+The positive control, `test_state_locks.py::TestConflictDetection::test_add_conflict_ids_success`, failed as expected at legacy backend validation, with one call failure and one teardown error. Each flagged database test passed its isolated canary rerun. For those reruns the temporary fixture seeded only the optional progress key in the coordinator case and used database mode for shared setup in the PowerCRUD case. Both test bodies otherwise ran with the same canary. No test changes were committed.
+
+- **Coordinator cleanup fixture exposed a legacy reader on the database manager.** `test_released_cleanup_resumes_after_callback_claim_and_expiry` calls `create_progress_key` to seed an optional display artifact. That helper reads the cached retirement marker even with a database alias. The canary interrupted the read, the helper caught its error, and the test failed because it had no display artifact to check. The production search found only the legacy `add_active_task` caller in these packages. Propose removing its cached retirement check with the legacy path, accounting for any public callers of `create_progress_key`; seed optional progress directly in the database recovery test. This hit supplies no evidence that durable ownership or cleanup relied on a cached retirement record. [Progress helper](../../../../packages/django-task-coordinator/src/task_coordinator/manager.py#L1711) · [Cleanup test](../../../../packages/django-task-coordinator/tests/coordinator_tests/test_database_execution.py#L220)
+- **PowerCRUD pending-access test has unrelated legacy setup.** `test_database_pending_access_requires_matching_principal_and_row` inherits setup that creates a cache-mode `AsyncManager` before the test body constructs its own database-mode manager. The canary blocked that cache backend validation. Propose moving the durable test to database-only setup when the legacy fixtures are removed. This hit does not implicate the pending access implementation. [Shared setup](../../../../src/tests/test_async_polling.py#L34) · [Pending-access case](../../../../src/tests/test_async_polling.py#L269)
+
+The bundled PowerCRUD dashboard manager inherits the no-op `cleanup_dashboard_data` and persists dashboard state through `ModelTrackingMixin.async_task_lifecycle`. That method calls `get_task_observation`. Its database observation path can read cached progress for an active execution, while terminal evidence comes from the database. The shared cleanup path still deletes cached progress before invoking either hook. G5.2 owns the failing reproduction and verification of both completion and retirement, including the effect of a timeout on held locks. [Tracking lifecycle](../../../../packages/django-task-coordinator/src/task_coordinator/tracking.py#L186) · [Database observation](../../../../packages/django-task-coordinator/src/task_coordinator/manager.py#L1053) · [Cleanup](../../../../packages/django-task-coordinator/src/task_coordinator/q2.py#L1534)
