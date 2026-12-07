@@ -1533,6 +1533,8 @@ class Q2Adapter:
 
     def cleanup_database_display(self, identity, status, timestamp, *, canonical_terminal, manager=None):
         """Run the idempotent external cleanup for a durable database closure."""
+        from django.db import transaction
+
         if manager is None:
             from .config import CoordinatorConfig
             from .reconstruction import construct_manager
@@ -1542,7 +1544,14 @@ class Q2Adapter:
                 executor=self, legacy=False,
                 prepare_config=lambda manager_cls, value: manager_cls.prepare_manager_config(value),
             )
-        manager.cache.delete(f"{manager.progress_prefix}{identity.task_key}")
+        alias = manager.get_coordination_config().database_alias
+        try:
+            # DatabaseCache can share the coordinator connection. Roll back a
+            # failed cache statement before continuing required cleanup.
+            with transaction.atomic(using=alias):
+                manager.cache.delete(f"{manager.progress_prefix}{identity.task_key}")
+        except Exception:
+            log.warning("Could not delete cached progress for database task %s", identity.task_key, exc_info=True)
         manager.cleanup_dashboard_data(identity.task_key)
         manager._emit_lifecycle(
             event="cleanup", task_name=identity.task_key, required=manager._requires_cleanup_lifecycle,
