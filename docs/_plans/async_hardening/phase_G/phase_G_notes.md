@@ -409,13 +409,25 @@ Reviewer base revision `ad5d9eae`. The canary and inventory are recorded in the 
 
 #### G5.3 commit sequence and release gate
 
-Michael approved the sequence in principle. Start only after the post-commit cache deletion change has been reviewed and Michael separately releases G5.3. Keep each commit green and run the relevant test selections before pushing it. Remove each legacy test with its mechanism. Reserve the fixture-only commit for orphaned fixtures.
+The reviewer accepted the post-commit cache deletion follow-up and the three-chunk sequence. G5.3 awaits Michael's release. Once Michael releases a chunk, plan and implement it in one pass. Run the relevant test selections before pushing each of the five commits and remove legacy tests with the mechanisms they cover. Investigate failures before changing any tests. Stop for Michael on a proposed exception to fallback removal or on a hidden dependency beyond intentional coverage of a retired path.
 
-1. Verify database-only startup, including explicit failure when coordination is enabled without an alias and continued synchronous-only operation. Remove legacy settings and checks, preserving settings still consumed by the database path.
-2. Remove the cache coordination store, conditional cache operations and their runtime callers. Preserve optional progress and result retrieval.
-3. Remove legacy readers and helpers, including the cached retirement check in `create_progress_key`. Remove the unused database-path `all_resources` argument without changing ownership checks. Reword the custom-backend refusal as specified below.
-4. Before changing WriteGuard, list every `AsyncMixin` branch conditioned on `get_guarded_handover_alias` or `TASK_COORDINATOR_GUARDED_HANDOVER`. For each, compare before and after database-mode behavior with the setting present and absent. Include conflict-check enablement, the fail-closed return from `_check_for_conflicts`, and the form, delete and submission branches. Stop for Michael on any behavior change. Delete the unreleased app, model and migration with their remaining references.
-5. Remove orphaned test fixtures. After the last deletion, run the full coordinator and PowerCRUD suites serially. Investigate every failure as a possible hidden dependency before changing a test. Rerun the G5.1 searches and explain every surviving hit, run the final database-only 990-row matrix once, and publish the F6 comparison for Michael's review.
+Use capability-based wording in edited docs and messages. Coordination uses the Django ORM and requires `select_for_update`, `NOWAIT` and explicit Read Committed isolation. SQLite is refused. SQL Server must work, with manual verification in Phase H. Oracle and MySQL/MariaDB are supported and remain unverified. Name PostgreSQL only when reporting evidence or test scope.
+
+##### G5.3.1 Database-only coordination
+
+1. Verify the startup system check and explicit-use capability validation before removing the fallback. Include an explicit test that enabling coordination without an alias fails, and verify synchronous-only PowerCRUD without a coordinator database. Remove obsolete settings and checks. Record every removed legacy setting and its consumers for the Phase H upgrade guide. Retain `CONFLICT_TTL` and every setting with a durable timing or delivery consumer unless Michael approves removal. [Settings inventory](phase_G_g5_1_inventory.md#removal-surfaces)
+2. Remove the cache coordination store, conditional cache operations and their runtime callers. Trace remaining cache uses against the G5.1 inventory, including optional progress display and q2 result retrieval. Send Michael that trace in a short inline update after commit 2 and continue unless a test failure or stop condition requires a pause.
+3. Remove legacy readers and helpers, including the cached retirement check in `create_progress_key`. Remove the unused database-path `all_resources` argument and preserve ownership checks. Apply the [custom-backend refusal wording](#g53-user-facing-refusal-wording) and review the remaining messages. Consider renaming `cleanup_database_display` in this cleanup and covering the retirement lock probe with an ORM-broker-only test. The chunk ends with three tested commits and the inventory trace.
+
+##### G5.3.2 WriteGuard
+
+Before edits, list every `AsyncMixin` branch conditioned on `get_guarded_handover_alias` or `TASK_COORDINATOR_GUARDED_HANDOVER`. Compare current and proposed database-mode behavior with the setting present and absent. Include conflict-check enablement, the fail-closed return from `_check_for_conflicts`, and the form, delete and submission branches. Stop for Michael before editing if any behavior changes. If the behavior matches, delete the unreleased app, model and migration with their remaining references, including the PowerCRUD adapter. Record the comparison and targeted test results for commit 4.
+
+##### G5.3.3 Fixtures and final verification
+
+Keep commit 5 limited to orphaned fixtures. After the last deletion, run the full coordinator and PowerCRUD server suites serially through `./runproj exec` and `runtests`. Record pass, skip and failure counts and reasons for implementation runs separately from the reviewer's sandbox evidence at `33176e4a` (254 passes and the same eight Redis-dependent failures). Rerun the exact G5.1 searches and explain every surviving hit. Run the database-only 990-row matrix once on the final G5 tree because G5.2 changed progress I/O. Publish the final comparison against F6 `bbf98cef` on `benchmarks/g4-f6-baseline` using the F6 counting rules and separate product and test counts. Michael reviews the measured source-size comparison.
+
+Verify the remote tip and give Michael one copy-ready brief with the branch and commit range at the top, followed by the result in plain English, the checks run and any checks left unrun. The external reviewer checks that the final diff and evidence match the recorded dispositions. [F6 counting rules](../phase_F/phase_F_notes.md#reproducible-f6-baseline) · [G4 matrix](phase_G_g4_results.md#final-990-row-follow-up)
 
 #### G5.3 user-facing refusal wording
 
@@ -423,7 +435,7 @@ Split the custom persistence rejection in `AsyncManager.validate_guarded_callabl
 
 | Location | Other wording to review in G5.3 |
 | --- | --- |
-| PowerCRUD `async_manager.py` | Configured write alias required; legacy guarded handover requires a PostgreSQL write alias. |
+| PowerCRUD `async_manager.py` | Review the configured write alias message and remove the obsolete legacy guarded handover message. |
 | Coordinator `manager.py` | Guarded handover requires a supported managed bulk writer. |
 | Coordinator `q2.py` | The queued task’s guarded handover policy differs from the worker deployment. |
 | Coordinator `write_protection.py` | The async write protection app is required; run the `task_coordinator_write_guard` migration before queuing bulk writes. |
