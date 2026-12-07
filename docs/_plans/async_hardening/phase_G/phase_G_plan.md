@@ -45,6 +45,8 @@ G5.1 awaits Michael's release to start. The reviewer accepted the G4 tuning and 
 
 ## G5 — Verify removal of the cache-backed coordination store
 
+[G5.1 inventory and proposed dispositions](phase_G_g5_1_inventory.md)
+
 1. 🔳 **G5.1** Resolve every F6 inventory item through deletion or retention with a written justification approved by the user. The implementer records the disposition, replacement guarantee, code reference and verification evidence against each F6 row. Delete WriteGuard with the cache path in G5.3. The G2/G3 database protocol supplies the replacement guarantee and the G3.5 matrix and review supply the evidence. Include the misleading database-path `all_resources` checkpoint argument in the cleanup inventory. The database check counts initial resources, and descendant protection validates and locks targets on acquisition. Include the unpaced bulk delete progress callback in the cleanup inventory for review. Review the consistency of the two launch conflict checks. The preflight in `async_mixin` is chunked, while the resource lookup in `manager.py:1680` is unchunked.
     1. 🔳 Run a fail-closed legacy-store canary and record tests that reach the fallback, distinguishing intended legacy coverage from database-path tests missing durable evidence. Record the scope of the second conflict lookup, its SQL parameter count at the 1,000-record cap, and verify the reviewer’s recommendation to defer chunking. Check the final diff before deciding whether the existing G4.2 results still apply.
     2. 🔳 Record how to handle WriteGuard tables and migration-history records in databases that already applied the migration. Obtain Michael’s approval before removing the migration and carry the approved disposition into the Phase H upgrade guide.

@@ -388,6 +388,8 @@ Publish the comparison at named commits against F6's **5,491 lines in 21 coordin
 
 #### G5 review requirements
 
+[G5.1 inventory and proposed dispositions](phase_G_g5_1_inventory.md)
+
 Reviewer base revision `ad5d9eae`. Michael released documentation updates only. The fresh reviewer addendum supersedes the earlier review comments. Michael will release G5.1 separately.
 
 1. **G5.1 — Inventory and disposition.** Record the search terms and remaining callers, imports, settings, system checks, tests, benchmarks and documentation in both packages for each proposed removal. Record the rare case each fallback handles and the durable replacement or Phase H drain prerequisite. Run a test-only canary that fails on entry to the legacy coordination path from database-path scenarios. Record its scope and each hit. Identify intentional legacy coverage, a database-path fixture missing durable evidence, or a production path still reaching the fallback. Submit the dispositions to Michael before deletion.
