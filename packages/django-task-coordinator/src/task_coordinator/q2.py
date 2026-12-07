@@ -1532,9 +1532,7 @@ class Q2Adapter:
         return self.dispatch_completion(self._unsaved_task(completion, identity))
 
     def cleanup_database_display(self, identity, status, timestamp, *, canonical_terminal, manager=None):
-        """Run the idempotent external cleanup for a durable database closure."""
-        from django.db import transaction
-
+        """Run required external cleanup and return the manager for cache deletion."""
         if manager is None:
             from .config import CoordinatorConfig
             from .reconstruction import construct_manager
@@ -1544,19 +1542,25 @@ class Q2Adapter:
                 executor=self, legacy=False,
                 prepare_config=lambda manager_cls, value: manager_cls.prepare_manager_config(value),
             )
-        alias = manager.get_coordination_config().database_alias
-        try:
-            # DatabaseCache can share the coordinator connection. Roll back a
-            # failed cache statement before continuing required cleanup.
-            with transaction.atomic(using=alias):
-                manager.cache.delete(f"{manager.progress_prefix}{identity.task_key}")
-        except Exception:
-            log.warning("Could not delete cached progress for database task %s", identity.task_key, exc_info=True)
         manager.cleanup_dashboard_data(identity.task_key)
         manager._emit_lifecycle(
             event="cleanup", task_name=identity.task_key, required=manager._requires_cleanup_lifecycle,
             status=status, timestamp=timestamp, canonical_terminal=canonical_terminal,
         )
+        return manager
+
+    def delete_database_progress_on_commit(self, manager, task_key):
+        """Delete optional progress after durable cleanup has committed."""
+        from django.db import transaction
+
+        def delete():
+            """Keep a cache failure from interfering with other commit callbacks."""
+            try:
+                manager.cache.delete(f"{manager.progress_prefix}{task_key}")
+            except Exception:
+                log.warning("Could not delete cached progress for database task %s", task_key, exc_info=True)
+
+        transaction.on_commit(delete, using=manager.get_coordination_config().database_alias)
 
     def _dispatch_database_completion(self, manager, identity, attempt, completion, raw_task):
         """Publish admitted evidence and dispatch each independent obligation."""
@@ -1619,6 +1623,8 @@ class Q2Adapter:
                         canonical_terminal=True, manager=manager,
                     )
                     cleaned = update("external_cleanup_pending", row.evidence["external_cleanup_pending"], False)
+                    if cleaned:
+                        self.delete_database_progress_on_commit(manager, identity.task_key)
         except CompletionLockBusy:
             return deferred()
         if publication_failed:

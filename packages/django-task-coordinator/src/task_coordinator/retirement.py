@@ -131,8 +131,9 @@ def retire_execution(config, execution_id, adapter):
                     return f"ORM receipt {receipt} could not be inspected ({type(exc).__name__})."
         status = "success" if data.get("covered_effects") == "committed" else "failed"
         unknown = bool(ids and status == "failed" and not identity.execution.locator.get("supports_rollback_evidence"))
+        manager = None
         if not outcome and data.get("external_cleanup_pending") is not False:
-            adapter.cleanup_database_display(
+            manager = adapter.cleanup_database_display(
                 identity, status, row.closed_at, canonical_terminal=True,
             )
         AttemptGate.objects.using(alias).filter(pk__in=ids).delete()
@@ -142,4 +143,6 @@ def retire_execution(config, execution_id, adapter):
             claim_count=0, current_attempt=None, queue_deadline=None, envelope_deadline=None,
             retry_deadline=None, closed_at=None,
         )
+        if manager is not None:
+            adapter.delete_database_progress_on_commit(manager, identity.task_key)
         return "retired"
