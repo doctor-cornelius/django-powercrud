@@ -1,6 +1,6 @@
 # G5.1 — Legacy coordination inventory
 
-Implementation base `a4aaf7b1`. Reviewer product reference `ad5d9eae`. F6 baseline `bbf98cef`. The 17-row disposition set awaits Michael’s approval. Michael approved the separate cleanup decisions recorded below. [Canonical F6 inventory](../phase_F/phase_F_notes.md#cache-compensation-inventory) · [G1–G4 evidence](phase_G_notes.md)
+Implementation base `a4aaf7b1`. Reviewer product reference `ad5d9eae`. F6 baseline `bbf98cef`. Michael approved the 17-row set and drain prerequisites. Retained cache uses are subject to G5.2 proving cache-independent access and correctness. Michael approved the separate cleanup decisions recorded below. [Canonical F6 inventory](../phase_F/phase_F_notes.md#cache-compensation-inventory) · [G1–G4 evidence](phase_G_notes.md)
 
 ## F6 dispositions
 
