@@ -349,7 +349,8 @@ def test_real_bulk_delete_commits_with_coordinator_marker(protected_relationship
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("outcome", ["stopped", "failed", "completed"])
-def test_database_authors_stop_uses_durable_state(protected_relationships, client, monkeypatch, outcome):
+@pytest.mark.parametrize("cache_fault", ["evicted", "stale_done"])
+def test_database_authors_stop_uses_durable_state(protected_relationships, client, monkeypatch, outcome, cache_fault):
     """Exercise Authors through the normal manager, broker, worker and HTTP Stop endpoint."""
     from concurrent.futures import ThreadPoolExecutor
     from multiprocessing import Value
@@ -427,9 +428,15 @@ def test_database_authors_stop_uses_durable_state(protected_relationships, clien
         try:
             assert entered.wait(8), "The actual worker must reach the write barrier"
             manager = AsyncManager()
-            manager.cache.delete(f"{manager.progress_prefix}{execution.task_key}")
+            progress_key = f"{manager.progress_prefix}{execution.task_key}"
+            if cache_fault == "evicted":
+                manager.cache.delete(progress_key)
+            else:
+                manager.cache.set(progress_key, (execution.pk, manager.STATUSES.SUCCESS))
+            before_poll = Execution.objects.values_list("state", "evidence").get(pk=execution.pk)
             running = client.get(url, {"task_name": execution.task_key}).json()
-            assert running["status"] == "in_progress" and running["progress"] is None, "A missing display payload must not stop polling"
+            assert running["status"] == "in_progress" and running["progress"] is None, "Display cache must not determine lifecycle"
+            assert Execution.objects.values_list("state", "evidence").get(pk=execution.pk) == before_poll, "Polling must leave lifecycle state unchanged"
             payload = {"action": "request_stop", "task_name": execution.task_key}
             stale = client.post(url, {**payload, **queued["stop_target"], "attempt": ""}).json()
             assert stale["stop_disposition"] == "stale", "A stale queued target must lose to first claim"
@@ -439,6 +446,8 @@ def test_database_authors_stop_uses_durable_state(protected_relationships, clien
         finally:
             proceed.set()
         completed.result(timeout=12)
+    if cache_fault == "stale_done":
+        manager.cache.set(progress_key, (execution.pk, "updating: 1/2"))
     result = client.get(url, {"task_name": execution.task_key}).json()
     assert result["lifecycle_status"] == outcome, "The terminal lifecycle must match the transaction outcome"
     if outcome == "failed":

@@ -299,6 +299,75 @@ class DatabaseExecutionTests(TransactionTestCase):
     @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
     def test_recovery_finishes_cleanup_when_progress_cache_delete_fails(self):
         """Settle required cleanup even when optional progress cannot be removed."""
+        self._assert_cache_fault_cleanup(OSError("progress cache unavailable"))
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_recovery_keeps_database_usable_after_cache_sql_error(self):
+        """Recover from a cache statement failure on the same database connection."""
+        if connection.vendor != "postgresql":
+            self.skipTest("Uses PostgreSQL statement failure semantics")
+
+        def delete(*args):
+            """Abort the savepoint with a real SQL statement error."""
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT 1 / 0")
+
+        self._assert_cache_fault_cleanup(delete)
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_recovery_holds_execution_lock_until_cache_timeout(self):
+        """Observe the bounded lock cost from a separate connection."""
+        if not connection.features.has_select_for_update_nowait:
+            self.skipTest("Requires NOWAIT row locking")
+
+        def probe(execution_id):
+            """Attempt to acquire the same row on an independent connection."""
+            try:
+                with transaction.atomic():
+                    Execution.objects.select_for_update(nowait=True).get(pk=execution_id)
+            finally:
+                connections.close_all()
+
+        probes = []
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def delete(*args):
+                """Hold the cache call until the independent NOWAIT probe returns."""
+                waiting = pool.submit(probe, "cache-cleanup")
+                probes.append(waiting)
+                waiting.exception(timeout=2)
+                raise TimeoutError("bounded progress cache timeout")
+
+            self._assert_cache_fault_cleanup(delete)
+            self.assertEqual(len(probes), 1)
+            error = probes[0].exception(timeout=2)
+            self.assertIsInstance(error, OperationalError)
+            self.assertEqual(getattr(error.__cause__, "sqlstate", None), "55P03")
+            pool.submit(probe, "cache-cleanup").result(timeout=2)
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_recovery_keeps_failed_required_cleanup_pending(self):
+        """Leave genuine cleanup hook failures eligible for recovery."""
+        self._assert_cache_fault_cleanup(OSError("cache unreachable"), hook_failure=True)
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_database_progress_cache_sql_fault_does_not_abort_write(self):
+        """Optional progress reads and writes cannot abort the surrounding transaction."""
+        from django.core.cache.backends.db import DatabaseCache
+
+        if connection.vendor != "postgresql":
+            self.skipTest("Uses PostgreSQL statement failure semantics")
+        config = CoordinatorConfig(enabled=True, key_namespace="tests", database_alias="default")
+        manager = CoordinatorAsyncManager(coordination_config=config)
+        manager.cache = DatabaseCache("unavailable_progress_cache", {})
+        for method, action in (("get", manager.get_progress), ("set", lambda key: manager.update_progress(key, "working"))):
+            with self.subTest(method=method), transaction.atomic():
+                with patch.object(manager.cache, method, wraps=getattr(manager.cache, method)) as cache_call:
+                    action("cache-sql-fault")
+                cache_call.assert_called_once()
+                self.assertTrue(CoordinationLock.objects.filter(pk=1).exists(), "The real cache SQL error must leave the write transaction usable")
+
+    def _assert_cache_fault_cleanup(self, fault, *, hook_failure=False):
+        """Exercise the real recovery path with one injected cache fault."""
         config = CoordinatorConfig(enabled=True, key_namespace="tests", database_alias="default")
         manager = CoordinatorAsyncManager(coordination_config=config)
         identity = TaskIdentity("cache-cleanup", manager.get_manager_spec(), config.to_snapshot(),
@@ -318,16 +387,25 @@ class DatabaseExecutionTests(TransactionTestCase):
             evidence={**execution.evidence, "callback_claimed": True},
         )
         with (
-            patch.object(type(manager.cache), "delete", side_effect=OSError("progress cache unavailable")),
-            patch.object(CoordinatorAsyncManager, "cleanup_dashboard_data", autospec=True) as cleanup,
+            patch.object(type(manager.cache), "delete", side_effect=fault) as delete,
+            patch.object(
+                CoordinatorAsyncManager, "cleanup_dashboard_data", autospec=True,
+                side_effect=RuntimeError("required cleanup failed") if hook_failure else None,
+            ) as cleanup,
             patch.object(CoordinatorAsyncManager, "complete", autospec=True) as callback,
+            CaptureQueriesContext(connection) as queries,
         ):
             result = manager.cleanup_completed_tasks()
-        self.assertIn(identity.task_key, result["cleaned"], "Cache failure must not stop required cleanup")
+        delete.assert_called_once_with(f"{manager.progress_prefix}{identity.task_key}")
+        self.assertTrue(any("SAVEPOINT" in entry["sql"] for entry in queries), "Cleanup must isolate cache SQL")
+        if hook_failure:
+            self.assertIn(identity.task_key, result["failed"], "Required hook failures must remain visible")
+        else:
+            self.assertIn(identity.task_key, result["cleaned"], "Cache failure must not stop required cleanup")
         cleanup.assert_called_once_with(ANY, identity.task_key)
         callback.assert_not_called()
         execution.refresh_from_db()
-        self.assertFalse(execution.evidence["external_cleanup_pending"])
+        self.assertIs(execution.evidence["external_cleanup_pending"], hook_failure)
         self.assertEqual(execution.evidence["outcome"], outcome)
         self.assertIs(execution.evidence["callback_claimed"], True)
 

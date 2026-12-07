@@ -172,7 +172,17 @@ class TestLaunchDelivery(TransactionTestCase):
             deliver(package, receipt, before_monitor=lambda: self.assertFalse(
                 OrmQ.objects.filter(pk=receipt).exists(), "Only the verified receipt must be removed",
             ))
-            summary = manager.cleanup_completed_tasks()
+            with (
+                patch.object(type(manager.cache), "delete", side_effect=OSError("cache unavailable")),
+                patch.object(ReceiptRecordingManager, "cleanup_dashboard_data", side_effect=RuntimeError("hook failed")),
+            ):
+                summary = manager.cleanup_completed_tasks()
+            self.assertIn(key, summary["failed"])
+            row.refresh_from_db()
+            self.assertEqual(row.state, "closed")
+            self.assertTrue(row.identity)
+            with patch.object(type(manager.cache), "delete", side_effect=OSError("cache unavailable")):
+                summary = manager.cleanup_completed_tasks()
             self.assertEqual(summary["cleaned"][key]["reason"], "retired")
             row.refresh_from_db()
             self.assertEqual(row.state, "retired")

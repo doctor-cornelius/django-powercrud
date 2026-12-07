@@ -82,6 +82,8 @@ def test_database_bulk_post_defers_real_delivery(settings, monkeypatch, client, 
     queue = broker.get_connection().filter(key=broker.list_key)
     initial_count = queue.count()
     if boundary == "commit":
+        from powercrud.async_progress import requester, submission_access_key
+
         on_commit = transaction.on_commit
         outsider = get_user_model().objects.create_user(username="pending-outsider")
         pending_polls = []
@@ -98,6 +100,7 @@ def test_database_bulk_post_defers_real_delivery(settings, monkeypatch, client, 
                         outsider_client = Client()
                         outsider_client.force_login(outsider)
                         key = PendingAccess.objects.get(namespace=config.key_namespace).task_key
+                        manager.cache.set(submission_access_key(manager, key), requester(outsider), 60)
                         url = reverse("powercrud:async_progress")
                         pending_polls.append((owner_client.get(url, {"task_name": key}), outsider_client.get(url, {"task_name": key})))
                     finally:
@@ -226,6 +229,9 @@ def test_database_bulk_post_defers_real_delivery(settings, monkeypatch, client, 
             url = reverse("powercrud:async_progress")
             poll = client.get(url, {"task_name": key})
             assert poll.json()["stop_target"] == {"execution": execution.pk, "attempt": None}, "The owner must see the queued target"
+            outsider_client = Client()
+            outsider_client.force_login(outsider)
+            assert outsider_client.get(url, {"task_name": key}).status_code == 404, "Cached access must not survive promotion as authority"
             delegate = Client(enforce_csrf_checks=True)
             delegate.force_login(get_user_model().objects.create_user(username="deferred-delegate"))
             assert delegate.get(url, {"task_name": key}).status_code == 404, "An ungranted user must receive no progress"
