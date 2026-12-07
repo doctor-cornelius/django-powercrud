@@ -8,6 +8,8 @@
 
 G5.1 is complete. G5.2 verifies the retained cache uses. The reviewer accepted the G4 tuning and follow-up results, and Michael deferred Option C. [G4 closeout](phase_G_g4_results.md#reviewer-acceptance-and-bind-diagnostics) · [G5 review requirements](phase_G_notes.md#g5-review-requirements)
 
+[G5.2 results and F6 comparison](phase_G_g5_2_results.md)
+
 ## G1 — Review the guarded-write design before implementation
 
 1. ✅ **G1.1** Define the transaction scope, isolation and routed dependent writes for the agreed single coordinator database. The implementer records the alias and transaction map, supported combinations and rejection or uncertainty rules. The reviewer checks the map against the normal write paths.

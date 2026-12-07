@@ -390,6 +390,8 @@ Publish the comparison at named commits against F6's **5,491 lines in 21 coordin
 
 [G5.1 inventory and proposed dispositions](phase_G_g5_1_inventory.md)
 
+[G5.2 results and F6 comparison](phase_G_g5_2_results.md)
+
 Reviewer base revision `ad5d9eae`. The canary and inventory are recorded in the linked G5.1 report. Michael approved the three cleanup decisions and the unreleased WriteGuard disposition. G5.1 is complete. Retentions are subject to G5.2 proving cache-independent access and correctness.
 
 1. **G5.1 — Inventory and disposition.** Record the search terms and remaining callers, imports, settings, system checks, tests, benchmarks and documentation in both packages for each proposed removal. Record the rare case each fallback handles and the durable replacement or Phase H drain prerequisite. Run a test-only canary that fails on entry to the legacy coordination path from database-path scenarios. Record its scope and each hit. Identify intentional legacy coverage, a database-path fixture missing durable evidence, or a production path still reaching the fallback. Submit the dispositions to Michael before deletion.
