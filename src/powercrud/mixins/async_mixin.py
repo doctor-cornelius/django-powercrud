@@ -22,6 +22,18 @@ if coordinator_available:
 log = get_logger(__name__)
 
 
+def _has_held_bulk_resources(alias, keys):
+    """Check selected resource keys within the coordinator's bind budget."""
+    from task_coordinator.database_resources import resource_key_batches
+    from task_coordinator.models import Resource
+
+    held = Resource.objects.using(alias).filter(execution_id__isnull=False)
+    return any(
+        held.filter(pk__in=batch).exists()
+        for batch in resource_key_batches(keys, fixed_binds=1)
+    )
+
+
 class AsyncMixin:
     """
     Provides asynchronous bulk processing capabilities.
@@ -647,14 +659,14 @@ class AsyncMixin:
 
             from powercrud.async_write_protection import validate_write_protection
 
-            validate_write_protection(self.model)
+            if coordinator_alias is None:
+                validate_write_protection(self.model)
             database_alias = router.db_for_read(self.model)
             if coordinator_alias is not None:
                 from django.db import connections
                 from task_coordinator.config import q2_cluster_for_queue, validate_orm_timing
                 from task_coordinator.database_execution import validate_database_alias
                 from task_coordinator.database_resources import resource_key
-                from task_coordinator.models import Resource
 
                 write_alias = router.db_for_write(self.model)
                 foreign_transaction = any(
@@ -671,7 +683,7 @@ class AsyncMixin:
                 task_kwargs["ack_failure"] = True
                 if self.get_conflict_checking_enabled():
                     keys = [resource_key(async_manager.conflict_model_prefix, model_name, pk) for pk in selected_ids]
-                    if Resource.objects.using(write_alias).filter(pk__in=keys, execution_id__isnull=False).exists():
+                    if _has_held_bulk_resources(write_alias, keys):
                         return self._render_bulk_conflict_response(request, selected_ids, delete_selected)
             connection = transaction.get_connection(using=database_alias)
             if coordinator_alias is not None and not connection.in_atomic_block and not connection.get_autocommit():

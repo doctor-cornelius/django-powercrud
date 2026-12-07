@@ -316,7 +316,9 @@ def test_database_coordinator_bypasses_read_router(settings, monkeypatch):
 @pytest.mark.django_db(transaction=True, databases=["default", "g2_read"])
 @pytest.mark.parametrize("reporting_failure", [False, True])
 @pytest.mark.parametrize("alias", ["default", "g2_read"])
-def test_database_coordinator_runs_builtin_bulk_update(settings, monkeypatch, client, reporting_failure, alias):
+@pytest.mark.parametrize("legacy_app_installed", [False, True])
+def test_database_coordinator_runs_builtin_bulk_update(settings, monkeypatch, client, reporting_failure, alias,
+                                                       legacy_app_installed):
     """Run the actual PowerCRUD bulk callable beneath the q2 attempt gate."""
     from django.db.backends.postgresql.psycopg_any import IsolationLevel
     from django.db import connections, router
@@ -331,9 +333,14 @@ def test_database_coordinator_runs_builtin_bulk_update(settings, monkeypatch, cl
     from sample.views import GenreCRUDView
     from task_coordinator.config import CoordinatorConfig
     from task_coordinator.models import AttemptGate, CoordinationLock, Execution
+    from task_coordinator.write_protection import APP_NAME
+    from django.apps import apps
 
     if connection.vendor != "postgresql":
         pytest.skip("Database coordination requires PostgreSQL")
+    if legacy_app_installed:
+        is_installed = apps.is_installed
+        monkeypatch.setattr(apps, "is_installed", lambda name: name == APP_NAME or is_installed(name))
     settings.TASK_COORDINATOR_DATABASE_ALIAS = alias
     writer = connections[alias]
     options = {**writer.settings_dict.get("OPTIONS", {}), "isolation_level": IsolationLevel.READ_COMMITTED}

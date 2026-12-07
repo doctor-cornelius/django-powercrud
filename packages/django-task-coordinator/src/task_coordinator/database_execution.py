@@ -12,7 +12,7 @@ from django.db.models.functions import Now
 
 from .database_resources import (
     ResourceContention, initialize_for_write, initialize_resources, lock_resources, release_resources,
-    reserve_resources,
+    reserve_resources, resource_key_batches,
 )
 from .models import Attempt, AttemptGate, CoordinationLock, Execution, PendingAccess, Resource
 from .exceptions import AsyncConfigurationError
@@ -190,11 +190,13 @@ def _owns_initial_resources(alias, execution):
         generation = UUID(str(generation))
     except ValueError:
         return False
-    return Resource.objects.using(alias).filter(
-        pk__in=keys,
-        execution_id=execution.pk,
-        generation=generation,
-    ).count() == len(keys)
+    owned = Resource.objects.using(alias).filter(
+        execution_id=execution.pk, generation=generation,
+    )
+    return sum(
+        owned.filter(pk__in=batch).count()
+        for batch in resource_key_batches(keys, fixed_binds=2)
+    ) == len(keys)
 
 
 def _lease_deadline(ttl):
@@ -419,9 +421,10 @@ def _protect_descendants(alias, execution_id, attempt_id, keys):
         row.execution_id != execution_id or row.generation != generation
     ) for row in rows):
         raise ResourceContention("A discovered resource is already reserved.")
-    Resource.objects.using(alias).filter(
-        pk__in=[row.pk for row in rows], execution_id__isnull=True,
-    ).update(execution_id=execution_id, generation=generation)
+    for batch in resource_key_batches((row.pk for row in rows), fixed_binds=2):
+        Resource.objects.using(alias).filter(pk__in=batch, execution_id__isnull=True).update(
+            execution_id=execution_id, generation=generation,
+        )
 
 
 def recover_expired_attempt(alias, execution_id, attempt_id):

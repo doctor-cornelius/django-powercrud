@@ -2,6 +2,8 @@
 Async task functions for django-q2 (and future backends like Celery)
 """
 
+from time import monotonic
+
 from django.apps import apps
 
 from powercrud.logging import get_logger
@@ -29,8 +31,11 @@ log = get_logger(__name__)
 
 def _require_guarded_attempt(model, kwargs):
     """Reject a guarded payload when the worker cannot enforce its write permit."""
-    if validate_write_protection(model, required=kwargs.pop("_require_write_protection", False)):
-        task = get_current_task()
+    required = kwargs.pop("_require_write_protection", False)
+    task = get_current_task()
+    if task and task.coordination_config and task.coordination_config.database_alias is not None:
+        return
+    if validate_write_protection(model, required=required):
         if task is None or task.lease is None:
             raise AsyncConfigurationError("Write protection requires a coordinator-managed worker attempt.")
 
@@ -218,9 +223,18 @@ def bulk_update_task(
         _require_guarded_attempt(model_class, kwargs)
         queryset = model_class.objects.filter(pk__in=selected_ids)
 
+        last_row_progress = None
+
         def progress_cb(current, total):
-            if task_name:
+            """Publish the first row and pace intermediate reports within this job."""
+            nonlocal last_row_progress
+            if not task_name:
+                return
+            now = monotonic()
+            if last_row_progress is None or now - last_row_progress >= 1:
                 manager.update_progress(task_name, f"updating: {current}/{total}")
+                last_row_progress = now
+
         backend = resolve_bulk_update_persistence_backend(
             bulk_update_persistence_backend_path,
             config=bulk_update_persistence_backend_config,

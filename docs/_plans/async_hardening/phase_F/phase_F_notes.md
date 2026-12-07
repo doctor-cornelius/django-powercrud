@@ -47,7 +47,7 @@ The separate PowerCRUD selection, `PYTEST_ADDOPTS="--no-cov -rs --tb=short" ./ru
 
 #### Guarded handover and operator release
 
-Set `TASK_COORDINATOR_GUARDED_HANDOVER = {"powercrud:conflict:model:": "default"}` in Django settings to require guarded handover for PowerCRUD's default shared resource prefix and the `default` PostgreSQL write alias. The optional WriteGuard table must be installed on that alias. Apply the same setting and database routing to all launchers, workers and reconciliation processes in the deployment. Resolve in-flight attempts before changing the policy, routing or code version.
+Set `TASK_COORDINATOR_GUARDED_HANDOVER = {"powercrud:conflict:model:": "default"}` in Django settings to require guarded handover for PowerCRUD's default shared resource prefix and the `default` PostgreSQL write alias (legacy cache-backed path only, removed in G5.3). The optional WriteGuard table must be installed on that alias. Apply the same setting and database routing to all launchers, workers and reconciliation processes in the deployment. Resolve in-flight attempts before changing the policy, routing or code version.
 
 The launcher and worker accept the built-in update and delete paths with their default persistence implementation in this mode. Custom bulk persistence and the synchronous bulk view fallback cannot participate. The worker records which resource guards it acquired while holding the application transaction. Reconciliation releases only if the matching attempt's guard record covers the whole reservation, no acquisition is pending, and the configured alias still matches. This serialises cooperating writers. Direct database writes outside the guarded PowerCRUD paths are outside that guarantee.
 

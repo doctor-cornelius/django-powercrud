@@ -214,7 +214,7 @@ class AsyncManager(TaskCoordinator):
             except (AttributeError, LookupError, TypeError, ValueError) as exc:
                 raise AsyncConfigurationError("Built-in bulk tasks require a valid model label.") from exc
             subject = {"model": model._meta.label_lower, "operation": operation}
-            if apps.is_installed(APP_NAME):
+            if self.get_coordination_config().database_alias is None and apps.is_installed(APP_NAME):
                 validate_write_protection(model)
                 worker_kwargs["_require_write_protection"] = True
         options["task_name"] = key
@@ -256,7 +256,8 @@ class AsyncManager(TaskCoordinator):
         legacy = self.get_coordination_config().database_alias is None
         if legacy and connections[alias].vendor != "postgresql":
             raise AsyncConfigurationError("Legacy guarded handover requires a PostgreSQL write alias.")
-        validate_write_protection(model, required=legacy)
+        if legacy:
+            validate_write_protection(model, required=True)
 
     @classmethod
     def resolve_manager(cls, manager_class_path, config=None):

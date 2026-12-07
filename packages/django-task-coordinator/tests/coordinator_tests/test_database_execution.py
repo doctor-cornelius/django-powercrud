@@ -68,7 +68,7 @@ def stop_after_covered_write(key, *, task_key, **metadata):
             raise RuntimeError("The test must record Stop before worker finalisation.")
 
 
-def time_out_on_resource_lock(key, *, task_key):
+def time_out_on_resource_lock(key, *, task_key, **metadata):
     """Raise a real PostgreSQL lock timeout inside the guarded transaction."""
     with connection.cursor() as cursor:
         cursor.execute("SET LOCAL lock_timeout = '200ms'")
@@ -343,6 +343,7 @@ class DatabaseExecutionTests(TransactionTestCase):
         execution = Execution.objects.get(task_key=key)
         self.assertIsNotNone(Attempt.objects.get(pk=execution.current_attempt).ended_at)
         self.assertEqual(execution.state, "ended")
+        self.assertIn("lock timeout", task["result"].message, "Exercise a database lock timeout rather than a callable error")
         task["stopped"] = timezone.now()
         completed = Queue()
         completed.put(task)
@@ -656,6 +657,215 @@ class DatabaseExecutionTests(TransactionTestCase):
             self.prepare("second", {"shared", "other"})
         self.assertFalse(Execution.objects.filter(pk="second").exists(), "Rejected execution must roll back")
         self.assertIsNone(Resource.objects.get(pk="other").execution_id, "Disjoint row must remain unowned")
+
+    def test_resource_statement_chunks_keep_exact_ownership_and_rollback(self):
+        """Lock and update all chunks within one exact-owner transaction."""
+        from task_coordinator.database_execution import check_attempt
+        from task_coordinator.database_resources import release_resources, reserve_resources
+
+        if connection.vendor != "postgresql":
+            self.skipTest("Requires independent NOWAIT row locks")
+        keys = set("abcdef")
+        updates, locks = [], []
+
+        def capture(execute, sql, params, many, context):
+            """Record resource statement sizes and fail a later update when requested."""
+            if "task_coordinator_resource" in sql:
+                if sql.lstrip().startswith("UPDATE"):
+                    updates.append(tuple(params))
+                    if len(updates) == 2 and fail_second:
+                        raise OperationalError("later resource update failed")
+                elif "FOR UPDATE" in sql:
+                    locks.append(tuple(params))
+            return execute(sql, params, many, context)
+
+        with patch("task_coordinator.database_resources.RESOURCE_STATEMENT_BINDS", 4):
+            initialize_resources("default", keys)
+            fail_second = True
+            with self.assertRaisesRegex(OperationalError, "later resource update"), transaction.atomic(), connection.execute_wrapper(capture):
+                reserve_resources("default", keys, "failed-reservation")
+            self.assertEqual(locks, [("a", "b", "c", "d"), ("e", "f")], "Locks must follow global key order")
+            self.assertEqual([len(params) for params in updates], [4, 4], "Budget must include both ownership binds")
+            self.assertFalse(Resource.objects.filter(execution_id="failed-reservation").exists(), "An earlier update must roll back")
+
+            execution = self.prepare("chunked-owner", keys)
+            generation = Resource.objects.get(pk="a").generation
+            attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+            with self.assertNumQueries(5):
+                check_attempt("default", execution.pk, attempt.pk)
+            Resource.objects.filter(pk="f").update(generation=uuid4())
+            with self.assertRaises(ResourceContention):
+                check_attempt("default", execution.pk, attempt.pk)
+            with self.assertRaises(ResourceContention), transaction.atomic():
+                release_resources("default", keys, execution.pk, generation)
+            self.assertEqual(Resource.objects.filter(execution_id=execution.pk).count(), 6, "A mismatch in the last chunk must prevent release")
+            Resource.objects.filter(pk="f").update(generation=generation)
+            updates.clear()
+            fail_second = False
+            with transaction.atomic(), connection.execute_wrapper(capture):
+                release_resources("default", keys, execution.pk, generation)
+            self.assertEqual([len(params) for params in updates], [4, 4, 4], "Release must budget the two null ownership values")
+            self.assertFalse(Resource.objects.filter(execution_id=execution.pk).exists(), "Release must clear all exact ownership")
+
+    def test_chunked_ownership_excludes_override_during_guarded_checks(self):
+        """Attempt an audited release between chunks at entry and final admission."""
+        if connection.vendor != "postgresql":
+            self.skipTest("Requires independent NOWAIT row locks")
+        execution = self.prepare("chunked-gate", set("abcdef"))
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+        counts = []
+
+        def override():
+            """Try to release protection from a separate connection."""
+            try:
+                return release_fenced_execution(
+                    "default", execution.pk, attempt.pk, actor="tester", reason="gate probe",
+                )
+            finally:
+                connections.close_all()
+
+        def capture(execute, sql, params, many, context):
+            """Try the override after the first count in each checkpoint."""
+            result = execute(sql, params, many, context)
+            if "task_coordinator_resource" in sql and "COUNT(" in sql:
+                counts.append(len(params))
+                if len(counts) in (1, 4):
+                    with self.assertRaises(ResourceContention):
+                        pool.submit(override).result(timeout=5)
+            return result
+
+        with ThreadPoolExecutor(max_workers=1) as pool, patch(
+            "task_coordinator.database_resources.RESOURCE_STATEMENT_BINDS", 4,
+        ), connection.execute_wrapper(capture):
+            with guarded_attempt("default", execution.pk, attempt.pk):
+                pass
+        self.assertEqual(counts, [4] * 6, "Both checkpoints must count all three chunks")
+        self.assertEqual(Resource.objects.filter(execution_id=execution.pk).count(), 6, "The gate must retain ownership")
+
+    def test_chunked_renewal_excludes_fenced_release(self):
+        """Prove renewal holds the execution row across the exact count."""
+        if connection.vendor != "postgresql":
+            self.skipTest("Requires independent NOWAIT row locks")
+        execution = self.prepare("chunked-renewal", set("abcdef"))
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+        counts = []
+
+        def override():
+            """Run the real release with a bounded wait on the execution row."""
+            def bound_wait(execute, sql, params, many, context):
+                """Limit the wait only for the release's execution-row lock."""
+                if "task_coordinator_execution" in sql and "FOR UPDATE" in sql:
+                    execute("SET LOCAL lock_timeout = '100ms'", None, False, context)
+                return execute(sql, params, many, context)
+
+            try:
+                with connection.execute_wrapper(bound_wait):
+                    return release_fenced_execution(
+                        "default", execution.pk, attempt.pk, actor="tester", reason="renewal probe",
+                    )
+            finally:
+                connections.close_all()
+
+        def capture(execute, sql, params, many, context):
+            """Compete with renewal while later chunks have yet to run."""
+            result = execute(sql, params, many, context)
+            if "task_coordinator_resource" in sql and "COUNT(" in sql:
+                counts.append(len(params))
+                if len(counts) == 1:
+                    with self.assertRaisesRegex(OperationalError, "lock timeout"):
+                        pool.submit(override).result(timeout=5)
+            return result
+
+        with ThreadPoolExecutor(max_workers=1) as pool, patch(
+            "task_coordinator.database_resources.RESOURCE_STATEMENT_BINDS", 4,
+        ), connection.execute_wrapper(capture):
+            self.assertTrue(renew_attempt("default", execution.pk, attempt.pk, ttl=60), "The exact owner must renew")
+        self.assertEqual(counts, [4] * 3, "Renewal must count all three chunks")
+        self.assertEqual(Resource.objects.filter(execution_id=execution.pk).count(), 6, "Renewal must retain ownership")
+
+    def test_database_write_checkpoint_observes_stop_after_local_wait(self):
+        """Observe a Stop committed while local renewal is uncertain."""
+        from task_coordinator.context import get_current_task, task_context
+        from task_coordinator.database_execution import DatabaseLeaseReservations, StopRequested
+        from task_coordinator.lease import WorkerLease
+        from task_coordinator.write_protection import check_write_checkpoint
+
+        execution = self.prepare("late-stop-checkpoint", {"resource"})
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+        lease = object.__new__(WorkerLease)
+        lease.reservations = DatabaseLeaseReservations("default", execution.pk, 60)
+        lease.attempt, lease.available, lease.lost = attempt.pk, Event(), Event()
+        lease.cutoff = monotonic() + 10
+        config = CoordinatorConfig(enabled=True, database_alias="default")
+
+        def confirm_after_stop(timeout):
+            """Release the local wait after a second connection commits Stop."""
+            self.assertFalse(lease.available.is_set(), "The initial lease is uncertain")
+
+            def stop():
+                """Commit Stop independently of the writer checkpoint."""
+                try:
+                    return request_stop("default", execution.pk, attempt.pk)
+                finally:
+                    connections.close_all()
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                self.assertEqual(pool.submit(stop).result(timeout=timeout), "accepted")
+            lease.available.set()
+            return True
+
+        with task_context(execution.pk, coordination_config=config), patch.object(
+            lease.available, "wait", side_effect=confirm_after_stop,
+        ):
+            get_current_task().lease = lease
+            with self.assertRaises(StopRequested), self.assertNumQueries(3):
+                check_write_checkpoint()
+        self.assertFalse(lease.lost.is_set(), "Confirmed Stop is not loss of ownership")
+
+    def test_database_write_checkpoint_error_escapes_and_rolls_back(self):
+        """Compare the old early retry with the single late checkpoint's fail-closed path."""
+        from task_coordinator.context import get_current_task, task_context
+        from task_coordinator.database_execution import DatabaseLeaseReservations, check_attempt
+        from task_coordinator.lease import WorkerLease
+        from task_coordinator.reservations import ReservationError
+        from task_coordinator.write_protection import check_write_checkpoint
+
+        execution = self.prepare("error-checkpoint", {"resource"})
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+        lease = object.__new__(WorkerLease)
+        lease.reservations = DatabaseLeaseReservations("default", execution.pk, 60)
+        lease.task, lease.attempt = execution.pk, attempt.pk
+        lease.available, lease.lost = Event(), Event()
+        lease.cutoff = monotonic() + 10
+        lease.available.set()
+        lease.wake = SimpleNamespace(set=lease.available.set)
+        read_path = "task_coordinator.database_execution.check_attempt"
+
+        with patch(read_path, side_effect=[OperationalError("probe failed"), None]) as early:
+            start = monotonic()
+            lease.check()
+            early_seconds = monotonic() - start
+        self.assertEqual(early.call_count, 2, "The existing ownership probe retries after confirmation")
+
+        config = CoordinatorConfig(enabled=True, database_alias="default")
+        with task_context(execution.pk, coordination_config=config):
+            get_current_task().lease = lease
+            with patch(read_path, side_effect=OperationalError("probe failed")) as late:
+                start = monotonic()
+                with self.assertRaises(OperationalError), transaction.atomic():
+                    Resource.objects.create(pk="checkpoint-rollback")
+                    check_write_checkpoint()
+                late_seconds = monotonic() - start
+            late.assert_called_once_with("default", execution.pk, attempt.pk)
+            self.assertLess(late_seconds, 5, "A checkpoint read error must escape without waiting for renewal")
+            self.assertFalse(Resource.objects.filter(pk="checkpoint-rollback").exists(), "The write must roll back")
+            self.assertFalse(lease.lost.is_set(), "The database failure remains distinct from definitive loss")
+            Resource.objects.filter(pk="resource").update(execution_id=None, generation=None)
+            with self.assertRaises(ReservationError), patch(read_path, wraps=check_attempt) as check:
+                check_write_checkpoint()
+            check.assert_called_once()
+            self.assertTrue(lease.lost.is_set(), "Definitive ownership loss must mark the lease lost")
+        print(f"CHECKPOINT_ERROR injected early_retry_s={early_seconds:.6f} late_rollback_s={late_seconds:.6f}")
 
     @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
     def test_q2_delivery_uses_atomically_prepared_identity(self):

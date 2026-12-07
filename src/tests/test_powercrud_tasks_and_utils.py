@@ -295,6 +295,7 @@ def test_bulk_delete_task_handles_errors(monkeypatch):
 
 
 def test_bulk_update_task_success(monkeypatch):
+    """Report the first row, pace intermediates and always publish completion."""
     dummy_manager = DummyAsyncManager()
     monkeypatch.setattr(
         tasks.AsyncManager,
@@ -302,7 +303,9 @@ def test_bulk_update_task_success(monkeypatch):
         classmethod(lambda cls, manager_class_path=None, config=None: dummy_manager),
     )
 
-    items = [SimpleNamespace(pk=1)]
+    items = [SimpleNamespace(pk=pk) for pk in range(1, 5)]
+    times = iter((10.0, 10.5, 11.0, 11.1))
+    monkeypatch.setattr(tasks, "monotonic", lambda: next(times))
     dummy_model = DummyModel(items)
     monkeypatch.setattr(
         tasks, "apps", SimpleNamespace(get_model=lambda path: dummy_model)
@@ -333,7 +336,7 @@ def test_bulk_update_task_success(monkeypatch):
 
     result = tasks.bulk_update_task(
         "sample.Book",
-        selected_ids=[1],
+        selected_ids=[1, 2, 3, 4],
         user_id=10,
         bulk_fields=["title"],
         fields_to_update=["title"],
@@ -344,15 +347,12 @@ def test_bulk_update_task_success(monkeypatch):
     assert isinstance(result, BusinessOutcome) and result.status == "success", (
         "bulk_update_task should report success when the resolved bulk persistence backend returns a successful result."
     )
-    assert ("task-789", "updating: 1/1") in dummy_manager.progress_updates, (
-        "bulk_update_task should keep reporting progress through AsyncManager when using the resolved persistence backend."
-    )
-    assert (
-        "task-789",
-        "completed update: 1 processed",
-    ) in dummy_manager.progress_updates, (
-        "bulk_update_task should keep the existing completion progress message after delegating through the persistence backend."
-    )
+    assert dummy_manager.progress_updates == [
+        ("task-789", "starting update"),
+        ("task-789", "updating: 1/4"),
+        ("task-789", "updating: 3/4"),
+        ("task-789", "completed update: 4 processed"),
+    ], "Completion must publish even immediately after a paced row report"
 
 
 def test_bulk_update_task_uses_configured_persistence_backend(monkeypatch):

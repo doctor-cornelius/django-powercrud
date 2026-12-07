@@ -4,6 +4,8 @@ When bulk updates take too long for a request/response cycle, move them to the b
 
 This is an opt-in production layer, not the next required step after synchronous bulk editing. Use it when a normal bulk request may take too long, needs visible progress, or must prevent overlapping work on the same records.
 
+The tested and supported PowerCRUD bulk-selection size is up to 1,000 selected records. Raising `POWERCRUD_SETTINGS["BULK_MAX_SELECTED_RECORDS"]` above 1,000 is untested. A selected record can require protection for additional related rows, so the selection cap does not define a TaskCoordinator resource limit. A bulk edit stays in one job and one write transaction, holds its write locks until the transaction settles, and rolls back as a unit.
+
 ---
 
 ## Prerequisites
