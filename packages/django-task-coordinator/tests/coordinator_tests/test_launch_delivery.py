@@ -16,6 +16,7 @@ from unittest.mock import patch
 from django.conf import settings
 from django.db import connection
 from django.test import TransactionTestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from coordinator_tests.managers import CoordinatorAsyncManager, CoordinatorTrackingManager, ReceiptRecordingManager
@@ -181,9 +182,16 @@ class TestLaunchDelivery(TransactionTestCase):
             row.refresh_from_db()
             self.assertEqual(row.state, "closed")
             self.assertTrue(row.identity)
-            with patch.object(type(manager.cache), "delete", side_effect=OSError("cache unavailable")):
+            with (
+                patch.object(type(manager.cache), "delete", side_effect=OSError("cache unavailable")),
+                CaptureQueriesContext(connection) as retirement_queries,
+            ):
                 summary = manager.cleanup_completed_tasks()
             self.assertEqual(summary["cleaned"][key]["reason"], "retired")
+            self.assertEqual(
+                sum(entry["sql"].startswith("ROLLBACK TO SAVEPOINT") for entry in retirement_queries), 1,
+                "Retirement must isolate the cache fault in one savepoint",
+            )
             row.refresh_from_db()
             self.assertEqual(row.state, "retired")
             self.assertEqual(row.identity, {})

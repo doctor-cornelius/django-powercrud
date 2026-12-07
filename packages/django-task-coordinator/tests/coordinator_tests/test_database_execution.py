@@ -1372,7 +1372,10 @@ class DatabaseExecutionTests(TransactionTestCase):
         """Discover an expired attempt without a cache registry or q2 result."""
         config = CoordinatorConfig(enabled=True, key_namespace="tests", database_alias="default")
         manager = CoordinatorAsyncManager(coordination_config=config)
-        identity = TaskIdentity("unreported", manager.get_manager_spec(), config.to_snapshot(), ExecutionRef(id="unreported"))
+        identity = TaskIdentity(
+            "unreported", manager.get_manager_spec(), config.to_snapshot(),
+            ExecutionRef("q2", "unreported", {"cached": True}),
+        )
         deadline = timezone.now() + timedelta(minutes=1)
         execution = prepare_execution(
             "default", namespace="tests", identity=identity, keys={"resource"},
@@ -1382,7 +1385,11 @@ class DatabaseExecutionTests(TransactionTestCase):
         with guarded_attempt("default", execution.pk, attempt.pk):
             Resource.objects.create(pk="effect")
         Attempt.objects.filter(pk=attempt.pk).update(lease_expires_at=timezone.now() - timedelta(seconds=1))
-        result = manager.cleanup_completed_tasks()
+        with patch("task_coordinator.q2.fetch_cached", return_value=None) as cached_result:
+            self.assertEqual(manager._q2_adapter.lookup(identity.execution).kind, "missing")
+            cached_result.assert_called_once()
+            result = manager.cleanup_completed_tasks()
+            cached_result.assert_called_once()
         self.assertIn("unreported", result["cleaned"], "Manager must discover and release the recovered commit")
         self.assertIsNone(Resource.objects.get(pk="resource").execution_id, "Recovery must safely release ownership")
         execution = Execution.objects.get(pk=identity.execution.id)
