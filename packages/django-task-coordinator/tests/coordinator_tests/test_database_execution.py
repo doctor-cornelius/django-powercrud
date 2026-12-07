@@ -8,7 +8,7 @@ import json
 from threading import Event
 from time import monotonic
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 from uuid import uuid4
 
 from django.db import DatabaseError, OperationalError, connection, connections, transaction
@@ -295,6 +295,41 @@ class DatabaseExecutionTests(TransactionTestCase):
         current_owner = Resource.objects.get(pk="resource")
         self.assertEqual(current_owner.execution_id, replacement.pk, "The replacement must keep its resource")
         self.assertEqual(current_owner.generation, owner.generation, "Cleanup must preserve the replacement generation")
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_recovery_finishes_cleanup_when_progress_cache_delete_fails(self):
+        """Settle required cleanup even when optional progress cannot be removed."""
+        config = CoordinatorConfig(enabled=True, key_namespace="tests", database_alias="default")
+        manager = CoordinatorAsyncManager(coordination_config=config)
+        identity = TaskIdentity("cache-cleanup", manager.get_manager_spec(), config.to_snapshot(),
+                                ExecutionRef(id="cache-cleanup"))
+        deadline = timezone.now() + timedelta(minutes=1)
+        execution = prepare_execution("default", namespace="tests", identity=identity, keys={"resource"},
+                                      queue_deadline=deadline, envelope_deadline=deadline)
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+        with guarded_attempt("default", execution.pk, attempt.pk):
+            pass
+        record_attempt_end("default", execution.pk, attempt.pk)
+        with patch.object(manager._q2_adapter, "resume_database_completion"):
+            manager.cleanup_completed_tasks()
+        execution.refresh_from_db()
+        outcome = execution.evidence["outcome"]
+        Execution.objects.filter(pk=execution.pk).update(
+            evidence={**execution.evidence, "callback_claimed": True},
+        )
+        with (
+            patch.object(type(manager.cache), "delete", side_effect=OSError("progress cache unavailable")),
+            patch.object(CoordinatorAsyncManager, "cleanup_dashboard_data", autospec=True) as cleanup,
+            patch.object(CoordinatorAsyncManager, "complete", autospec=True) as callback,
+        ):
+            result = manager.cleanup_completed_tasks()
+        self.assertIn(identity.task_key, result["cleaned"], "Cache failure must not stop required cleanup")
+        cleanup.assert_called_once_with(ANY, identity.task_key)
+        callback.assert_not_called()
+        execution.refresh_from_db()
+        self.assertFalse(execution.evidence["external_cleanup_pending"])
+        self.assertEqual(execution.evidence["outcome"], outcome)
+        self.assertIs(execution.evidence["callback_claimed"], True)
 
     @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
     def test_guarded_lock_timeout_keeps_connection_and_allows_retry(self):
