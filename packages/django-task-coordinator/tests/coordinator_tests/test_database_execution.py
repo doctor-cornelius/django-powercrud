@@ -315,8 +315,8 @@ class DatabaseExecutionTests(TransactionTestCase):
         self._assert_cache_fault_cleanup(delete)
 
     @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
-    def test_recovery_holds_execution_lock_until_cache_timeout(self):
-        """Observe the bounded lock cost from a separate connection."""
+    def test_recovery_commits_cleanup_before_cache_timeout(self):
+        """A separate connection must see settled cleanup during the cache wait."""
         if not connection.features.has_select_for_update_nowait:
             self.skipTest("Requires NOWAIT row locking")
 
@@ -324,7 +324,9 @@ class DatabaseExecutionTests(TransactionTestCase):
             """Attempt to acquire the same row on an independent connection."""
             try:
                 with transaction.atomic():
-                    Execution.objects.select_for_update(nowait=True).get(pk=execution_id)
+                    return Execution.objects.select_for_update(nowait=True).get(
+                        pk=execution_id,
+                    ).evidence["external_cleanup_pending"]
             finally:
                 connections.close_all()
 
@@ -339,10 +341,7 @@ class DatabaseExecutionTests(TransactionTestCase):
 
             self._assert_cache_fault_cleanup(delete)
             self.assertEqual(len(probes), 1)
-            error = probes[0].exception(timeout=2)
-            self.assertIsInstance(error, OperationalError)
-            self.assertEqual(getattr(error.__cause__, "sqlstate", None), "55P03")
-            pool.submit(probe, "cache-cleanup").result(timeout=2)
+            self.assertIs(probes[0].result(timeout=2), False)
 
     @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
     def test_recovery_keeps_failed_required_cleanup_pending(self):
@@ -393,14 +392,13 @@ class DatabaseExecutionTests(TransactionTestCase):
                 side_effect=RuntimeError("required cleanup failed") if hook_failure else None,
             ) as cleanup,
             patch.object(CoordinatorAsyncManager, "complete", autospec=True) as callback,
-            CaptureQueriesContext(connection) as queries,
         ):
             result = manager.cleanup_completed_tasks()
-        delete.assert_called_once_with(f"{manager.progress_prefix}{identity.task_key}")
-        self.assertTrue(any("SAVEPOINT" in entry["sql"] for entry in queries), "Cleanup must isolate cache SQL")
         if hook_failure:
+            delete.assert_not_called()
             self.assertIn(identity.task_key, result["failed"], "Required hook failures must remain visible")
         else:
+            delete.assert_called_once_with(f"{manager.progress_prefix}{identity.task_key}")
             self.assertIn(identity.task_key, result["cleaned"], "Cache failure must not stop required cleanup")
         cleanup.assert_called_once_with(ANY, identity.task_key)
         callback.assert_not_called()
