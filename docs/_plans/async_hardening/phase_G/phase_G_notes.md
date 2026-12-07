@@ -407,6 +407,20 @@ Reviewer base revision `ad5d9eae`. The canary and inventory are recorded in the 
 
 3. **G5.3 — Verify prerequisites, then delete.** Delete the unreleased WriteGuard app, model and migration outright under Michael’s approved disposition. Verify startup and explicit-use capability checks before removing the fallback. After deletion, audit the final tree and run the full coordinator and PowerCRUD server suites serially through `./runproj exec` and `runtests`. Record pass, skip and failure counts and reasons separately from the reviewer's sandbox results. Phase H owns the actual drain, rehearsal and downstream cutover.
 
+#### G5.3 user-facing refusal wording
+
+Split the custom persistence rejection in `AsyncManager.validate_guarded_callable` from the unsupported-worker rejection. Use “A custom persistence backend cannot be used for background bulk updates.” Keep enforcement at launch and worker admission.
+
+| Location | Other wording to review in G5.3 |
+| --- | --- |
+| PowerCRUD `async_manager.py` | Configured write alias required; legacy guarded handover requires a PostgreSQL write alias. |
+| Coordinator `manager.py` | Guarded handover requires a supported managed bulk writer. |
+| Coordinator `q2.py` | The queued task’s guarded handover policy differs from the worker deployment. |
+| Coordinator `write_protection.py` | The async write protection app is required; run the `task_coordinator_write_guard` migration before queuing bulk writes. |
+| PowerCRUD bulk and async mixins | A guarded background worker is required; custom form or bulk persistence requires a cooperating database write guard. Review clarity while preserving database write protection. |
+
+The Books sample, documentation and manual acceptance setup belong to [Phase H](../0_async_hardening-notes.md#books-custom-backend-and-background-bulk-updates).
+
 ## Recommended implementation sequence
 
 | Chunk | Work and dependencies | Evidence required to advance |
