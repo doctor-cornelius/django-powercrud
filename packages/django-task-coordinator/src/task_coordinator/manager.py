@@ -1353,11 +1353,16 @@ class TaskCoordinator:
                 summary["failed"][task_key] = str(exc)
         from .retirement import retire_execution
 
-        eligible = Execution.objects.using(alias).filter(
-            namespace=config.key_namespace, state="closed",
-            identity__execution__locator__retirement_route__kind__in=["orm", "redis"],
-        ).values_list("task_key", "pk")
-        for task_key, execution_id in list(eligible):
+        try:
+            eligible = list(Execution.objects.using(alias).filter(
+                namespace=config.key_namespace, state="closed",
+                identity__execution__locator__retirement_route__kind__in=["orm", "redis"],
+            ).values_list("task_key", "pk"))
+        except DatabaseError as exc:
+            summary["failed"]["__retirement_discovery__"] = str(exc)
+            log.exception("Retirement discovery failed alias=%s namespace=%s", alias, config.key_namespace)
+            return summary
+        for task_key, execution_id in eligible:
             try:
                 disposition = retire_execution(config, execution_id, self._q2_adapter)
                 if disposition == "retired":

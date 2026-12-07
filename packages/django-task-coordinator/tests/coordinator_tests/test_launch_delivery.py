@@ -150,6 +150,23 @@ class TestLaunchDelivery(TransactionTestCase):
             manager.cleanup_completed_tasks()
             Execution.objects.filter(pk=row.pk).update(closed_at=past)
             manager.cache.set(f"{manager.progress_prefix}{key}", "stale progress")
+            from django.db import DatabaseError
+            from task_coordinator import retirement
+
+            def fail_retirement_discovery(execute, sql, params, many, context):
+                """Fail the retirement query when the database evaluates it."""
+                if "retirement_route" in str(params):
+                    raise DatabaseError("retirement discovery unavailable")
+                return execute(sql, params, many, context)
+
+            with connection.execute_wrapper(fail_retirement_discovery):
+                summary = manager.cleanup_completed_tasks()
+            self.assertIn("unavailable", summary["failed"]["__retirement_discovery__"])
+            with patch.object(retirement, "package_matches", side_effect=ValueError("bad receipt payload")):
+                summary = manager.cleanup_completed_tasks()
+            self.assertIn(f"receipt {receipt} could not be inspected", summary["uncertain"][key])
+            self.assertNotIn(key, summary["failed"])
+            self.assertTrue(OrmQ.objects.filter(pk=receipt).exists(), "An unreadable receipt must be preserved")
             summary = manager.cleanup_completed_tasks()
             self.assertIn("receipt", summary["uncertain"][key], "A dequeued and locked ORM row still blocks retirement")
             deliver(package, receipt, before_monitor=lambda: self.assertFalse(

@@ -260,7 +260,11 @@ At `a15c7b29`, all 248 coordinator tests passed with `./runproj exec 'TASK_COORD
 
 H3 owns the maintenance-window drain and rollback rehearsal. The [Phase H checklist and H4 register](../0_async_hardening-notes.md#phase-h--validate-rehearse-and-release) record how to account for queued, running, retryable, unacknowledged and already-dequeued legacy work, interrupted cleanup, and stranded protection before removing a legacy reader.
 
+The external reviewer cleared G3.4 without blockers. A failed retirement discovery now appears in `failed["__retirement_discovery__"]` and the pass returns its existing summary. An ORM package inspection error identifies the receipt and defers retirement on the affected queue when receipt absence cannot be proved. The receipt remains available for investigation.
+
 ### G4 — Measure resource and query costs
+
+Measure retirement separately on each recovery pass. Discovery issues one namespace-scoped query for closed supported executions, including candidates whose visibility deadline is still in the future. Each candidate incurs an attempt lookup, gate locks where present, and an execution lock and deadline read. Each ORM candidate reaching receipt verification can scan and decode the entire recorded queue, so the worst-case payload work is the sum of queue depths across those candidates. Record discovered and due counts, broker rows inspected, queries by alias, elapsed time and lock hold time for empty, mixed and backlogged queues. Compare passes with no retirement, deferrals and successful compactions. This is a code-path cost estimate pending G4 measurements.
 
 Use comparable datasets and settings for the pinned baseline and the candidate. Include small and large batches, disjoint and overlapping resources, mixed resource types, dynamic descendants, retries, stop and reconciliation. Include checkpoints at ordinary rows and at final commit. F6 counted two logical reservation reads per ordinary row and two plus one per reserved resource at the final checkpoint, with renewal and guard work additional. Measure actual queries and elapsed time rather than assuming logical reads correspond to database calls.
 
