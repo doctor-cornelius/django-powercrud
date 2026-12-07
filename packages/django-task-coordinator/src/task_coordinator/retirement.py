@@ -127,6 +127,8 @@ def retire_execution(config, execution_id, adapter):
                         return "A matching ORM broker receipt remains."
                 except BadSignature:
                     return f"ORM receipt {receipt} has an unverifiable signature."
+                except Exception as exc:
+                    return f"ORM receipt {receipt} could not be inspected ({type(exc).__name__})."
         status = "success" if data.get("covered_effects") == "committed" else "failed"
         unknown = bool(ids and status == "failed" and not identity.execution.locator.get("supports_rollback_evidence"))
         if not outcome and data.get("external_cleanup_pending") is not False:
