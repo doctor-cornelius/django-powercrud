@@ -266,17 +266,19 @@ class DatabaseExecutionTests(TransactionTestCase):
                 connections.close_all()
 
         with patch.object(CoordinatorAsyncManager, "complete", autospec=True) as callback:
-            with ThreadPoolExecutor(max_workers=1) as pool, transaction.atomic():
-                Execution.objects.select_for_update().get(pk=execution.pk)
-                with self.assertLogs("task_coordinator.q2", level="INFO") as captured:
-                    pool.submit(monitor).result(timeout=5)
-                self.assertEqual(len(captured.records), 1, "The monitor must only report the deferral")
-                self.assertIn("deferred to recovery", captured.output[0])
-                self.assertIsNone(captured.records[0].exc_info, "Expected contention must not log a traceback")
-                result = pool.submit(reconcile).result(timeout=5)
-                self.assertIn(identity.task_key, result["uncertain"], "A held cleanup row must defer promptly")
-                self.assertNotIn(identity.task_key, result["cleaned"], "Deferral must not be counted as cleanup")
-            self.assertIsNotNone(manager.cache.get(progress_key), "A deferred pass must leave the progress artifact")
+            # The portable suite still verifies cleanup, expiry, and callback replay.
+            if connection.features.has_select_for_update_nowait:
+                with ThreadPoolExecutor(max_workers=1) as pool, transaction.atomic():
+                    Execution.objects.select_for_update().get(pk=execution.pk)
+                    with self.assertLogs("task_coordinator.q2", level="INFO") as captured:
+                        pool.submit(monitor).result(timeout=5)
+                    self.assertEqual(len(captured.records), 1, "The monitor must only report the deferral")
+                    self.assertIn("deferred to recovery", captured.output[0])
+                    self.assertIsNone(captured.records[0].exc_info, "Expected contention must not log a traceback")
+                    result = pool.submit(reconcile).result(timeout=5)
+                    self.assertIn(identity.task_key, result["uncertain"], "A held cleanup row must defer promptly")
+                    self.assertNotIn(identity.task_key, result["cleaned"], "Deferral must not be counted as cleanup")
+                self.assertIsNotNone(manager.cache.get(progress_key), "A deferred pass must leave the progress artifact")
             with patch.object(manager._q2_adapter, "resume_database_completion", return_value=None):
                 result = manager.cleanup_completed_tasks()
                 self.assertIn(identity.task_key, result["skipped"], "A no-op recovery must be recorded as skipped")
