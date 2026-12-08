@@ -1,7 +1,6 @@
 import json
 import inspect
 import logging
-import pickle
 import uuid
 from collections.abc import Mapping
 from typing import Any, Callable, Hashable, Optional
@@ -25,6 +24,23 @@ from .state import (
 )
 
 log = logging.getLogger(__name__)
+
+
+def _same_json_value(original, decoded):
+    """Compare JSON values without allowing type-changing Python equality."""
+    if type(original) is not type(decoded):
+        return False
+    if isinstance(original, dict):
+        return original.keys() == decoded.keys() and all(
+            type(key) is str and _same_json_value(value, decoded[key])
+            for key, value in original.items()
+        )
+    if isinstance(original, list):
+        return len(original) == len(decoded) and all(
+            _same_json_value(left, right) for left, right in zip(original, decoded)
+        )
+    return original == decoded
+
 
 class TaskCoordinator:
     """Coordinate task keys, shared cache state, progress, and lifecycle events."""
@@ -69,8 +85,6 @@ class TaskCoordinator:
             raise AsyncConfigurationError("Coordinator key_prefixes must be a mapping when defined.")
         if config.key_prefixes is not None:
             unknown_prefixes = set(config.key_prefixes) - {
-                "active_prefix",
-                "conflict_prefix",
                 "conflict_model_prefix",
                 "progress_prefix",
             }
@@ -87,8 +101,6 @@ class TaskCoordinator:
             raise AsyncConfigurationError("TERMINAL_RESULT_TTL must be a positive integer.")
         if isinstance(config.terminal_result_max_bytes, bool) or not isinstance(config.terminal_result_max_bytes, int) or config.terminal_result_max_bytes < 1024:
             raise AsyncConfigurationError("TERMINAL_RESULT_MAX_BYTES must be an integer of at least 1024.")
-        self.active_prefix = prefixes["active_prefix"]
-        self.conflict_prefix = prefixes["conflict_prefix"]
         self.conflict_model_prefix = prefixes["conflict_model_prefix"]
         self.progress_prefix = prefixes["progress_prefix"]
 
@@ -99,8 +111,6 @@ class TaskCoordinator:
             cache_name=self.cache_name,
             key_namespace=self._coordination_config.key_namespace,
             key_prefixes={
-                "active_prefix": self.active_prefix,
-                "conflict_prefix": self.conflict_prefix,
                 "conflict_model_prefix": self.conflict_model_prefix,
                 "progress_prefix": self.progress_prefix,
             },
@@ -143,7 +153,12 @@ class TaskCoordinator:
                 raise AsyncConfigurationError(
                     "The selected manager class path does not resolve to the initialized manager class."
                 )
-            pickle.dumps(manager_config)
+            try:
+                restored_config = json.loads(json.dumps(manager_config, allow_nan=False))
+            except (TypeError, ValueError) as exc:
+                raise AsyncConfigurationError("Manager configuration must be JSON-safe.") from exc
+            if not _same_json_value(manager_config, restored_config):
+                raise AsyncConfigurationError("Manager configuration must survive a JSON round trip unchanged.")
             signature = inspect.signature(type(self).__init__)
             config_parameter = signature.parameters.get("config")
             accepts_config = (
@@ -354,8 +369,6 @@ class TaskCoordinator:
             self._coordination_config.key_namespace, "Coordinator key namespace"
         )
         for prefix_name in (
-            "active_prefix",
-            "conflict_prefix",
             "conflict_model_prefix",
             "progress_prefix",
         ):
@@ -579,49 +592,19 @@ class TaskCoordinator:
 
     def validate_guarded_callable(self, func, args, kwargs, alias):
         """Reject callables without an enforced database write path in this namespace."""
-        raise AsyncConfigurationError("Guarded handover requires a supported managed bulk writer.")
+        raise AsyncConfigurationError("This background bulk operation requires a supported managed writer.")
 
     def get_task_status(self, task_name: str) -> Optional[str]:
-        """Fetch task execution status from django-q2 with blocking wait.
-
-        Args:
-            task_name: The django-q2 task.name.
-
-        Returns:
-            Optional[str]: 'success', 'failed', 'executing', or None if unknown.
-
-        Warning:
-            This method blocks for up to 300 seconds. For UI/request paths,
-            prefer get_task_status_nowait() instead.
-        """
+        """Return authoritative status for the retained coordinator execution."""
         observation = self.get_task_observation(task_name, cache_only=False, wait_ms=300)
         return observation["status"]
 
     def get_task_status_nowait(self, task_name: str) -> Optional[str]:
-        """Fetch task execution status from django-q2 without blocking.
-        NB unless q2 is configured with cached=True, this will hit the db back end
-
-        Args:
-            task_id: The django-q2 task identifier.
-
-        Returns:
-            Optional[str]: self.STATUSES.[SUCCESS, FAILED, IN_PROGRESS, UNKNOWN]
-
-        Note:
-            This method returns immediately and is suitable for UI/request paths.
-        """
+        """Return the current coordinator status without waiting for completion."""
         return self.get_task_observation(task_name, cache_only=False)["status"]
 
     def is_task_complete(self, task_name: str) -> bool:
-        """Return whether the task has finished (success or failure).
-        NB unless q2 is configured with cached=True, this will hit the db back end
-
-        Args:
-            task_name: The django-q2 task identifier task.name.
-
-        Returns:
-            bool: True if success is not null in Task model, else False.
-        """
+        """Report whether the coordinator recorded success or failure."""
         task_status = self.get_task_status_nowait(task_name)
         if task_status in [
             self.STATUSES.SUCCESS,
@@ -1025,11 +1008,9 @@ class TaskCoordinator:
             raise ValueError("task_name cannot be empty")
         progress_key = f"{self.progress_prefix}{task_name}"
         try:
-            from .state import retired_key
-
-            if self.cache.get(retired_key(self.get_coordination_config(), task_name)) is not None:
+            if self.get_task_observation(task_name)["terminal"]:
                 return progress_key
-            self.cache.set(progress_key, self.STATUSES.PENDING, self.progress_ttl)
+            self._progress_cache_call("set", progress_key, self.STATUSES.PENDING, self.progress_ttl)
             log.debug(
                 f"Created progress key for task_name {task_name} (backend {self.cache.__class__.__module__}.{self.cache.__class__.__name__})"
             )

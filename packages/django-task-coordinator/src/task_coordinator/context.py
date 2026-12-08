@@ -106,7 +106,10 @@ def check_task_ownership(*, all_resources=False):
     """Pause or raise if the managed task no longer has confirmed ownership."""
     context = get_current_task()
     if context is not None and context.lease is not None:
-        context.lease.check(all_resources=all_resources)
+        if context.coordination_config and context.coordination_config.database_alias:
+            context.lease.check()
+        else:
+            context.lease.check(all_resources=all_resources)
 
 
 def skip_nested_async() -> bool:

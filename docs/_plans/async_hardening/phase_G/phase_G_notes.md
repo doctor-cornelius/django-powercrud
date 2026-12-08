@@ -431,6 +431,12 @@ Commit 2 removes cache reservations, the active and ownership registries, condit
 
 Commit 2 verification passed 149 coordinator tests on PostgreSQL, 132 focused PowerCRUD server tests and three browser Stop cases. The browser cases cover rollback, commit and unrelated write failure through the durable attempt and real HTTP Stop endpoint.
 
+Commit 3 removes the cached retirement read from `create_progress_key` and resolves inline lock details through the durable resource owner. Inline write admission still uses the database conflict check. Completion requires the retained identity and exact execution and attempt. The old unsigned completion and name-only result readers are retired. Optional q2 result lookup and probe cleanup, progress display, the cache diagnostic and post-commit progress deletion remain.
+
+For the Phase H upgrade guide, manager configuration stored with an execution must round-trip through JSON without changing values or their types. Module-level dashboard formatter functions still work in `format_user`, `format_affected` and `format_payload`. The snapshot stores their import paths and reconstruction verifies they are callable. Sets, tuples, lambdas and other unsupported configuration are refused before enqueue. Subclass formatter methods are unaffected.
+
+Commit 3 passed 145 coordinator tests on PostgreSQL and 139 focused PowerCRUD server tests. The ORM retirement probe has its own test case with no Redis broker dependency. The Redis case still covers queued, dequeued and lost delivery.
+
 ##### G5.3.2 WriteGuard
 
 Before edits, list every `AsyncMixin` branch conditioned on `get_guarded_handover_alias` or `TASK_COORDINATOR_GUARDED_HANDOVER`. Compare current and proposed database-mode behavior with the setting present and absent. Include conflict-check enablement, the fail-closed return from `_check_for_conflicts`, and the form, delete and submission branches. Stop for Michael before editing if any behavior changes. If the behavior matches, delete the unreleased app, model and migration with their remaining references, including the PowerCRUD adapter. Record the comparison and targeted test results for commit 4.

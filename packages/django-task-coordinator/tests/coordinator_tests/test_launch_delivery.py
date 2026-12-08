@@ -87,8 +87,17 @@ class TestLaunchDelivery(TransactionTestCase):
         self.assertIn("matching ORM", manager.cleanup_completed_tasks()["uncertain"][key])
 
     @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
-    def test_retirement_orders_real_broker_receipts_and_late_worker_copies(self):
-        """Exercise expiry and compaction around real ORM and Redis delivery."""
+    def test_retirement_orders_real_orm_receipts_and_late_worker_copies(self):
+        """Exercise receipt disposal and the post-commit lock probe without Redis."""
+        self._check_retirement_receipts(use_redis=False)
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_retirement_orders_real_redis_receipts_and_late_worker_copies(self):
+        """Exercise queued, dequeued and lost Redis deliveries."""
+        self._check_retirement_receipts(use_redis=True)
+
+    def _check_retirement_receipts(self, *, use_redis):
+        """Use one delivery harness for the two broker contracts."""
         from concurrent.futures import ThreadPoolExecutor
         from django.db import connections, transaction
         from django_q.brokers import get_broker
@@ -142,123 +151,126 @@ class TestLaunchDelivery(TransactionTestCase):
                 {"directory": directory},
                 coordination_config=CoordinatorConfig(enabled=True, database_alias="default"),
             )
-            key = manager.launch("coordinator_tests.workers.tracked_progress_worker", directory,
-                                 execution_options={"sync": False, "cached": False})
-            row = Execution.objects.get(task_key=key)
-            self.assertEqual(row.evidence["submission_settlement"], "confirmed")
-            receipt, package = broker.dequeue()[0]
             past = timezone.now() - timedelta(days=2)
-            Execution.objects.filter(pk=row.pk).update(queue_deadline=past, envelope_deadline=past)
-            manager.cleanup_completed_tasks()
-            Execution.objects.filter(pk=row.pk).update(closed_at=past)
-            progress_key = f"{manager.progress_prefix}{key}"
-            manager.cache.set(progress_key, (row.pk, "updating: 1/2"), timeout=None)
-            from django.db import DatabaseError
-            from task_coordinator import retirement
+            if not use_redis:
+                key = manager.launch("coordinator_tests.workers.tracked_progress_worker", directory,
+                                     execution_options={"sync": False, "cached": False})
+                row = Execution.objects.get(task_key=key)
+                self.assertEqual(row.evidence["submission_settlement"], "confirmed")
+                receipt, package = broker.dequeue()[0]
+                Execution.objects.filter(pk=row.pk).update(queue_deadline=past, envelope_deadline=past)
+                manager.cleanup_completed_tasks()
+                Execution.objects.filter(pk=row.pk).update(closed_at=past)
+                progress_key = f"{manager.progress_prefix}{key}"
+                manager.cache.set(progress_key, (row.pk, "updating: 1/2"), timeout=None)
+                from django.db import DatabaseError
+                from task_coordinator import retirement
 
-            def fail_retirement_discovery(execute, sql, params, many, context):
-                """Fail the retirement query when the database evaluates it."""
-                if "retirement_route" in str(params):
-                    raise DatabaseError("retirement discovery unavailable")
-                return execute(sql, params, many, context)
+                def fail_retirement_discovery(execute, sql, params, many, context):
+                    """Fail the retirement query when the database evaluates it."""
+                    if "retirement_route" in str(params):
+                        raise DatabaseError("retirement discovery unavailable")
+                    return execute(sql, params, many, context)
 
-            with connection.execute_wrapper(fail_retirement_discovery):
-                summary = manager.cleanup_completed_tasks()
-            self.assertIn("unavailable", summary["failed"]["__retirement_discovery__"])
-            with patch.object(retirement, "package_matches", side_effect=ValueError("bad receipt payload")):
-                summary = manager.cleanup_completed_tasks()
-            self.assertIn(f"receipt {receipt} could not be inspected", summary["uncertain"][key])
-            self.assertNotIn(key, summary["failed"])
-            self.assertTrue(OrmQ.objects.filter(pk=receipt).exists(), "An unreadable receipt must be preserved")
-            summary = manager.cleanup_completed_tasks()
-            self.assertIn("receipt", summary["uncertain"][key], "A dequeued and locked ORM row still blocks retirement")
-            deliver(package, receipt, before_monitor=lambda: self.assertFalse(
-                OrmQ.objects.filter(pk=receipt).exists(), "Only the verified receipt must be removed",
-            ))
-            with (
-                patch.object(type(manager.cache), "delete", side_effect=OSError("cache unavailable")) as failed_hook_delete,
-                patch.object(ReceiptRecordingManager, "cleanup_dashboard_data", side_effect=RuntimeError("hook failed")),
-            ):
-                summary = manager.cleanup_completed_tasks()
-            self.assertIn(key, summary["failed"])
-            row.refresh_from_db()
-            self.assertEqual(row.state, "closed")
-            self.assertTrue(row.identity)
-            schedule_delete = type(manager._q2_adapter).delete_database_progress_on_commit
-
-            def roll_back_retirement(adapter, cleanup_manager, task_key):
-                """Force rollback after registering the commit callback."""
-                schedule_delete(adapter, cleanup_manager, task_key)
-                raise RuntimeError("retirement transaction rolled back")
-
-            with (
-                patch.object(type(manager.cache), "delete") as rolled_back_delete,
-                patch.object(ReceiptRecordingManager, "cleanup_dashboard_data") as rolled_back_cleanup,
-                patch.object(type(manager._q2_adapter), "delete_database_progress_on_commit",
-                             autospec=True, side_effect=roll_back_retirement),
-            ):
-                summary = manager.cleanup_completed_tasks()
-            rolled_back_delete.assert_not_called()
-            rolled_back_cleanup.assert_called_once_with(key)
-            self.assertIn(key, summary["failed"])
-            row.refresh_from_db()
-            self.assertEqual(row.state, "closed")
-            self.assertTrue(row.identity)
-
-            def probe():
-                """Read the committed marker while the delete is still waiting."""
-                try:
-                    with transaction.atomic():
-                        retired = Execution.objects.select_for_update(nowait=True).get(pk=row.pk)
-                        return retired.state, retired.identity
-                finally:
-                    connections.close_all()
-
-            probes = []
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                def delete(*args):
-                    """Leave stale progress as if the post-commit delete failed."""
-                    waiting = pool.submit(probe)
-                    probes.append(waiting)
-                    waiting.exception(timeout=2)
-                    raise TimeoutError("bounded cache wait")
-
-                with patch.object(type(manager.cache), "delete", side_effect=delete):
+                with connection.execute_wrapper(fail_retirement_discovery):
                     summary = manager.cleanup_completed_tasks()
-                self.assertEqual(len(probes), 1)
-                self.assertEqual(probes[0].result(timeout=2), ("retired", {}))
-            self.assertEqual(summary["cleaned"][key]["reason"], "retired")
-            failed_hook_delete.assert_not_called()
-            row.refresh_from_db()
-            self.assertEqual(row.state, "retired")
-            self.assertEqual(row.identity, {})
-            self.assertTrue(manager.get_task_observation(key)["terminal"])
-            self.assertIsNotNone(manager.cache.get(progress_key))
-            self.assertIsNone(manager.get_task_observation(key)["progress"])
-            with self.assertRaises(SubmissionRejected):
-                manager.launch("coordinator_tests.workers.tracked_progress_worker", directory,
-                               task_key=key, execution_options={"sync": False})
-            deliver(package, receipt)
-            replay_receipt = broker.enqueue(package)
-            deliver(package, replay_receipt)
-            self.assertFalse(OrmQ.objects.filter(pk=replay_receipt).exists(), "A verified retired receipt can be acknowledged")
-            other = manager.launch("coordinator_tests.workers.tracked_progress_worker", directory,
-                                   execution_options={"sync": False})
-            wrong_receipt, _ = broker.dequeue()[0]
-            deliver(package, wrong_receipt)
-            self.assertTrue(OrmQ.objects.filter(pk=wrong_receipt).exists(), f"Preserve the receipt for {other}")
-            self.assertFalse(Task.objects.filter(id=row.pk).exists(), "Late copies must not create q2 results")
-            self.assertEqual(row.attempt_set.count(), 0, "Late copies must never be admitted")
-            self.assertFalse((Path(directory) / "started").exists(), "The callable must never start")
-            self.assertFalse((Path(directory) / f"{key}.completion").exists(), "Late copies cannot invoke completion")
-            self.assertEqual((Path(directory) / f"{key}.cleanup").read_text().splitlines(), ["cleanup"])
-            other_namespace = CoordinatorAsyncManager(coordination_config=CoordinatorConfig(
-                enabled=True, database_alias="default", key_namespace="retirement-independent",
-            ))
-            self.assertEqual(other_namespace.launch(
-                "coordinator_tests.workers.tracked_progress_worker", directory,
-                task_key=key, execution_options={"sync": False},
-            ), key)
+                self.assertIn("unavailable", summary["failed"]["__retirement_discovery__"])
+                with patch.object(retirement, "package_matches", side_effect=ValueError("bad receipt payload")):
+                    summary = manager.cleanup_completed_tasks()
+                self.assertIn(f"receipt {receipt} could not be inspected", summary["uncertain"][key])
+                self.assertNotIn(key, summary["failed"])
+                self.assertTrue(OrmQ.objects.filter(pk=receipt).exists(), "An unreadable receipt must be preserved")
+                summary = manager.cleanup_completed_tasks()
+                self.assertIn("receipt", summary["uncertain"][key], "A dequeued and locked ORM row still blocks retirement")
+                deliver(package, receipt, before_monitor=lambda: self.assertFalse(
+                    OrmQ.objects.filter(pk=receipt).exists(), "Only the verified receipt must be removed",
+                ))
+                with (
+                    patch.object(type(manager.cache), "delete", side_effect=OSError("cache unavailable")) as failed_hook_delete,
+                    patch.object(ReceiptRecordingManager, "cleanup_dashboard_data", side_effect=RuntimeError("hook failed")),
+                ):
+                    summary = manager.cleanup_completed_tasks()
+                self.assertIn(key, summary["failed"])
+                row.refresh_from_db()
+                self.assertEqual(row.state, "closed")
+                self.assertTrue(row.identity)
+                schedule_delete = type(manager._q2_adapter).delete_database_progress_on_commit
+
+                def roll_back_retirement(adapter, cleanup_manager, task_key):
+                    """Force rollback after registering the commit callback."""
+                    schedule_delete(adapter, cleanup_manager, task_key)
+                    raise RuntimeError("retirement transaction rolled back")
+
+                with (
+                    patch.object(type(manager.cache), "delete") as rolled_back_delete,
+                    patch.object(ReceiptRecordingManager, "cleanup_dashboard_data") as rolled_back_cleanup,
+                    patch.object(type(manager._q2_adapter), "delete_database_progress_on_commit",
+                                 autospec=True, side_effect=roll_back_retirement),
+                ):
+                    summary = manager.cleanup_completed_tasks()
+                rolled_back_delete.assert_not_called()
+                rolled_back_cleanup.assert_called_once_with(key)
+                self.assertIn(key, summary["failed"])
+                row.refresh_from_db()
+                self.assertEqual(row.state, "closed")
+                self.assertTrue(row.identity)
+
+                def probe():
+                    """Read the committed marker while the delete is still waiting."""
+                    try:
+                        with transaction.atomic():
+                            retired = Execution.objects.select_for_update(nowait=True).get(pk=row.pk)
+                            return retired.state, retired.identity
+                    finally:
+                        connections.close_all()
+
+                probes = []
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    def delete(*args):
+                        """Leave stale progress as if the post-commit delete failed."""
+                        waiting = pool.submit(probe)
+                        probes.append(waiting)
+                        waiting.exception(timeout=2)
+                        raise TimeoutError("bounded cache wait")
+
+                    with patch.object(type(manager.cache), "delete", side_effect=delete):
+                        summary = manager.cleanup_completed_tasks()
+                    self.assertEqual(len(probes), 1)
+                    self.assertEqual(probes[0].result(timeout=2), ("retired", {}))
+                self.assertEqual(summary["cleaned"][key]["reason"], "retired")
+                failed_hook_delete.assert_not_called()
+                row.refresh_from_db()
+                self.assertEqual(row.state, "retired")
+                self.assertEqual(row.identity, {})
+                self.assertTrue(manager.get_task_observation(key)["terminal"])
+                self.assertIsNotNone(manager.cache.get(progress_key))
+                self.assertIsNone(manager.get_task_observation(key)["progress"])
+                with self.assertRaises(SubmissionRejected):
+                    manager.launch("coordinator_tests.workers.tracked_progress_worker", directory,
+                                   task_key=key, execution_options={"sync": False})
+                deliver(package, receipt)
+                replay_receipt = broker.enqueue(package)
+                deliver(package, replay_receipt)
+                self.assertFalse(OrmQ.objects.filter(pk=replay_receipt).exists(), "A verified retired receipt can be acknowledged")
+                other = manager.launch("coordinator_tests.workers.tracked_progress_worker", directory,
+                                       execution_options={"sync": False})
+                wrong_receipt, _ = broker.dequeue()[0]
+                deliver(package, wrong_receipt)
+                self.assertTrue(OrmQ.objects.filter(pk=wrong_receipt).exists(), f"Preserve the receipt for {other}")
+                self.assertFalse(Task.objects.filter(id=row.pk).exists(), "Late copies must not create q2 results")
+                self.assertEqual(row.attempt_set.count(), 0, "Late copies must never be admitted")
+                self.assertFalse((Path(directory) / "started").exists(), "The callable must never start")
+                self.assertFalse((Path(directory) / f"{key}.completion").exists(), "Late copies cannot invoke completion")
+                self.assertEqual((Path(directory) / f"{key}.cleanup").read_text().splitlines(), ["cleanup"])
+                other_namespace = CoordinatorAsyncManager(coordination_config=CoordinatorConfig(
+                    enabled=True, database_alias="default", key_namespace="retirement-independent",
+                ))
+                self.assertEqual(other_namespace.launch(
+                    "coordinator_tests.workers.tracked_progress_worker", directory,
+                    task_key=key, execution_options={"sync": False},
+                ), key)
+                return
+
             password = os.environ["REDIS_PASSWORD"]
             with patch.multiple(Conf, DJANGO_REDIS=None, REDIS={"host": "redis", "db": 15, "password": password}):
                 redis_queue = f"retirement-{uuid.uuid4().hex}"

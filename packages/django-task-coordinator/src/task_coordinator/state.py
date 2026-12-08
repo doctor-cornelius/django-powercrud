@@ -14,11 +14,6 @@ from .types import (
 )
 
 
-def retired_key(config: CoordinatorConfig, task_key: str) -> str:
-    """Return the compact permanent marker for an expired single-use task key."""
-    return f"{config.key_namespace}:async:task:{task_key}:retired"
-
-
 def get_cleanup_identity(config: CoordinatorConfig, task_key: str) -> TaskIdentity | None:
     """Read an unretired identity even after its public result expires."""
     if config.database_alias is None:

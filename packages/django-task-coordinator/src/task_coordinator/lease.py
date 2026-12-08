@@ -57,13 +57,13 @@ class WorkerLease:
             self.available.set()
             connections.close_all()
 
-    def check(self, *, all_resources=False):
+    def check(self):
         """Pause through uncertain renewal and fail when ownership cannot be verified."""
         while not self.lost.is_set() and monotonic() < self.cutoff:
             if not self.available.wait(max(0, self.cutoff - monotonic())):
                 break
             try:
-                owns = self.reservations.owns(self.task, self.attempt, all_resources=all_resources)
+                owns = self.reservations.owns(self.task, self.attempt)
             except Exception:
                 self.available.clear()
                 self.wake.set()

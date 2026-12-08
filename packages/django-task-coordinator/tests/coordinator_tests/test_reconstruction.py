@@ -154,7 +154,8 @@ class TestManagerReconstruction(SimpleTestCase):
             ManagerSpec(class_path="task_coordinator.tracking.ModelTrackingAsyncManager", config={"record_model_path": "coordinator_testapp.AsyncTaskRecord"}),
             coordination_config=COORDINATOR_CONFIG,
         )
-        self.assertIsInstance(manager.export_manager_config(), AsyncDashboardConfig, "Tracking mappings must be prepared without public resolver imports")
+        self.assertIsInstance(manager._config, AsyncDashboardConfig, "Tracking mappings must be prepared without public resolver imports")
+        self.assertEqual(manager.export_manager_config()["record_model_path"], "coordinator_testapp.AsyncTaskRecord")
 
     def test_falsey_executor_is_retained_when_explicit_or_factory_bound(self):
         """Only None requests a default executor; supplied objects retain identity."""

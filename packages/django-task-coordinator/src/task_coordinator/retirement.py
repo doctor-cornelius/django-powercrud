@@ -133,7 +133,7 @@ def retire_execution(config, execution_id, adapter):
         unknown = bool(ids and status == "failed" and not identity.execution.locator.get("supports_rollback_evidence"))
         manager = None
         if not outcome and data.get("external_cleanup_pending") is not False:
-            manager = adapter.cleanup_database_display(
+            manager = adapter.run_database_cleanup_hooks(
                 identity, status, row.closed_at, canonical_terminal=True,
             )
         AttemptGate.objects.using(alias).filter(pk__in=ids).delete()

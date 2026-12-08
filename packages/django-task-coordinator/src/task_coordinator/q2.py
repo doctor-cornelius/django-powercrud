@@ -86,27 +86,12 @@ def _post_execute_monitor(sender, task=None, **kwargs):
                         worker_kwargs.get("_coordinator_attempt"), receipt,
                     )
                 return
-            saved = None
-            try:
-                model = adapter._load_task_model()
-                candidate = model.objects.filter(id=identity.execution.id, name=identity.task_key).first()
-                if (
-                    identity.coordination.get("database_alias") is None
-                    and candidate is not None and getattr(candidate, "stopped", None) == parsed.get("stopped")
-                ):
-                    saved = candidate
-            except Exception:
-                log.debug("No matching saved q2 result for task %s", identity.task_key, exc_info=True)
-            if saved is not None:
-                raw_task = saved
-            else:
-                values = {
-                    key: value for key, value in parsed.items()
-                    if key in {field.attname for field in adapter._load_task_model()._meta.concrete_fields}
-                }
-                raw_task = adapter._load_task_model()(**values)
-                raw_task._state.adding = True
-                raw_task._state.db = None
+            model = adapter._load_task_model()
+            values = {
+                key: value for key, value in parsed.items()
+                if key in {field.attname for field in model._meta.concrete_fields}
+            }
+            raw_task = model(**values)
         adapter.dispatch_completion(raw_task)
     except Exception:
         log.exception("Coordinator monitor receiver failed; q2 result handling continues")
@@ -1207,31 +1192,6 @@ class Q2Adapter:
         except Exception as exc:
             return ResultLookup(kind="unavailable", reason=str(exc))
 
-    def lookup_legacy_name(
-        self,
-        task_key: str,
-        *,
-        wait_ms: int = 0,
-        orm_only: bool = False,
-        raise_errors: bool = False,
-    ) -> ResultLookup:
-        """Look up a task by its legacy q2 name, optionally using ORM only."""
-        try:
-            if orm_only:
-                raw_task = self._load_task_model().objects.filter(name=task_key).first()
-            else:
-                raw_task = fetch(task_key, wait=wait_ms)
-            if raw_task is None:
-                return ResultLookup(kind="missing")
-            return ResultLookup(
-                kind="found",
-                completion=self.to_completion(raw_task, task_key=task_key),
-            )
-        except Exception as exc:
-            if raise_errors:
-                raise
-            return ResultLookup(kind="unavailable", reason=str(exc))
-
     def parse_task_kwargs(self, raw_task: object) -> dict[str, Any]:
         """Parse q2's dict or serialized kwargs using legacy parser order."""
         raw_kwargs = getattr(raw_task, "kwargs", None)
@@ -1248,20 +1208,10 @@ class Q2Adapter:
                 except Exception:
                     continue
         log.debug(
-            "Could not parse q2 kwargs for task %s; using legacy manager fallback",
+            "Could not parse q2 kwargs for task %s",
             getattr(raw_task, "name", "unknown"),
         )
         return {}
-
-    def extract_manager_metadata(
-        self, raw_task: object
-    ) -> tuple[str | None, dict[str, Any] | None]:
-        """Return the legacy manager path and dict-only manager config."""
-        kwargs = self.parse_task_kwargs(raw_task)
-        manager_config = kwargs.get("manager_config")
-        if not isinstance(manager_config, dict):
-            manager_config = None
-        return kwargs.get("manager_class"), manager_config
 
     def resume_database_completion(self, identity, attempt):
         """Resume completion using the admitted outcome and retained manager."""
@@ -1293,7 +1243,7 @@ class Q2Adapter:
         )
         return self.dispatch_completion(self._unsaved_task(completion, identity))
 
-    def cleanup_database_display(self, identity, status, timestamp, *, canonical_terminal, manager=None):
+    def run_database_cleanup_hooks(self, identity, status, timestamp, *, canonical_terminal, manager=None):
         """Run required external cleanup and return the manager for cache deletion."""
         if manager is None:
             from .config import CoordinatorConfig
@@ -1380,7 +1330,7 @@ class Q2Adapter:
                 row = lock_completion_execution(matching)
                 if row and row.evidence.get("external_cleanup_pending") in (True, "running"):
                     record = row.evidence["outcome"]
-                    self.cleanup_database_display(
+                    self.run_database_cleanup_hooks(
                         identity, record["status"], parse_datetime(record["finished_at"]),
                         canonical_terminal=True, manager=manager,
                     )
@@ -1394,88 +1344,42 @@ class Q2Adapter:
         if published or claimed or cleaned:
             return "settled"
 
-    def dispatch_completion(
-        self,
-        raw_task: object,
-        *,
-        legacy_factory: Callable[[str | None, dict[str, Any] | None], object] | None = None,
-    ) -> None:
-        """Dispatch either snapshot-based core completion or a legacy raw task."""
+    def dispatch_completion(self, raw_task: object) -> None:
+        """Dispatch completion only for the exact durable execution and attempt."""
         completion = self.to_completion(raw_task)
         task_key = completion.task_key
         kwargs = self.parse_task_kwargs(raw_task)
         identity_mapping = kwargs.get("_coordinator_identity")
-        if identity_mapping is not None:
-            identity = TaskIdentity.from_mapping(identity_mapping)
-            from .config import CoordinatorConfig
-            from .reconstruction import construct_manager
-            from .state import get_identity
+        if identity_mapping is None:
+            return
+        identity = TaskIdentity.from_mapping(identity_mapping)
+        from .config import CoordinatorConfig
+        from .reconstruction import construct_manager
+        from .state import get_identity
 
-            if identity.task_key != task_key:
-                raise AsyncConfigurationError("q2 completion task name does not match retained identity.")
-            config = CoordinatorConfig.from_snapshot(identity.coordination)
-            if not config.database_alias or config.database_alias != getattr(settings, "TASK_COORDINATOR_DATABASE_ALIAS", None):
-                raise AsyncConfigurationError("q2 completion requires the configured coordinator database.")
-            task_execution_id = completion.execution.id if completion.execution else None
-            retained = get_identity(config, identity.task_key)
-            if retained != identity:
-                if config.database_alias and task_execution_id == identity.execution.id:
-                    from .retirement import marker
+        if identity.task_key != task_key:
+            raise AsyncConfigurationError("q2 completion task name does not match retained identity.")
+        config = CoordinatorConfig.from_snapshot(identity.coordination)
+        if not config.database_alias or config.database_alias != getattr(settings, "TASK_COORDINATOR_DATABASE_ALIAS", None):
+            raise AsyncConfigurationError("q2 completion requires the configured coordinator database.")
+        task_execution_id = completion.execution.id if completion.execution else None
+        retained = get_identity(config, identity.task_key)
+        if retained != identity:
+            if config.database_alias and task_execution_id == identity.execution.id:
+                from .retirement import marker
 
-                    retired = marker(config.database_alias, config.key_namespace, identity.task_key)
-                    if retired and retired["id"] == identity.execution.id:
-                        return
-                raise AsyncConfigurationError("q2 completion identity is missing, expired, or mismatched.")
-            if task_execution_id is not None and str(task_execution_id) != identity.execution.id:
-                raise AsyncConfigurationError("q2 completion execution does not match retained identity.")
-            attempt = kwargs.get("_coordinator_attempt")
-            manager = construct_manager(
-                identity.manager, coordination_config=config, executor=self, legacy=False,
-                prepare_config=lambda manager_cls, value: manager_cls.prepare_manager_config(value),
-            )
-            return self._dispatch_database_completion(manager, identity, attempt, completion, raw_task)
-        snapshot = kwargs.get("_coordinator_config")
-        if isinstance(snapshot, dict):
-            from .config import CoordinatorConfig
-            from .reconstruction import construct_manager
-            from .types import ManagerSpec
-
-            manager_path = kwargs.get("manager_class")
-            manager_config = kwargs.get("manager_config")
-            config = CoordinatorConfig.from_snapshot(snapshot)
-            manager = construct_manager(
-                ManagerSpec(class_path=manager_path, config=manager_config),
-                coordination_config=config,
-                executor=self,
-                legacy=True,
-                fallback_class_path="task_coordinator.manager.TaskCoordinator",
-                prepare_config=lambda manager_cls, value: manager_cls.prepare_manager_config(value)
-                if hasattr(manager_cls, "prepare_manager_config")
-                else value,
-            )
-        else:
-            manager_path, manager_config = self.extract_manager_metadata(raw_task)
-            if legacy_factory is None:
-                from .config import CoordinatorConfig
-                from .reconstruction import construct_manager
-                from .types import ManagerSpec
-
-                manager = construct_manager(
-                    ManagerSpec(class_path=manager_path, config=manager_config),
-                    coordination_config=CoordinatorConfig(),
-                    executor=self,
-                    legacy=True,
-                    fallback_class_path="task_coordinator.manager.TaskCoordinator",
-                )
-            else:
-                manager = legacy_factory(manager_path, manager_config)
-
-        completion_style = getattr(manager, "completion_style", "legacy")
-        if completion_style == "core":
-            manager.complete(self.to_completion(raw_task, task_key=task_key))
-        else:
-            manager.handle_task_completion(raw_task, task_key)
-
+                retired = marker(config.database_alias, config.key_namespace, identity.task_key)
+                if retired and retired["id"] == identity.execution.id:
+                    return
+            raise AsyncConfigurationError("q2 completion identity is missing, expired, or mismatched.")
+        if task_execution_id is not None and str(task_execution_id) != identity.execution.id:
+            raise AsyncConfigurationError("q2 completion execution does not match retained identity.")
+        attempt = kwargs.get("_coordinator_attempt")
+        manager = construct_manager(
+            identity.manager, coordination_config=config, executor=self, legacy=False,
+            prepare_config=lambda manager_cls, value: manager_cls.prepare_manager_config(value),
+        )
+        return self._dispatch_database_completion(manager, identity, attempt, completion, raw_task)
 
     def probe(self, *, timeout_ms: int | None = None) -> bool:
         """Run a q2 task/result probe; synchronous mode may execute it inline."""

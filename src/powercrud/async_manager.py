@@ -232,17 +232,19 @@ class AsyncManager(TaskCoordinator):
         from .async_write_protection import validate_write_protection
         from .tasks import bulk_delete_task, bulk_update_task
 
+        if kwargs.get("bulk_update_persistence_backend_path"):
+            raise AsyncConfigurationError("A custom persistence backend cannot be used for background bulk updates.")
         if func not in (
             bulk_delete_task, bulk_update_task,
             "powercrud.tasks.bulk_delete_task", "powercrud.tasks.bulk_update_task",
-        ) or kwargs.get("bulk_update_persistence_backend_path"):
-            raise AsyncConfigurationError("Guarded handover requires the built-in PowerCRUD bulk write path.")
+        ):
+            raise AsyncConfigurationError("Background bulk updates require a built-in PowerCRUD worker.")
         model = apps.get_model(args[0] if args else kwargs.get("model_path"))
         if router.db_for_write(model) != alias:
-            raise AsyncConfigurationError("Guarded handover requires the configured write alias.")
+            raise AsyncConfigurationError("Background bulk writes must use the configured coordinator write database.")
         legacy = self.get_coordination_config().database_alias is None
         if legacy and connections[alias].vendor != "postgresql":
-            raise AsyncConfigurationError("Legacy guarded handover requires a PostgreSQL write alias.")
+            raise AsyncConfigurationError("The configured write database cannot enforce legacy guarded handover.")
         if legacy:
             validate_write_protection(model, required=True)
 
@@ -280,13 +282,12 @@ class AsyncManager(TaskCoordinator):
         if config is not None and isinstance(config, dict):
             try:
                 from powercrud.async_dashboard import (
-                    AsyncDashboardConfig,
                     ModelTrackingAsyncManager,
                 )
             except ImportError:
                 return config
             if issubclass(manager_cls, ModelTrackingAsyncManager):
-                return AsyncDashboardConfig(**config)
+                return manager_cls.prepare_manager_config(config)
         return config
 
     def grant_async_task_access(self, request, identity, action):

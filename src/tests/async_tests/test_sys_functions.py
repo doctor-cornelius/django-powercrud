@@ -19,7 +19,6 @@ class AsyncManagerTestMixin:
     def setUp(self):
         super().setUp()
         self.async_manager = AsyncManager()
-        self.async_manager.cache.delete(self.async_manager.active_prefix)
         self.async_manager.cache.clear()
 
 

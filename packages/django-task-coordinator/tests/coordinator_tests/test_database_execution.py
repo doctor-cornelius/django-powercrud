@@ -245,7 +245,8 @@ class DatabaseExecutionTests(TransactionTestCase):
         evidence["outcome"]["expires_at"] = expired
         evidence.update(callback_claimed=True, external_cleanup_pending="running")
         Execution.objects.filter(pk=execution.pk).update(evidence=evidence)
-        progress_key = manager.create_progress_key(identity.task_key)
+        progress_key = f"{manager.progress_prefix}{identity.task_key}"
+        manager.cache.set(progress_key, manager.STATUSES.PENDING, manager.progress_ttl)
         raw_task = manager._q2_adapter._unsaved_task(
             Completion(task_key=identity.task_key, execution=identity.execution, attempt=attempt.pk, success=True),
             identity,

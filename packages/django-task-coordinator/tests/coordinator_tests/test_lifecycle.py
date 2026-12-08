@@ -95,26 +95,6 @@ class TestTask3ProgressIntegration(AsyncManagerTestMixin, TestCase):
         self.assertEqual(kwargs["status"], self.async_manager.STATUSES.IN_PROGRESS)
         self.assertEqual(kwargs["message"], "50% complete")
 
-class TestAsyncHookHelpers(TestCase):
-    def test_extract_manager_class_from_dict_kwargs(self):
-        task = SimpleNamespace(
-            name="dummy",
-            kwargs={"manager_class": "coordinator_tests.managers.CoordinatorAsyncManager"},
-        )
-        path, _config = Q2Adapter().extract_manager_metadata(task)
-        self.assertEqual(path, "coordinator_tests.managers.CoordinatorAsyncManager")
-
-    def test_extract_manager_class_from_serialized_kwargs(self):
-        json_payload = '{"manager_class": "coordinator_tests.managers.CoordinatorAsyncManager"}'
-        task = SimpleNamespace(name="dummy", kwargs=json_payload)
-        path, _config = Q2Adapter().extract_manager_metadata(task)
-        self.assertEqual(path, "coordinator_tests.managers.CoordinatorAsyncManager")
-
-    def test_extract_manager_class_returns_none_for_unparseable_payload(self):
-        task = SimpleNamespace(name="dummy", kwargs="not valid json")
-        path, _config = Q2Adapter().extract_manager_metadata(task)
-        self.assertIsNone(path)
-
 class TestModelTrackingAsyncManager(AsyncManagerTestMixin, TestCase):
     def setUp(self):
         super().setUp()

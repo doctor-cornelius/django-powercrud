@@ -18,11 +18,6 @@ def requester(user):
     return None
 
 
-def submission_access_key(manager, task_name):
-    """Locate the temporary owner record used before a deferred submission."""
-    return f"{manager.progress_prefix}{task_name}:submission-access"
-
-
 def can_access_task(manager, request, identity, action):
     """Check ownership or an explicit application grant for one action."""
     actor = requester(getattr(request, "user", None))

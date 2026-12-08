@@ -387,7 +387,7 @@ class DatabaseLeaseReservations:
         """Renew the matching execution and attempt."""
         return renew_attempt(self.alias, self.execution_id, attempt, ttl=self.ttl)
 
-    def owns(self, task, attempt, *, all_resources=True):
+    def owns(self, task, attempt):
         """Read exact current attempt and ownership without acquiring locks."""
         try:
             check_attempt(self.alias, self.execution_id, attempt)

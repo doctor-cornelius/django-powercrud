@@ -170,37 +170,20 @@ assert not Q2Adapter.is_available()
             with self.assertRaisesRegex(AsyncConfigurationError, "post_execute_in_worker signals is required"):
                 Q2Adapter().validate_configuration()
 
-    def test_snapshot_completion_reconstructs_core_manager(self):
-        """Snapshot submissions complete through the selected internal manager."""
-        CompletionRecordingManager.completions.clear()
-        CompletionRecordingManager.instances.clear()
-        config = CoordinatorConfig(cache_name="default", key_namespace="completion-snapshot", progress_ttl=31)
-        application_config = ("application", frozenset({1, 2}))
-        task = SimpleNamespace(
-            name="logical-key",
-            id="execution-id",
-            success=True,
-            result={"ok": True},
-            kwargs={
-                "manager_class": (
-                    f"{CompletionRecordingManager.__module__}."
-                    f"{CompletionRecordingManager.__qualname__}"
-                ),
-                "manager_config": application_config,
-                "_coordinator_config": config.to_snapshot(),
-            },
-        )
-        adapter = Q2Adapter()
-        adapter.dispatch_completion(task)
-        self.assertEqual(len(CompletionRecordingManager.completions), 1)
-        completion = CompletionRecordingManager.completions[0]
-        self.assertEqual(completion.task_key, "logical-key")
-        self.assertEqual(completion.execution.id, "execution-id")
-        self.assertEqual(completion.result, {"ok": True})
-        manager = CompletionRecordingManager.instances[0]
-        self.assertEqual(manager.get_coordination_config().to_snapshot(), config.to_snapshot(), "Completion must use the supplied snapshot rather than suite defaults")
-        self.assertIs(manager.export_manager_config(), application_config, "Core completion must retain supported Python application config")
-        self.assertIs(manager._q2_adapter, adapter, "Completion reconstruction must bind the dispatching adapter")
+    def test_launch_refuses_non_json_manager_configuration(self):
+        """Refuse both unencodable data and values JSON would silently change."""
+        from task_coordinator.exceptions import AsyncConfigurationError
+
+        for config in (("application", frozenset({1, 2})), {"nested": [("tuple",)]}):
+            manager = CompletionRecordingManager()
+            with (
+                self.subTest(config=config),
+                patch.object(manager, "export_manager_config", return_value=config),
+                patch("task_coordinator.q2.async_task") as enqueue,
+            ):
+                with self.assertRaisesRegex(AsyncConfigurationError, "JSON"):
+                    manager.launch("coordinator_tests.workers.simple_test_worker")
+                enqueue.assert_not_called()
 
     @patch("task_coordinator.q2.async_task")
     def test_submit_preserves_direct_call_options_and_distinct_ids(self, async_task):
@@ -293,8 +276,6 @@ assert not Q2Adapter.is_available()
         unavailable = adapter.lookup(ExecutionRef(id="exec"))
         self.assertEqual(unavailable.kind, "unavailable")
         self.assertEqual(unavailable.reason, "backend unavailable")
-        with self.assertRaisesRegex(RuntimeError, "backend unavailable"):
-            adapter.lookup_legacy_name("logical", raise_errors=True)
 
     @patch("task_coordinator.q2.fetch_cached")
     def test_cached_reference_uses_cached_lookup(self, fetch_cached):
@@ -320,18 +301,6 @@ assert not Q2Adapter.is_available()
 
         factory.assert_called_once_with()
         fetch_cached.assert_called_once_with("exec", broker=broker)
-
-    @patch("task_coordinator.q2.task_model")
-    def test_legacy_name_lookup_orm_only(self, task_model):
-        """Cleanup lookup uses the ORM task name query and normalized result."""
-        task_model.return_value.objects.filter.return_value.first.return_value = (
-            SimpleNamespace(name="logical", id="exec", success=True, result=1)
-        )
-
-        lookup = Q2Adapter().lookup_legacy_name("logical", orm_only=True)
-
-        task_model.return_value.objects.filter.assert_called_once_with(name="logical")
-        self.assertEqual(lookup.completion.result, 1)
 
     @patch("task_coordinator.q2.task_model")
     @patch("task_coordinator.q2.fetch")

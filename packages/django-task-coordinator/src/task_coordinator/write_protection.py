@@ -101,7 +101,7 @@ def bulk_write_transaction(model, ids, *, using):
             selected = tuple(ids() if callable(ids) else ids)
             context.protect_resources(model._meta.label_lower, selected)
             yield
-            check_write_checkpoint(all_resources=True)
+            check_write_checkpoint()
         return
     guard_enabled = apps.is_installed(APP_NAME)
     handover_alias = guarded_handover_alias(context.coordination_config) if context.coordination_config else None
