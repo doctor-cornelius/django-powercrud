@@ -15,12 +15,12 @@ class TestCoordinatorConfig(SimpleTestCase):
             key_namespace="app-work",
             conflict_ttl=0,
             progress_ttl=15,
-            cleanup_grace_period=29,
-            max_task_duration=None,
             key_prefixes={"active_prefix": "custom:active"},
         )
         snapshot = config.to_snapshot()
-        restored = CoordinatorConfig.from_snapshot(snapshot)
+        restored = CoordinatorConfig.from_snapshot({
+            **snapshot, "cleanup_grace_period": 29, "max_task_duration": None,
+        })
         assert snapshot["version"] == 1, "Snapshots must carry the specified version"
         assert restored.to_snapshot() == snapshot, "A version-1 snapshot must preserve its effective values"
         assert snapshot["key_prefixes"] == {

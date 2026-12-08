@@ -78,8 +78,6 @@ class CoordinatorConfig:
     key_prefixes: dict[str, str] | None = None
     conflict_ttl: int = 3600
     progress_ttl: int = 7200
-    cleanup_grace_period: int = 86400
-    max_task_duration: int | None = 3600
     terminal_result_ttl: int = 86400
     terminal_result_max_bytes: int = 16384
     database_alias: str | None = None
@@ -116,8 +114,6 @@ class CoordinatorConfig:
             "key_prefixes",
             "conflict_ttl",
             "progress_ttl",
-            "cleanup_grace_period",
-            "max_task_duration",
             "terminal_result_ttl",
             "terminal_result_max_bytes",
             "database_alias",

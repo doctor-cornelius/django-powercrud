@@ -99,8 +99,6 @@ class TaskCoordinator:
         self._qcluster_settings_override = None
         self.conflict_ttl = config.conflict_ttl
         self.progress_ttl = config.progress_ttl
-        self.cleanup_grace_period = config.cleanup_grace_period
-        self.max_task_duration = config.max_task_duration
         if isinstance(config.terminal_result_ttl, bool) or not isinstance(config.terminal_result_ttl, int) or config.terminal_result_ttl <= 0:
             raise AsyncConfigurationError("TERMINAL_RESULT_TTL must be a positive integer.")
         if isinstance(config.terminal_result_max_bytes, bool) or not isinstance(config.terminal_result_max_bytes, int) or config.terminal_result_max_bytes < 1024:
@@ -124,8 +122,6 @@ class TaskCoordinator:
             },
             conflict_ttl=self.conflict_ttl,
             progress_ttl=self.progress_ttl,
-            cleanup_grace_period=self.cleanup_grace_period,
-            max_task_duration=self.max_task_duration,
             terminal_result_ttl=self._coordination_config.terminal_result_ttl,
             terminal_result_max_bytes=self._coordination_config.terminal_result_max_bytes,
             database_alias=self._coordination_config.database_alias,
@@ -404,8 +400,6 @@ class TaskCoordinator:
             self._validate_lifetime("CONFLICT_TTL", self.conflict_ttl, optional=True)
             if call is not None and not self.conflict_ttl:
                 raise AsyncConfigurationError("CONFLICT_TTL must be positive for managed launches.")
-            self._validate_lifetime("CLEANUP_GRACE_PERIOD", self.cleanup_grace_period, optional=True)
-            self._validate_lifetime("MAX_TASK_DURATION", self.max_task_duration, optional=True)
         else:
             from .config import database_timing
 

@@ -419,6 +419,14 @@ Use capability-based wording in edited docs and messages. Coordination uses the 
 2. Remove the cache coordination store, conditional cache operations and their runtime callers. Trace remaining cache uses against the G5.1 inventory, including optional progress display and q2 result retrieval. Send Michael that trace in a short inline update after commit 2 and continue unless a test failure or stop condition requires a pause.
 3. Remove legacy readers and helpers, including the cached retirement check in `create_progress_key`. Remove the unused database-path `all_resources` argument and preserve ownership checks. Apply the [custom-backend refusal wording](#g53-user-facing-refusal-wording) and review the remaining messages. Consider renaming `cleanup_database_display` in this cleanup and covering the retirement lock probe with an ORM-broker-only test. The chunk ends with three tested commits and the inventory trace.
 
+Phase H upgrade guide record for commit 1:
+
+| Removed setting | Former consumers | Current control |
+| --- | --- | --- |
+| `CLEANUP_GRACE_PERIOD` | PowerCRUD defaults and manager config, legacy lifetime validation and startup notice W004 | `TASK_COORDINATOR_TIMING["UNRESOLVED_LIMIT"]` |
+| `MAX_TASK_DURATION` | PowerCRUD defaults and manager config, legacy lifetime validation and startup notice W005 | Worker timeout in `Q_CLUSTER` |
+| `CLEANUP_SCHEDULE_INTERVAL` | PowerCRUD defaults and the manager's advisory interval attribute | `TASK_COORDINATOR_TIMING["RECOVERY_INTERVAL"]` drives the recovery schedule |
+
 ##### G5.3.2 WriteGuard
 
 Before edits, list every `AsyncMixin` branch conditioned on `get_guarded_handover_alias` or `TASK_COORDINATOR_GUARDED_HANDOVER`. Compare current and proposed database-mode behavior with the setting present and absent. Include conflict-check enablement, the fail-closed return from `_check_for_conflicts`, and the form, delete and submission branches. Stop for Michael before editing if any behavior changes. If the behavior matches, delete the unreleased app, model and migration with their remaining references, including the PowerCRUD adapter. Record the comparison and targeted test results for commit 4.

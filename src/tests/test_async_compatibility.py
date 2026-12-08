@@ -263,8 +263,6 @@ class TestAsyncCompatibility(TestCase):
         self.assertFalse(manager._coordination_config.enabled)
         self.assertEqual(manager.conflict_ttl, 0)
         self.assertIsNone(manager.progress_ttl)
-        self.assertEqual(manager.cleanup_grace_period, 0)
-        self.assertEqual(manager.max_task_duration, 0)
 
     def test_public_manager_rechecks_current_launch_enablement(self):
         """A manager created while enabled must honor a later disable before launch."""

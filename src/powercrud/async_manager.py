@@ -47,12 +47,6 @@ def _powercrud_coordination_config():
             cache_name=get_powercrud_setting("CACHE_NAME", DEFAULTS["CACHE_NAME"]),
             conflict_ttl=get_powercrud_setting("CONFLICT_TTL", DEFAULTS["CONFLICT_TTL"]),
             progress_ttl=get_powercrud_setting("PROGRESS_TTL", DEFAULTS["PROGRESS_TTL"]),
-            cleanup_grace_period=get_powercrud_setting(
-                "CLEANUP_GRACE_PERIOD", DEFAULTS["CLEANUP_GRACE_PERIOD"]
-            ),
-            max_task_duration=get_powercrud_setting(
-                "MAX_TASK_DURATION", DEFAULTS["MAX_TASK_DURATION"]
-            ),
             terminal_result_ttl=get_powercrud_setting(
                 "TERMINAL_RESULT_TTL", DEFAULTS["TERMINAL_RESULT_TTL"]
             ),
@@ -73,9 +67,6 @@ class AsyncManager(TaskCoordinator):
         """Build a public manager with an explicit or translated configuration."""
         require_coordinator()
         try:
-            self.cleanup_schedule_interval = get_powercrud_setting(
-                "CLEANUP_SCHEDULE_INTERVAL", DEFAULTS["CLEANUP_SCHEDULE_INTERVAL"]
-            )
             self._probe_timeout_ms = get_powercrud_setting(
                 "QCLUSTER_PROBE_TIMEOUT_MS", DEFAULTS["QCLUSTER_PROBE_TIMEOUT_MS"]
             )

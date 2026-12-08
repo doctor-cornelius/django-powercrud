@@ -218,3 +218,17 @@ def test_handle_async_bulk_update_passes_persistence_backend_kwargs(monkeypatch)
     }, (
         "Async bulk launch should pass the configured bulk update persistence backend config into the worker payload."
     )
+def test_async_startup_requires_a_coordinator_database_alias(settings):
+    """Report the missing alias only when background coordination is enabled."""
+    from django.core.checks import Tags, registry
+    from powercrud.apps import check_async_database_alias
+
+    settings.TASK_COORDINATOR_DATABASE_ALIAS = None
+    assert check_async_database_alias in registry.registry.get_checks(), "Startup must register the alias check"
+    assert Tags.database in check_async_database_alias.tags, "Database checks must include the alias check"
+
+    settings.POWERCRUD_SETTINGS = {"ASYNC_ENABLED": True}
+    assert [error.id for error in check_async_database_alias()] == ["powercrud.E001"], "Enabled coordination must require an alias"
+
+    settings.POWERCRUD_SETTINGS = {"ASYNC_ENABLED": False}
+    assert not check_async_database_alias(), "Synchronous-only PowerCRUD must work without an alias"

@@ -140,9 +140,6 @@ POWERCRUD_SETTINGS = {
     "ASYNC_ENABLED": True,
     "CONFLICT_TTL": 3600,  # 1 hour
     "PROGRESS_TTL": 7200,  # 2 hours
-    "CLEANUP_GRACE_PERIOD": 86400,  # 24 hours
-    "MAX_TASK_DURATION": 3600,  # For detecting stuck tasks
-    "CLEANUP_SCHEDULE_INTERVAL": 300,  # 5 minutes for scheduled cleanup
     "CACHE_NAME": "powercrud_async",  # Which cache from CACHES to use for conflict/progress
     "QCLUSTER_PROBE_TIMEOUT_MS": 1500,
 }
