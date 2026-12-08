@@ -36,7 +36,7 @@ def read_pending_task(manager, task_name):
     """Read the owner and exact row identity of an unpromoted submission."""
     config = manager.get_coordination_config()
     if config.database_alias is None:
-        return None, manager.cache.get(submission_access_key(manager, task_name))
+        return None, None
     from task_coordinator.models import PendingAccess
 
     return PendingAccess.objects.using(config.database_alias).filter(

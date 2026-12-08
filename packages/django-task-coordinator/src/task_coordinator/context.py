@@ -114,9 +114,7 @@ def skip_nested_async() -> bool:
     return get_current_task() is not None
 
 
-def register_descendant_conflicts(
-    model_path: str, ids: Iterable[Hashable], *, manager_factory
-) -> None:
+def register_descendant_conflicts(model_path: str, ids: Iterable[Hashable]) -> None:
     """
     Register descendant objects in the conflict store under the current task.
 
@@ -141,20 +139,8 @@ def register_descendant_conflicts(
     except Exception:
         pass
 
-    if context.coordination_config and context.coordination_config.database_alias:
-        if context.protect_resources is None:
-            from .exceptions import DescendantConflictError
-
-            raise DescendantConflictError("Descendant protection requires the open coordinator transaction.")
-        context.protect_resources(model_label, id_set)
-        return
-
-    manager = context.manager if context.manager is not None else manager_factory()
-    if manager.add_conflict_ids(context.task_name, {model_label: id_set}) is False:
+    if context.protect_resources is None:
         from .exceptions import DescendantConflictError
 
-        raise DescendantConflictError(
-            f"Could not register descendant conflicts for task {context.task_name!r}."
-        )
-    if context.protect_resources is not None:
-        context.protect_resources(model_label, id_set)
+        raise DescendantConflictError("Descendant protection requires the open coordinator transaction.")
+    context.protect_resources(model_label, id_set)

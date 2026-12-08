@@ -188,7 +188,6 @@ class AsyncManager(TaskCoordinator):
             "manager_config": manager_config,
             "_coordinator_config": coordinator_snapshot,
         })
-        from .async_write_protection import APP_NAME, validate_write_protection
         from .tasks import bulk_delete_task, bulk_update_task
 
         if func in (bulk_delete_task, "powercrud.tasks.bulk_delete_task"):
@@ -205,9 +204,6 @@ class AsyncManager(TaskCoordinator):
             except (AttributeError, LookupError, TypeError, ValueError) as exc:
                 raise AsyncConfigurationError("Built-in bulk tasks require a valid model label.") from exc
             subject = {"model": model._meta.label_lower, "operation": operation}
-            if self.get_coordination_config().database_alias is None and apps.is_installed(APP_NAME):
-                validate_write_protection(model)
-                worker_kwargs["_require_write_protection"] = True
         options["task_name"] = key
         return self._launch(
             TaskCall(

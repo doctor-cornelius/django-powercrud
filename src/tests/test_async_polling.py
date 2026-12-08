@@ -11,24 +11,10 @@ from django.test import RequestFactory, TestCase
 from django.utils import timezone
 
 from powercrud.async_manager import AsyncManager
-from powercrud.async_progress import can_access_task, progress_view, requester, submission_access_key
+from powercrud.async_progress import can_access_task, progress_view, requester
+from django.test import override_settings
 from task_coordinator.config import CoordinatorConfig
 from task_coordinator.types import ExecutionRef, TaskIdentity
-
-
-def polling_worker(task_key, **kwargs):
-    """Complete a synchronous q2 delivery for the terminal polling check."""
-    return "done"
-
-
-def failing_polling_worker(task_key, **kwargs):
-    """Return a failure containing private diagnostics for the HTTP filter test."""
-    from task_coordinator.types import BusinessOutcome
-
-    return BusinessOutcome(
-        status="failed", message="private worker message", errors=["private traceback"],
-        processed_count=0, total_count=2,
-    )
 
 
 class AsyncManagerTestMixin:
@@ -39,7 +25,7 @@ class AsyncManagerTestMixin:
         self.async_manager = AsyncManager()
         self.async_manager.cache.clear()
 
-    def _retain_identity(self, task_name, execution_id, **locator):
+    def _retain_identity(self, task_name, execution_id, *, state="running", **locator):
         """Retain a task-to-q2 reference for polling and cleanup contracts."""
         identity = TaskIdentity(
             task_name,
@@ -52,10 +38,17 @@ class AsyncManagerTestMixin:
                  "requester": [self.user._meta.label_lower, str(self.user.pk)], **locator},
             ),
         )
-        self.async_manager.put_task_identity(identity)
+        from task_coordinator.models import Execution
+
+        Execution.objects.create(
+            pk=execution_id, namespace=self.async_manager.get_coordination_config().key_namespace,
+            task_key=task_name, state=state, identity=identity.to_mapping(),
+            evidence={"initial_resources": [], "resource_generation": str(uuid.uuid4())},
+        )
         return identity
 
 
+@override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
 class TestProgressPolling(AsyncManagerTestMixin, TestCase):
     """Test progress polling classmethods (as_view and get_url)."""
 
@@ -102,23 +95,6 @@ class TestProgressPolling(AsyncManagerTestMixin, TestCase):
         self.assertEqual(data["progress"], self.progress_data)
         self.assertEqual(data["poll_interval"], 1000)
 
-    def test_as_view_no_progress_fallback_status(self):
-        """Retained terminal evidence completes cache-only polling."""
-        identity = self._retain_identity(self.task_name, "finished-view-execution")
-        self.async_manager.mark_task_finished(identity, finished_at=timezone.now())
-        with patch.object(AsyncManager, "get_task_status_nowait", side_effect=AssertionError("cache-only polling must not query q2")):
-            view = AsyncManager.as_view()
-            request = self.factory.get(f"/progress/?task_name={self.task_name}")
-            response = view(request)
-
-        self.assertEqual(response.status_code, 200)
-        import json
-
-        data = json.loads(response.content.decode("utf-8"))
-        self.assertEqual(data["status"], "unknown")
-        self.assertIsNone(data["reason"])
-        self.assertFalse(data["terminal"])
-
     def test_as_view_unknown_status(self):
         """Missing identity remains unknown and cache-only polling does not query q2."""
         with patch.object(AsyncManager, "get_task_status_nowait", side_effect=AssertionError("cache-only polling must not query q2")):
@@ -147,24 +123,6 @@ class TestProgressPolling(AsyncManagerTestMixin, TestCase):
         response_data = json.loads(response.content.decode("utf-8"))
         self.assertEqual(response_data, {"error": "Task status unavailable"})
 
-    def test_progress_polling_with_manual_data(self):
-        """Test end-to-end polling flow with real progress update."""
-
-        task_id = self.async_manager.launch(polling_worker, user=self.user, execution_options={"sync": True})
-        self.async_manager.update_progress(task_id, self.progress_data)
-
-        # Now test the view with this task_id
-        view = AsyncManager.as_view()
-        request = self.factory.get(f"/progress/?task_name={task_id}")
-        response = view(request)
-
-        self.assertEqual(response.status_code, 286)
-        import json
-
-        data = json.loads(response.content.decode("utf-8"))
-        self.assertEqual(data["status"], "success")
-        self.assertTrue(data["terminal"])
-
     def test_as_view_post_method(self):
         """Test as_view works with POST requests (for hx-vals)."""
         manager = AsyncManager()
@@ -180,59 +138,11 @@ class TestProgressPolling(AsyncManagerTestMixin, TestCase):
         response_data = json.loads(response.content.decode("utf-8"))
         self.assertEqual(response_data["task_name"], self.task_name)
 
-    def test_poll_interval_adaptive(self):
-        """Test adaptive poll_interval based on status."""
-        # Test in_progress (1000ms)
-        manager = AsyncManager()
-        identity = self._retain_identity(self.task_name, "adaptive-poll-execution")
-        manager.update_progress(self.task_name, self.progress_data)
-        view = AsyncManager.as_view()
-        request = self.factory.get(f"/progress/?task_name={self.task_name}")
-        response = view(request)
-        import json
-
-        response_data = json.loads(response.content.decode("utf-8"))
-        self.assertIn("poll_interval", response_data)
-
-        # Test pending state (should continue polling)
-        manager.remove_progress_key(self.task_name)
-        manager.create_progress_key(self.task_name)
-        request = self.factory.get(f"/progress/?task_name={self.task_name}")
-        response = view(request)
-        response_data = json.loads(response.content.decode("utf-8"))
-        self.assertEqual(response_data["status"], "pending")
-        self.assertIn("poll_interval", response_data)
-        self.assertEqual(response_data["poll_interval"], 1000)
-
-        # Test success (terminal state)
-        manager.remove_progress_key(self.task_name)
-        self.async_manager.mark_task_finished(identity, finished_at=timezone.now())
-        with patch.object(AsyncManager, "get_task_status_nowait", side_effect=AssertionError("cache-only polling must not query q2")):
-            response = view(request)
-            response_data = json.loads(response.content.decode("utf-8"))
-            self.assertEqual(response_data["status"], "unknown")
-            self.assertFalse(response_data["terminal"])
-            self.assertEqual(response.status_code, 200)
-
-        # Test unknown after identity loss - q2 is not queried to fill the gap.
-        from task_coordinator.state import identity_key
-
-        self.async_manager.cache.delete(
-            identity_key(self.async_manager.get_coordination_config(), self.task_name)
-        )
-        with patch.object(AsyncManager, "get_task_status_nowait", side_effect=AssertionError("cache-only polling must not query q2")):
-            response = view(request)
-            response_data = json.loads(response.content.decode("utf-8"))
-            self.assertEqual(response.status_code, 404)
-            self.assertEqual(response_data, {"error": "Task not found"})
-
     def test_poll_uses_matching_reservation_when_progress_counter_is_missing(self):
         """The modal stays live while the matching job waits or runs without a progress payload."""
-        from task_coordinator.reservations import Reservations
+        from task_coordinator.models import Execution
 
-        identity = self._retain_identity(self.task_name, "missing-progress", lease_managed=True)
-        reservations = Reservations(self.async_manager)
-        reservations.prepare(self.task_name, identity.execution.id)
+        identity = self._retain_identity(self.task_name, "missing-progress", state="queued", lease_managed=True)
         self.async_manager.remove_progress_key(self.task_name)
         view = AsyncManager.as_view()
         request = self.factory.get("/progress/", {"task_name": self.task_name, "unknown_elapsed_ms": "30000"})
@@ -241,8 +151,7 @@ class TestProgressPolling(AsyncManagerTestMixin, TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(json.loads(response.content)["status"], "pending")
 
-        status, _ = reservations.claim(self.task_name, identity.execution.id, False, 0)
-        self.assertEqual(status, "claimed")
+        Execution.objects.filter(pk=identity.execution.id).update(state="running")
         response = view(request)
         self.assertEqual(response.status_code, 200)
         data = json.loads(response.content)
@@ -290,14 +199,12 @@ class TestProgressPolling(AsyncManagerTestMixin, TestCase):
         """A polling grant and a missing CSRF token both leave admission open."""
         from django.middleware.csrf import get_token
         from django.urls import reverse
-        from task_coordinator.reservations import Reservations
+        from task_coordinator.models import Execution
 
         identity = self._retain_identity(
-            self.task_name, "queued", lease_managed=True,
+            self.task_name, "queued", state="queued", lease_managed=True,
             supports_rollback_evidence=True, subject={"operation": "update"},
         )
-        reservations = Reservations(self.async_manager)
-        reservations.prepare(self.task_name, identity.execution.id)
         url = reverse("powercrud:async_progress")
         client = Client(enforce_csrf_checks=True)
         client.force_login(self.user)
@@ -313,17 +220,14 @@ class TestProgressPolling(AsyncManagerTestMixin, TestCase):
         response = client.post(url, post)
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(response.json()["lifecycle_status"], "cancelled")
-        self.assertEqual(reservations.claim(self.task_name, "queued", False, 0), ("suppressed", None))
+        self.assertEqual(Execution.objects.get(pk=identity.execution.id).state, "closed")
 
     def test_stop_only_delegate_receives_status_without_progress_details(self):
         """A stop grant can cancel the task while its progress remains private."""
-        from task_coordinator.reservations import Reservations
-
         self._retain_identity(
-            self.task_name, "queued", lease_managed=True,
+            self.task_name, "queued", state="queued", lease_managed=True,
             supports_rollback_evidence=True, subject={"operation": "delete"},
         )
-        Reservations(self.async_manager).prepare(self.task_name, "queued")
         delegate = get_user_model().objects.create_user(username="stop-only")
         request = AuthenticatedFactory(delegate).post("/progress/", {
             "action": "request_stop", "task_name": self.task_name, "execution": "queued", "attempt": "",
@@ -333,27 +237,33 @@ class TestProgressPolling(AsyncManagerTestMixin, TestCase):
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(json.loads(response.content), {"lifecycle_status": "cancelled", "stop_disposition": "accepted"})
 
-    def test_stop_cannot_act_on_a_reservation_replaced_after_identity_lookup(self):
-        """Authorising a task's prior identity cannot grant access to its replacement."""
-        from task_coordinator.reservations import Reservations
-
+    def test_stop_cannot_act_on_a_different_execution(self):
+        """Authorising a task's identity does not grant access to another execution."""
         identity = self._retain_identity(
-            self.task_name, "old", lease_managed=True,
+            self.task_name, "original", state="queued", lease_managed=True,
             supports_rollback_evidence=True, subject={"operation": "update"},
         )
-        reservations = Reservations(self.async_manager)
-        reservations.prepare(self.task_name, "replacement")
-        self.assertEqual(self.async_manager.request_task_stop(identity, "replacement", None), "stale")
-        self.assertEqual(reservations.claim(self.task_name, "replacement", False, 0)[0], "claimed")
+        self.assertEqual(self.async_manager.request_task_stop(identity, "different", None), "stale")
 
     def test_delegation_and_approved_details(self):
         """Grant access independently for each action and filter raw worker output."""
         delegate = get_user_model().objects.create_user(username="delegate")
-        task_id = self.async_manager.launch(
-            failing_polling_worker,
-            user=self.user, execution_options={"sync": True},
+        from task_coordinator.models import Execution
+        from task_coordinator.state import terminal_snapshot
+        from task_coordinator.types import BusinessOutcome, Completion
+
+        task_id = self.task_name
+        identity = self._retain_identity(task_id, "delegate-outcome", state="closed")
+        completion = Completion(
+            task_id, identity.execution, success=False, finality=True,
+            result=BusinessOutcome(status="failed", message="private worker message", errors=["private traceback"]),
         )
-        identity = self.async_manager.get_task_identity(task_id)
+        record = terminal_snapshot(self.async_manager.get_coordination_config(), identity, completion)
+        for key in ("finished_at", "expires_at"):
+            record[key] = record[key].isoformat()
+        Execution.objects.filter(pk=identity.execution.id).update(evidence={
+            "outcome": record, "publication_pending": False, "covered_effects": "rolled_back", "released": True,
+        })
         request = AuthenticatedFactory(delegate).get("/progress/", {"task_name": task_id})
         with patch.object(AsyncManager, "grant_async_task_access", side_effect=lambda req, job, action: action == "view_progress"):
             self.assertFalse(can_access_task(self.async_manager, request, identity, "request_stop"))
@@ -377,45 +287,14 @@ class TestProgressPolling(AsyncManagerTestMixin, TestCase):
             response = AsyncManager.as_view()(request)
         self.assertEqual(response.status_code, 404)
 
-    def test_bulk_subject_is_retained_signed_and_available_to_delegation(self):
-        """The launcher supplies a verified model and operation for either bulk task."""
-        from django_q.brokers.orm import ORM
-        from django_q.signing import SignedPackage
-
-        class SubjectManager(AsyncManager):
-            """Grant progress for the configured subject without granting stop."""
-
-            def grant_async_task_access(self, request, identity, action):
-                """Use the subject already bound to the retained execution."""
-                subject = identity.execution.locator.get("subject") or {}
-                return action == "view_progress" and subject.get("model") == "sample.book"
-
-        delegate = get_user_model().objects.create_user(username="subject-delegate")
-        broker = ORM(list_key=uuid.uuid4().hex)
-        self.addCleanup(broker.purge_queue)
-        for operation in ("update", "delete"):
-            with self.subTest(operation=operation):
-                key = self.async_manager.launch_async_task(
-                    f"powercrud.tasks.bulk_{operation}_task", "sample.Book", [], self.user.pk,
-                    user=self.user, sync=False, broker=broker, subject={"model": "auth.user"},
-                )
-                _, payload = broker.dequeue()[0]
-                package = SignedPackage.loads(payload)
-                identity = self.async_manager.get_task_identity(key)
-                expected = {"model": "sample.book", "operation": operation}
-                self.assertEqual(identity.execution.locator["subject"], expected)
-                self.assertEqual(package["_coordinator_identity"]["execution"]["locator"]["subject"], expected)
-                request = AuthenticatedFactory(delegate).get("/progress/", {"task_name": key})
-                self.assertEqual(SubjectManager.get_url().callback(request).status_code, 200)
-                self.assertFalse(can_access_task(SubjectManager(), request, identity, "request_stop"))
-        self._retain_identity(self.task_name, "no-subject")
-        request = AuthenticatedFactory(delegate).get("/progress/", {"task_name": self.task_name})
-        self.assertEqual(SubjectManager.get_url().callback(request).status_code, 404)
-
     def test_temporary_submission_owner_can_poll(self):
         """Owner-bound deferred submission status remains readable before enqueue."""
-        self.async_manager.cache.set(submission_access_key(self.async_manager, self.task_name), requester(self.user), 60)
-        self.async_manager._record_submission_issue(self.task_name, "rejected")
+        from task_coordinator.models import PendingAccess
+
+        PendingAccess.objects.create(
+            namespace=self.async_manager.get_coordination_config().key_namespace,
+            task_key=self.task_name, principal=requester(self.user), submission_issue="rejected",
+        )
         request = self.factory.get("/progress/", {"task_name": self.task_name})
         response = AsyncManager.as_view()(request)
         self.assertEqual(response.status_code, 286)
@@ -437,22 +316,29 @@ class AuthenticatedFactory(RequestFactory):
         return result
 
 
+@override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
 class TestProgressFactory(TestCase):
     """Check that the HTTP adapter honours an explicitly supplied factory."""
 
     def setUp(self):
         super().setUp()
-        self.first = AsyncManager(coordination_config=CoordinatorConfig(enabled=True, cache_name="default", key_namespace="factory-first"))
-        self.second = AsyncManager(coordination_config=CoordinatorConfig(enabled=True, cache_name="powercrud_async", key_namespace="factory-second"))
+        self.first = AsyncManager(coordination_config=CoordinatorConfig(enabled=True, database_alias="default", cache_name="default", key_namespace="factory-first"))
+        self.second = AsyncManager(coordination_config=CoordinatorConfig(enabled=True, database_alias="default", cache_name="powercrud_async", key_namespace="factory-second"))
 
     def test_progress_endpoint_factory_selects_cache_and_namespace(self):
         """The bound factory must control polling even when logical keys match."""
         user = get_user_model().objects.create_user(username="factory-owner")
         for manager, execution_id in ((self.first, "factory-first-exec"), (self.second, "factory-second-exec")):
-            manager.put_task_identity(TaskIdentity(
+            from task_coordinator.models import Execution
+
+            identity = TaskIdentity(
                 "shared-key", manager.get_manager_spec(), manager.get_coordination_config().to_snapshot(),
                 ExecutionRef(id=execution_id, locator={"requester": [user._meta.label_lower, str(user.pk)]}),
-            ))
+            )
+            Execution.objects.create(
+                pk=execution_id, namespace=manager.get_coordination_config().key_namespace,
+                task_key="shared-key", state="running", identity=identity.to_mapping(),
+            )
         self.first.update_progress("shared-key", "updating: 1/2")
         self.second.update_progress("shared-key", "updating: 2/2")
         request = AuthenticatedFactory(user).post("/progress/", {"task_name": "shared-key"})

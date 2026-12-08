@@ -4,8 +4,7 @@ import logging
 import pickle
 import uuid
 from collections.abc import Mapping
-from dataclasses import replace
-from typing import Any, Callable, Dict, Hashable, Optional, Set
+from typing import Any, Callable, Hashable, Optional
 
 from django.apps import apps
 from django.conf import settings
@@ -14,28 +13,15 @@ from django.core.exceptions import ImproperlyConfigured
 from django.utils import timezone
 
 from .config import CoordinatorConfig
-from .cache_operations import ConditionalCache
 from .exceptions import AsyncConfigurationError, AsyncDisabledError, SubmissionRejected, SubmissionUncertain
-from .lifecycle import rollback_reason, stop_status, stop_target, unclaimed
+from .lifecycle import rollback_reason
 from .q2 import Q2Adapter
-from .reservations import ReservationError, Reservations
 from .reconstruction import current_binding
 from .types import Completion, ManagerSpec, TaskCall, TaskIdentity
 from .state import (
     get_cleanup_identity,
     get_identity as read_task_identity,
-    get_terminal_record,
-    get_unresolved_record,
-    is_finished,
-    mark_finished,
-    publish_terminal,
-    reclaim_expired_terminal,
-    register_task,
-    put_identity as write_task_identity,
-    submission_key,
-    task_index_key,
     terminal_snapshot,
-    worker_started_key,
 )
 
 log = logging.getLogger(__name__)
@@ -94,8 +80,6 @@ class TaskCoordinator:
         for prefix_name, prefix_value in prefixes.items():
             self._require_nonempty_string(prefix_value, f"Coordinator {prefix_name}")
         self.cache = self.get_cache()
-        if config.database_alias is None:
-            self.validate_cache_backend()
         self._qcluster_settings_override = None
         self.conflict_ttl = config.conflict_ttl
         self.progress_ttl = config.progress_ttl
@@ -200,11 +184,15 @@ class TaskCoordinator:
         return ManagerSpec(manager_path, manager_config, completion_style)
 
     def get_task_identity(self, task_key: str) -> TaskIdentity | None:
-        """Read task identity from this manager's configured cache location."""
+        """Read task identity from this manager's coordinator database."""
+        if self._coordination_config.database_alias is None:
+            return None
         return read_task_identity(self.get_coordination_config(), task_key)
 
     def reconstruct_task_manager(self, task_key: str, *, for_cleanup: bool = False):
         """Reconstruct the retained manager while keeping lookup location bound."""
+        if self._coordination_config.database_alias is None:
+            return None, None
         identity = (
             get_cleanup_identity(self.get_coordination_config(), task_key)
             if for_cleanup else self.get_task_identity(task_key)
@@ -227,16 +215,6 @@ class TaskCoordinator:
             prepare_config=lambda manager_cls, value: manager_cls.prepare_manager_config(value),
         )
         return identity, manager
-
-    def put_task_identity(self, identity: TaskIdentity) -> TaskIdentity:
-        """Create an immutable identity record in this manager's cache location."""
-        return write_task_identity(self.get_coordination_config(), identity)
-
-    def mark_task_finished(self, identity: TaskIdentity, *, finished_at) -> bool:
-        """Retain the first confirmed terminal timestamp for this execution."""
-        return mark_finished(
-            self.get_coordination_config(), identity, finished_at=finished_at
-        )
 
     @property
     def qcluster_settings(self):
@@ -328,22 +306,11 @@ class TaskCoordinator:
         if not getattr(settings, "configured", False):
             return None
         cache_name = self.get_cache_name()
-        backend = settings.CACHES.get(cache_name, {}).get("BACKEND", "")
-        self._reject_memcached_backend(backend)
         try:
             return caches[cache_name]
         except (KeyError, InvalidCacheBackendError):
             return None
 
-    def _reject_memcached_backend(self, backend_path: str) -> None:
-        """Reject Memcached for the coordination alias without loading its client."""
-        if isinstance(backend_path, str) and backend_path.startswith(
-            "django.core.cache.backends.memcached."
-        ):
-            raise AsyncConfigurationError(
-                f"CACHE_NAME alias {self.cache_name!r} uses Memcached. "
-                "Use Redis or Django's DatabaseCache for async coordination."
-            )
 
     @staticmethod
     def _require_nonempty_string(value, label):
@@ -396,41 +363,23 @@ class TaskCoordinator:
                 getattr(self, prefix_name), f"Coordinator {prefix_name}"
             )
         self._validate_lifetime("PROGRESS_TTL", self.progress_ttl, optional=True)
-        if self._coordination_config.database_alias is None:
-            self._validate_lifetime("CONFLICT_TTL", self.conflict_ttl, optional=True)
-            if call is not None and not self.conflict_ttl:
-                raise AsyncConfigurationError("CONFLICT_TTL must be positive for managed launches.")
-        else:
-            from .config import database_timing
+        from django.db import connections
 
-            database_timing(self.conflict_ttl)
+        from .checks import validate_database_settings
+        from .config import database_timing
+
+        alias = self._coordination_config.database_alias
+        if not isinstance(alias, str) or not alias or alias != getattr(settings, "TASK_COORDINATOR_DATABASE_ALIAS", None) or alias not in connections:
+            raise AsyncConfigurationError("Background coordination requires a configured TASK_COORDINATOR_DATABASE_ALIAS.")
+        validate_database_settings(connections[alias])
+        database_timing(self.conflict_ttl)
         if isinstance(self._coordination_config.terminal_result_max_bytes, bool) or not isinstance(self._coordination_config.terminal_result_max_bytes, int) or self._coordination_config.terminal_result_max_bytes < 1024:
             raise AsyncConfigurationError("TERMINAL_RESULT_MAX_BYTES must be an integer of at least 1024.")
 
         if call is not None:
             self._validate_launch_call(call)
-        if self._coordination_config.database_alias is None:
-            self._validate_cache_capacity()
         self._q2_adapter.validate_configuration(call=call, options=options)
 
-    def _validate_cache_capacity(self):
-        """Validate DatabaseCache limits before creating coordination records."""
-        from django.core.cache.backends.db import DatabaseCache
-
-        if not isinstance(self.cache, DatabaseCache):
-            return
-        cache_settings = settings.CACHES[self.cache_name]
-        options = cache_settings.get("OPTIONS", {})
-        for name, default in (("MAX_ENTRIES", 300), ("CULL_FREQUENCY", 3)):
-            value = cache_settings.get(name.lower(), options.get(name, default))
-            try:
-                valid = type(value) in (int, str) and int(value) > 0
-            except ValueError:
-                valid = False
-            if not valid:
-                raise AsyncConfigurationError(
-                    f"DatabaseCache alias {self.cache_name!r} requires a positive {name} for coordination."
-                )
 
     def _validate_launch_call(self, call):
         """Validate launch-owned identifiers before cache reservations occur."""
@@ -460,31 +409,6 @@ class TaskCoordinator:
                         f"Conflict resource IDs for '{model_label}' must be hashable."
                     ) from exc
 
-    def validate_cache_backend(self) -> None:
-        """Ensure the configured cache backend supports multi-process access."""
-        if not self.cache:
-            if not getattr(settings, "configured", False):
-                raise AsyncConfigurationError(
-                    "Django settings are not configured; configure Django before creating a TaskCoordinator."
-                )
-            raise AsyncConfigurationError(
-                f"CACHE_NAME refers to undefined cache alias '{self.cache_name}'. "
-                "Add the alias to Django CACHES."
-            )
-
-        backend_path = (
-            f"{self.cache.__class__.__module__}.{self.cache.__class__.__name__}"
-        )
-        for backend_class in type(self.cache).__mro__:
-            self._reject_memcached_backend(f"{backend_class.__module__}.{backend_class.__name__}")
-        lowered = backend_path.lower()
-        if any(token in lowered for token in ("locmem", "dummycache", "dummy")):
-            raise AsyncConfigurationError(
-                "Coordinator progress tracking requires a shared cache backend. "
-                f"Alias '{self.cache_name}' currently resolves to '{backend_path}', "
-                "which is single-process only. Configure a shared backend such as "
-                "django.core.cache.backends.db.DatabaseCache or Redis."
-            )
 
     def validate_async_cache(self):
         """Check basic cache connectivity for async features.
@@ -504,16 +428,16 @@ class TaskCoordinator:
             return False
 
     def validate_async_system(self) -> bool:
-        """Validate both queue cluster and cache subsystems.
+        """Check database readiness and probe the queue without requiring progress."""
+        from .database_execution import validate_database_alias
 
-        Returns:
-            bool: True if both subsystems are healthy; otherwise False.
-        """
-        if self.validate_async_qcluster() and self.validate_async_cache():
-            return True
-        else:
-            log.error("Async system probes did not complete successfully")
+        try:
+            self.validate_async_configuration()
+            validate_database_alias(self.get_coordination_config().database_alias)
+        except Exception:
+            log.exception("Background coordination is unavailable")
             return False
+        return self.validate_async_qcluster()
 
     # =============================================================================
     # Task Management Functions
@@ -584,111 +508,11 @@ class TaskCoordinator:
 
     def _launch(self, call: TaskCall, *, options=None, pending_id=None) -> str:
         """Reserve, initialize, submit, register, and announce one task."""
-        task_name = call.task_key
-        conflict_ids = call.conflict_ids
         options = dict(options or call.execution_options)
         if type(call.safe_replay) is not bool:
             raise AsyncConfigurationError("safe_replay must be a boolean.")
-        if self._coordination_config.database_alias is not None:
-            return self._launch_database(call, options, pending_id=pending_id)
-        from .write_protection import guarded_handover_alias
-
-        guarded_alias = guarded_handover_alias(self.get_coordination_config())
-        if guarded_alias is not None:
-            self.validate_guarded_callable(call.func, call.args, call.kwargs, guarded_alias)
         self.validate_async_configuration(call=call, options=options)
-        if (
-            self.is_active_task(task_name)
-            or self.get_progress(task_name) is not None
-            or self.cache.get(f"{self.conflict_prefix}{task_name}") is not None
-        ):
-            raise SubmissionRejected(task_name, "The task key already has launch state.")
-        worker_kwargs = dict(call.kwargs)
-        worker_kwargs.setdefault("task_key", task_name)
-        prepared_identity = None
-
-        def register_before_delivery(identity):
-            """Publish initial launch state before q2 can deliver the task."""
-            nonlocal prepared_identity
-            reservations = Reservations(self)
-            reservations.prepare(
-                task_name, identity.execution.id,
-                envelope_deadline=identity.execution.locator.get("claim_deadline"),
-                guarded_alias=guarded_alias,
-            )
-            try:
-                if conflict_ids and not self.add_conflict_ids(task_name, conflict_ids):
-                    raise SubmissionRejected(
-                        task_name, "Cannot launch task - conflicts detected with existing operations"
-                    )
-                if not self.add_active_task(task_name, conflict_ids=None):
-                    raise SubmissionRejected(task_name, "Could not register the active task.")
-            except Exception:
-                reservations.close(task_name, execution=identity.execution.id)
-                raise
-            prepared_identity = identity
-            lifecycle_kwargs = dict(worker_kwargs)
-            lifecycle_kwargs.pop("save", None)
-            self._emit_lifecycle(
-                event="create",
-                task_name=task_name,
-                status=self.STATUSES.PENDING,
-                message="Preparing background task",
-                user=call.user,
-                affected_objects=call.affected_objects,
-                django_q2_task_id=identity.execution.id,
-                **({"display_title": call.display_title} if call.display_title is not None else {}),
-                task_kwargs=lifecycle_kwargs,
-                task_args=list(call.args),
-            )
-
-        try:
-            execution_ref = self._q2_adapter.submit(
-                TaskCall(
-                    func=call.func,
-                    args=call.args,
-                    kwargs=worker_kwargs,
-                    task_key=task_name,
-                    conflict_ids=conflict_ids,
-                    user=call.user,
-                    affected_objects=call.affected_objects,
-                    manager=call.manager,
-                    coordination=call.coordination,
-                    execution_options=call.execution_options,
-                    guarded_alias=guarded_alias,
-                    safe_replay=call.safe_replay,
-                    supports_rollback_evidence=call.supports_rollback_evidence,
-                    subject=call.subject,
-                ),
-                options=options,
-                before_delivery=register_before_delivery,
-            )
-            if prepared_identity is None or execution_ref.id != prepared_identity.execution.id:
-                raise SubmissionUncertain(task_name, "Background task submission could not be confirmed.")
-        except SubmissionUncertain:
-            log.warning("Could not confirm submission for task %s", task_name, exc_info=True)
-            if prepared_identity is not None:
-                self._record_submission_issue(task_name, "uncertain", prepared_identity.execution.id)
-            raise
-        except SubmissionRejected:
-            if prepared_identity is not None:
-                try:
-                    execution = prepared_identity.execution.id
-                    reason = "background task was rejected before delivery"
-                    job, changed = Reservations(self).begin_close(
-                        task_name, execution=execution, mode="rejected", reason=reason,
-                    )
-                    if job:
-                        self._record_submission_issue(task_name, "rejected", execution)
-                        self._resume_cleanup(
-                            prepared_identity, job, record=None, reason=reason,
-                            mode="rejected", resumed=not changed,
-                        )
-                except Exception:
-                    log.exception("Could not finish cleanup after definite rejection of %s", task_name)
-            raise
-        log.debug("Successfully launched task_name %s (q2 id: %s)", task_name, execution_ref.id)
-        return task_name
+        return self._launch_database(call, options, pending_id=pending_id)
 
     def _launch_database(self, call, options, *, pending_id=None):
         """Reserve a standalone call and bind the exact identity before q2 enqueue."""
@@ -703,7 +527,6 @@ class TaskCoordinator:
         validate_database_alias(alias)
         if call.subject is not None:
             self.validate_guarded_callable(call.func, call.args, call.kwargs, alias)
-        self.validate_async_configuration(call=call, options=options)
         keys = {
             resource_key(self.conflict_model_prefix, model, pk)
             for model, ids in (call.conflict_ids or {}).items()
@@ -758,16 +581,6 @@ class TaskCoordinator:
         """Reject callables without an enforced database write path in this namespace."""
         raise AsyncConfigurationError("Guarded handover requires a supported managed bulk writer.")
 
-    def _record_submission_issue(self, task_key, issue, execution_id=None):
-        """Keep a bounded polling observation independent of execution outcomes."""
-        try:
-            config = self.get_coordination_config()
-            if config.database_alias is not None:
-                return
-            self.cache.add(submission_key(config, task_key, execution_id), issue, self.progress_ttl)
-        except Exception:
-            log.warning("Could not retain submission status for task %s", task_key, exc_info=True)
-
     def get_task_status(self, task_name: str) -> Optional[str]:
         """Fetch task execution status from django-q2 with blocking wait.
 
@@ -818,27 +631,11 @@ class TaskCoordinator:
         return False  # covers ['not found', 'in_progress', 'pending']
 
     def get_task_status_cache_only(self, task_name: str) -> str:
-        """Relies on contents of the cache progress key to determine status.
-        Advantage is never hits db, even if django-q2 cached=False.
-
-        Args:
-            task_name (str): The django-q2 task identifier.
-
-        Returns:
-            str: status indicator
-        """
+        """Return coordinator status without looking up the q2 result."""
         return self.get_task_observation(task_name, cache_only=True)["status"]
 
     def is_task_complete_cache_only(self, task_name: str) -> bool:
-        """Returns boolean indicator as to whether task is completed or not.
-        Never hits db, even if django-q2 cached=False.
-
-        Args:
-            task_name (str): The django-q2 task.name.
-
-        Returns:
-            bool: _description_
-        """
+        """Return the durable terminal decision without looking up the q2 result."""
         return self.get_task_observation(task_name, cache_only=True)["terminal"]
 
     def request_task_stop(self, identity, execution, attempt):
@@ -848,16 +645,10 @@ class TaskCoordinator:
         if execution != identity.execution.id or retained != identity or not self._supports_stop(identity):
             return "stale"
         alias = manager.get_coordination_config().database_alias
-        if alias is not None:
-            from .database_execution import request_stop
+        from .database_execution import request_stop
 
-            disposition = request_stop(alias, execution, attempt)
-            return "accepted" if disposition in {"accepted", "cancelled"} else "stale"
-        reservations = Reservations(manager)
-        disposition = reservations.request_stop(task_key, execution, attempt)
-        if disposition == "accepted":
-            reservations.release_closed(task_key, execution=execution)
-        return disposition
+        disposition = request_stop(alias, execution, attempt)
+        return "accepted" if disposition in {"accepted", "cancelled"} else "stale"
 
     @staticmethod
     def _supports_stop(identity):
@@ -891,157 +682,26 @@ class TaskCoordinator:
             log.warning("Could not read task %s identity: %s", task_key, exc)
             base["reason"] = "identity_invalid_or_unavailable"
             return base
-        if self._coordination_config.database_alias is not None:
-            if identity is not None:
-                return self._observe_database_task(identity, base)
-            from .models import PendingAccess
-            from .retirement import marker
+        if self._coordination_config.database_alias is None:
+            return base
+        if identity is not None:
+            return self._observe_database_task(identity, base)
+        from .models import PendingAccess
+        from .retirement import marker
 
-            retired = marker(self._coordination_config.database_alias, self._coordination_config.key_namespace, task_key)
-            if retired is not None and expected_identity is ...:
-                return {**base, **retired["evidence"], "terminal": True, "reason": "retired"}
+        retired = marker(self._coordination_config.database_alias, self._coordination_config.key_namespace, task_key)
+        if retired is not None and expected_identity is ...:
+            return {**base, **retired["evidence"], "terminal": True, "reason": "retired"}
 
-            pending = PendingAccess.objects.using(self._coordination_config.database_alias).filter(
-                namespace=self._coordination_config.key_namespace, task_key=task_key,
-            ).first()
-            if pending is not None:
-                if pending.submission_issue == "rejected":
-                    return {**base, "status": self.STATUSES.FAILED, "terminal": True, "reason": "submission_rejected"}
-                if pending.submission_issue == "uncertain":
-                    return {**base, "reason": "submission_uncertain"}
-                return {**base, "status": self.STATUSES.PENDING, "reason": None}
-            return base
-        try:
-            if identity is None:
-                issue = self.cache.get(submission_key(self.get_coordination_config(), task_key, None))
-                if issue == "rejected":
-                    base.update(reason="submission_rejected", message="The background task was not submitted.")
-                elif issue == "uncertain":
-                    base.update(reason="submission_uncertain", message="Submission could not be confirmed.")
-                return base
-            config = CoordinatorConfig.from_snapshot(identity.coordination)
-            terminal_record = get_terminal_record(config, identity)
-            reservations = Reservations(self)
-            job = reservations.read(task_key)
-            if job and job.get("execution") != identity.execution.id:
-                job = None
-            if terminal_record is None and job and (admitted := job.get("terminal_completion")):
-                terminal_record = terminal_snapshot(config, identity, admitted)
-            display, uncertain = stop_status(
-                job, terminal_record, ownership_lost=bool(job and reservations.running_lease_expired(job)),
-            ) if self._supports_stop(identity) else (None, False)
-            if self._supports_stop(identity) and not terminal_record:
-                target = stop_target(job)
-                if target is not None:
-                    base["stop_target"] = {"execution": identity.execution.id, **target}
-            if display:
-                base.update(lifecycle_status=display, outcome_unknown=uncertain)
-                if display == "stop_requested":
-                    return base
-                if display in {"cancelled", "stopped"}:
-                    base.update(status=self.STATUSES.FAILED, terminal=True, reason=display)
-                    return base
-                if display == "completed" and (not terminal_record or terminal_record["status"] != self.STATUSES.SUCCESS):
-                    base.update(status=self.STATUSES.SUCCESS, terminal=True, reason="confirmed_commit")
-                    return base
-            if terminal_record is not None:
-                base.update({
-                    "status": terminal_record["status"],
-                    "terminal": terminal_record["status"] in {self.STATUSES.SUCCESS, self.STATUSES.FAILED},
-                    "reason": terminal_record.get("reason"),
-                    "execution_outcome": terminal_record.get("execution_outcome"),
-                    "business_outcome": terminal_record.get("business_outcome"),
-                    "details": terminal_record.get("details"),
-                    "finished_at": terminal_record.get("finished_at"),
-                    "expires_at": terminal_record.get("expires_at"),
-                })
-                return base
-            if is_finished(config, identity):
-                base["reason"] = "retention_only_outcome_unavailable"
-                return base
-            if job and job.get("state") == "closed":
-                effects = job.get("effects", {}).get(job.get("attempt"))
-                if effects == "committed":
-                    base.update(status=self.STATUSES.SUCCESS, terminal=True, reason="confirmed_commit")
-                elif unclaimed(job):
-                    base.update(reason=job.get("closed_reason"))
-                    if job.get("cleanup_mode") in {"expiry", "rejected"}:
-                        base.update(status=self.STATUSES.FAILED, terminal=True)
-                else:
-                    base.update(reason="confirmed_rollback" if effects == "rolled_back" else "attempt_effects_unconfirmed")
-                return base
-            unresolved = get_unresolved_record(config, identity)
-            if unresolved is not None:
-                base["reason"] = unresolved["reason"]
-                base["finished_at"] = unresolved["observed_at"]
-                return base
-            if job and reservations.running_lease_expired(job):
-                base["reason"] = "attempt_effects_unconfirmed"
-                return base
-            issue = self.cache.get(submission_key(config, task_key, identity.execution.id))
-            if issue is None:
-                issue = self.cache.get(submission_key(config, task_key, None))
-            started = self.cache.get(worker_started_key(config, identity))
-        except Exception as exc:
-            log.warning("Could not read task %s retained outcome: %s", task_key, exc)
-            base["reason"] = "coordination_state_unavailable_or_invalid"
-            return base
-
-        if expected_identity is ...:
-            progress = self.get_progress(task_key)
-        else:
-            progress = self.get_progress(task_key, execution_id=identity.execution.id)
-        if progress is not None and progress != self.STATUSES.PENDING:
-            base.update(status=self.STATUSES.IN_PROGRESS, reason=None, progress=progress, message=progress)
-            return base
-        if cache_only and job and job.get("state") == "running":
-            base.update(status=self.STATUSES.IN_PROGRESS, reason=None, message="Background task started.")
-            return base
-        if started and (progress == self.STATUSES.PENDING or issue):
-            base.update(status=self.STATUSES.IN_PROGRESS, reason=None, message="Background task started.")
-            return base
-        if issue == "rejected":
-            base.update(reason="submission_rejected", message="The background task was not submitted.")
-            return base
-        if issue == "uncertain":
-            base.update(reason="submission_uncertain", message="Submission could not be confirmed.")
-        elif progress == self.STATUSES.PENDING or (
-            cache_only and job and job.get("state") == "queued" and unclaimed(job) and reservations._live(job)
-        ):
-            base.update(status=self.STATUSES.PENDING, reason=None, message="Preparing background task.")
-            return base
-        else:
-            base["reason"] = "progress_missing"
-        if not cache_only:
-            lookup = self._q2_adapter.lookup(identity.execution, wait_ms=wait_ms)
-            if lookup.kind == "unavailable":
-                base["reason"] = "result_lookup_unavailable"
-            elif lookup.kind == "found" and lookup.completion is not None:
-                completion = self._q2_adapter.finalize_completion(lookup.completion, identity=identity)
-                if completion.finality:
-                    current = reservations.read(task_key)
-                    if current and (
-                        current.get("execution") != identity.execution.id
-                        or current["state"] in {"closed", "expired"}
-                        or current.get("attempt") != completion.attempt
-                    ):
-                        return self.get_task_observation(task_key, cache_only=True)
-                    if not current and identity.execution.locator.get("lease_managed"):
-                        return base
-                    snapshot = terminal_snapshot(config, identity, completion)
-                    if snapshot:
-                        base.update({key: snapshot[key] for key in (
-                            "status", "reason", "execution_outcome", "business_outcome",
-                            "details", "finished_at", "expires_at",
-                        )})
-                        base["terminal"] = snapshot["status"] in {self.STATUSES.SUCCESS, self.STATUSES.FAILED}
-                    return base
-                if completion.success is None:
-                    base.update(status=self.STATUSES.IN_PROGRESS, reason="execution_finality_uncertain")
-                    return base
-                base["reason"] = completion.finality_reason or "execution_finality_uncertain"
-            else:
-                base["reason"] = "result_missing"
+        pending = PendingAccess.objects.using(self._coordination_config.database_alias).filter(
+            namespace=self._coordination_config.key_namespace, task_key=task_key,
+        ).first()
+        if pending is not None:
+            if pending.submission_issue == "rejected":
+                return {**base, "status": self.STATUSES.FAILED, "terminal": True, "reason": "submission_rejected"}
+            if pending.submission_issue == "uncertain":
+                return {**base, "reason": "submission_uncertain"}
+            return {**base, "status": self.STATUSES.PENDING, "reason": None}
         return base
 
     def _observe_database_task(self, identity, base):
@@ -1107,81 +767,6 @@ class TaskCoordinator:
     # =============================================================================
     # Conflict Management Functions
     # =============================================================================
-    def add_active_task(
-        self, task_name: str, conflict_ids: dict[str, set[Hashable]] = None
-    ) -> bool:
-        """Register a task as active, with optional atomic conflict reservation.
-
-        This first attempts to acquire object locks via add_conflict_ids(). If
-        locking fails, the task is not added and False is returned.
-
-        Args:
-            task_name: The task identifier created by django-q2.
-            conflict_ids: Optional mapping of model names to sets of IDs to lock.
-
-        Returns:
-            bool: True if registered successfully; False if locking failed or errors occurred.
-        """
-        if not task_name:
-            raise ValueError("task_name cannot be empty")
-        try:
-            # add the conflict ids for this task first (atomic reservation)
-            if conflict_ids:
-                if not self.add_conflict_ids(task_name, conflict_ids):
-                    log.error(f"Failed to acquire conflict locks for task {task_name}")
-                    return False
-
-            # add the new active_task to the cache
-            Reservations(self).register(task_name)
-
-            # initialize progress tracking for this task
-            self.create_progress_key(task_name)
-            return True
-
-        except Exception as e:
-            log.error(
-                f"Failed to add active task_name {task_name} to active tasks cache: {e}"
-            )
-            return False
-
-    def get_active_tasks(self) -> Set[str]:
-        """Return the set of active task IDs tracked in cache.
-
-        Returns:
-            Set[str]: Current active tasks (may be empty).
-        """
-        return Reservations(self).members() | set(self.cache.get(self.active_prefix, set()) or ())
-
-    def is_active_task(self, task_name: str) -> bool:
-        active_tasks = self.get_active_tasks()
-        if task_name in active_tasks:
-            return True
-        return False
-
-    def remove_active_task(self, task_name: str) -> bool:
-        """Remove a task from active tracking and clean associated artifacts.
-
-        This also:
-            - Removes all object locks via remove_conflict_ids()
-            - Deletes the progress key for the task
-
-        Args:
-            task_name: The task identifier task.name to remove.
-
-        Returns:
-            bool: Always True after attempting cleanup.
-        """
-        log.debug(f"remove_active_tasks for task_name: {task_name}")
-
-        identity = self.get_task_identity(task_name)
-        Reservations(self).close(task_name, execution=identity.execution.id if identity else None)
-
-        # remove progress tracking
-        progress_key = f"{self.progress_prefix}{task_name}"
-        self.cache.delete(progress_key)
-
-        return True
-
     def cleanup_active_tasks(self) -> None:
         """Delegate cleanup to retained identity and execution evidence."""
         self.cleanup_completed_tasks()
@@ -1196,32 +781,9 @@ class TaskCoordinator:
             "failed": {},
         }
         config = self.get_coordination_config()
-        if config.database_alias is not None:
-            return self._reconcile_database_tasks(config, summary)
-        try:
-            indexed = ConditionalCache(self.cache).get(task_index_key(config)) or ()
-            indexed = {key for key in indexed if isinstance(key, str)}
-        except Exception as exc:
-            indexed = set()
-            summary["failed"]["__task_index__"] = str(exc)
-        try:
-            candidates = self.get_active_tasks() | indexed
-        except Exception as exc:
-            summary["failed"]["__active_registry__"] = str(exc)
-            candidates = indexed
-        summary["active_tasks"] = len(candidates)
-
-        for task_key in candidates:
-            try:
-                self._reconcile_task(task_key, indexed, summary)
-            except Exception as exc:
-                summary["failed"][task_key] = str(exc)
-
-        try:
-            summary["reclamation"] = reclaim_expired_terminal(config, failures=summary["failed"])
-        except Exception as exc:
-            summary["failed"]["__reclamation__"] = str(exc)
-        return summary
+        if config.database_alias is None:
+            return summary
+        return self._reconcile_database_tasks(config, summary)
 
     def _reconcile_database_tasks(self, config, summary):
         """Discover and settle database-owned attempts without cache discovery."""
@@ -1373,105 +935,6 @@ class TaskCoordinator:
                               alias, config.key_namespace, task_key, execution_id)
         return summary
 
-    def _reconcile_task(self, task_key, indexed, summary):
-        """Decide whether one task has sufficient evidence to resume or close."""
-        try:
-            identity, manager = self.reconstruct_task_manager(task_key, for_cleanup=True)
-        except (ValueError, AsyncConfigurationError) as exc:
-            summary["skipped"][task_key] = f"task identity invalid: {exc}"
-            return
-        if identity is None:
-            summary["skipped"][task_key] = "task identity missing or retired"
-            return
-
-        config = manager.get_coordination_config()
-        if task_key not in indexed:
-            register_task(config, task_key)
-
-        reservations = Reservations(manager)
-        job = reservations.read(task_key)
-        execution = identity.execution.id
-        if job and job["execution"] not in (None, execution):
-            detail = "matching reservation ownership could not be established"
-            summary["skipped"][task_key] = summary["uncertain"][task_key] = detail
-            return
-        if job and job["state"] == "closed" and job.get("cleanup_pending") is False:
-            reservations.clear_resolved_handover(task_key, job)
-            return
-
-        record = get_terminal_record(config, identity, for_cleanup=True)
-        invalidated = None
-        if job and (job["state"] == "closed" or job.get("terminal_completion") is not None):
-            record = manager._recover_terminal_record(identity, job, record)
-
-        if job and job["state"] == "closed":
-            mode = job.get("cleanup_mode", "force")
-            reason = job.get("closed_reason") or "resuming interrupted cleanup"
-        elif record and record["status"] in {self.STATUSES.SUCCESS, self.STATUSES.FAILED}:
-            mode = "terminal"
-            reason = record.get("reason") or f"completed with {record['status']} outcome"
-        elif (not job or unclaimed(job)) and self.cache.get(submission_key(config, task_key, execution)) == "rejected":
-            mode = "rejected"
-            reason = "background task was rejected before delivery"
-        elif job and (invalidated := reservations.invalidate_expired_queued(
-            task_key, execution, owner=job["owner"]
-        )):
-            mode = "expiry"
-            reason = invalidated["closed_reason"]
-        else:
-            lookup = manager._q2_adapter.lookup(identity.execution, wait_ms=0)
-            detail = lookup.reason
-            if lookup.kind == "found" and lookup.completion is not None:
-                completion = manager._q2_adapter.finalize_completion(lookup.completion, identity=identity)
-                if completion.finality:
-                    record = manager._retain_final_completion(identity, completion, for_cleanup=True)
-                elif completion.success is False:
-                    from .state import record_unresolved
-
-                    detail = completion.finality_reason or "failed_attempt_finality_uncertain"
-                    record_unresolved(
-                        config, identity, reason=detail,
-                        observed_at=completion.finished_at or manager._current_timestamp(),
-                    )
-            if not record or record["status"] not in {self.STATUSES.SUCCESS, self.STATUSES.FAILED}:
-                closed = reservations.close_unresolved(task_key, execution, job["owner"]) if job else None
-                if closed:
-                    result = manager._resume_cleanup(
-                        identity, closed, record=None, reason=closed["closed_reason"],
-                        mode="reconciliation", resumed=False,
-                    )
-                    if result["status"] == "uncertain":
-                        summary["uncertain"][task_key] = result["reason"]
-                    else:
-                        summary["cleaned"][task_key] = result
-                    return
-                detail = detail or (
-                    "q2 execution result missing" if lookup.kind == "missing" else "execution finality is uncertain"
-                )
-                summary["skipped"][task_key] = summary["uncertain"][task_key] = detail
-                return
-            mode = "terminal"
-            reason = record.get("reason") or f"completed with {record['status']} outcome"
-
-        if job:
-            closed, changed = reservations.begin_close(
-                task_key, execution=execution, owner=job["owner"], mode=mode, reason=reason,
-            )
-            if closed is None:
-                raise RuntimeError("Reservation changed during reconciliation.")
-            if closed.get("cleanup_pending") is False:
-                return
-            resumed = not changed and invalidated is None
-        else:
-            closed, resumed = None, False
-        result = manager._resume_cleanup(
-            identity, closed, record=record, reason=reason, mode=mode, resumed=resumed,
-        )
-        if result["status"] == "uncertain":
-            summary["uncertain"][task_key] = result["reason"]
-        else:
-            summary["cleaned"][task_key] = result
-
     def _retain_final_completion(self, identity, completion, *, for_cleanup=False):
         """Publish only the completion admitted by the matching reservation."""
         if not completion.finality:
@@ -1479,34 +942,14 @@ class TaskCoordinator:
         if completion.execution and completion.execution.id != identity.execution.id:
             raise ValueError("Completion execution does not match retained identity")
         config = self.get_coordination_config()
-        if config.database_alias is not None:
-            from .database_execution import read_execution_evidence
-            from django.utils.dateparse import parse_datetime
+        from .database_execution import read_execution_evidence
+        from django.utils.dateparse import parse_datetime
 
-            execution, _, _ = read_execution_evidence(config.database_alias, identity.execution.id)
-            record = execution.evidence.get("outcome") if execution is not None else None
-            if record:
-                return {**record, **{key: parse_datetime(record[key]) for key in ("finished_at", "expires_at")}}
-            return None
-        reservations = Reservations(self)
-        job = reservations.read(identity.task_key)
-        managed = identity.execution.locator.get("lease_managed") or (job and job["execution"] is not None)
-        if managed:
-            if completion.finished_at is None:
-                completion = replace(completion, finished_at=self._current_timestamp())
-            completion = reservations.accept_terminal(identity.task_key, identity.execution.id, completion)
-            if completion is None:
-                return None
-        elif job and job["state"] in {"closed", "expired"}:
-            return None
-        return publish_terminal(self.get_coordination_config(), identity, completion, for_cleanup=for_cleanup)
-
-    def _recover_terminal_record(self, identity, job, record):
-        """Recover an admitted result without extending its public retention."""
-        completion = job.get("terminal_completion")
-        if record is None and completion is not None:
-            return publish_terminal(self.get_coordination_config(), identity, completion, for_cleanup=True)
-        return record
+        execution, _, _ = read_execution_evidence(config.database_alias, identity.execution.id)
+        record = execution.evidence.get("outcome") if execution is not None else None
+        if record:
+            return {**record, **{key: parse_datetime(record[key]) for key in ("finished_at", "expires_at")}}
+        return None
 
     def force_cleanup_task(
         self, task_key: str, *, reason: str, release_despite_unknown_effects: bool = False, actor: str | None = None,
@@ -1521,133 +964,25 @@ class TaskCoordinator:
         if identity is None:
             return {"status": "uncertain", "reason": "task identity missing or expired"}
         alias = manager.get_coordination_config().database_alias
-        if alias is not None:
-            from django.db import DatabaseError
+        from django.db import DatabaseError
 
-            from .database_execution import close_execution_admission, read_execution_evidence, release_fenced_execution
-            from .database_resources import ResourceContention
+        from .database_execution import close_execution_admission, read_execution_evidence, release_fenced_execution
+        from .database_resources import ResourceContention
 
-            execution_id = identity.execution.id
-            try:
-                execution, _, _ = read_execution_evidence(alias, execution_id)
-                if execution is None:
-                    return {"status": "uncertain", "reason": "Matching execution evidence is missing."}
-                if release_despite_unknown_effects and execution.current_attempt is not None:
-                    released = release_fenced_execution(
-                        alias, execution_id, execution.current_attempt, actor=actor.strip(), reason=reason.strip(),
-                    )
-                else:
-                    released = close_execution_admission(alias, execution_id, reason.strip())
-            except (DatabaseError, ResourceContention) as exc:
-                return {"status": "uncertain", "reason": str(exc)}
-            return {"status": "cleaned" if released else "uncertain", "reason": reason.strip()}
-
-        reservations = Reservations(manager)
-        job = reservations.read(task_key)
-        execution = identity.execution.id
-        if job is None or job.get("execution") != execution:
-            return {"status": "uncertain", "reason": "matching reservation ownership could not be established"}
-        config = manager.get_coordination_config()
-        register_task(config, task_key)
-        override = {
-            "actor": actor.strip(), "reason": reason.strip(), "at": self._current_timestamp().isoformat(),
-        } if release_despite_unknown_effects else None
-        closed, changed = reservations.begin_close(
-            task_key, execution=execution, owner=job["owner"], mode="force", reason=reason.strip(),
-            override=override,
-        )
-        if closed is None:
-            return {"status": "uncertain", "reason": "reservation changed during force cleanup"}
-        record = get_terminal_record(config, identity, for_cleanup=True)
-        return manager._resume_cleanup(
-            identity, closed, record=record, reason=reason.strip(), mode="force", resumed=not changed,
-        )
-
-    def _resume_cleanup(self, identity, job, *, record, reason, mode, resumed):
-        """Recover the canonical result and finish the matching cleanup journal."""
-        if job:
-            reason = job.get("closed_reason") or reason
-            mode = job.get("cleanup_mode") or mode
-            record = self._recover_terminal_record(identity, job, record)
-        terminal = record is not None and record["status"] in {self.STATUSES.SUCCESS, self.STATUSES.FAILED}
-        result = {
-            "status": "resumed" if resumed else "cleaned",
-            "reason": reason,
-            "execution_unknown": not terminal and mode not in {"rejected", "expiry"},
-        }
-        if job and job.get("cleanup_pending") is False:
-            if (override := job.get("release_override")):
-                log.warning("Releasing handover for task %s under operator override: %s", identity.task_key, override)
-                result["release_override"] = override
-            Reservations(self).clear_resolved_handover(identity.task_key, job)
-            return {**result, "status": "already_cleaned"}
-        if job and not Reservations(self).can_release(job):
-            return {
-                **result, "status": "uncertain", "execution_unknown": True,
-                "reason": "Admission is closed and the reservation is held pending safe release evidence or an audited override.",
-            }
-        if job and (override := job.get("release_override")):
-            log.warning("Releasing task %s under operator override: %s", identity.task_key, override)
-            result["release_override"] = override
-        return {
-            **result,
-            **self._cleanup_task_artifacts(identity, job, reason=reason, record=record if terminal else None),
-        }
-
-    def _cleanup_task_artifacts(self, identity, job, *, reason, record):
-        """Remove artifacts before marking the exact cleanup journal complete."""
-        task_name = identity.task_key
-        execution = identity.execution.id
-        reservations = Reservations(self)
-        tracking_key = f"{self.conflict_prefix}{task_name}"
-        legacy_resources = self.cache.get(tracking_key, set()) or set()
-        progress_key = f"{self.progress_prefix}{task_name}"
-        released = reservations.release_closed(
-            task_name, execution=execution, owner=job["owner"]
-        ) if job else {"released": 0, "pending": 0}
-        legacy_deleted = sum(bool(self.cache.delete(legacy_key)) for legacy_key in legacy_resources)
-        progress_removed = int(bool(self.cache.delete(progress_key)))
-        legacy_active = self.cache.get(self.active_prefix, set()) or set()
-        if task_name in legacy_active:
-            self.cache.set(self.active_prefix, set(legacy_active) - {task_name}, timeout=None)
-        dashboard_removed = self.cleanup_dashboard_data(task_name) or 0
-
-        self._emit_lifecycle(
-            event="cleanup",
-            task_name=task_name,
-            required=self._requires_cleanup_lifecycle,
-            status=record["status"] if record else self.STATUSES.UNKNOWN,
-            message=reason,
-            result=record.get("details") if record else None,
-            timestamp=record.get("finished_at") if record else None,
-            canonical_terminal=True,
-        )
-
-        if job:
-            reservations._membership(task_name, job["owner"], False)
-            if not reservations.finish_cleanup(task_name, execution=execution, owner=job["owner"]):
-                raise RuntimeError(f"Cleanup journal could not be completed for task {task_name!r}.")
-
-        return {
-            "conflict_lock_keys": released["released"] + released["pending"] + legacy_deleted,
-            "progress_entries": progress_removed,
-            "dashboard_records": dashboard_removed,
-        }
-
-    def add_conflict_ids(
-        self, task_name: str, conflict_ids: dict[str, set[Hashable]]
-    ) -> bool:
-        """Add exclusive resources and undo only this batch on conflict."""
-        from .context import get_current_task
-
-        context = get_current_task()
-        lease = context.lease if context and context.task_name == task_name else None
-        if lease is not None:
-            lease.check()
+        execution_id = identity.execution.id
         try:
-            return Reservations(self).add(task_name, conflict_ids, attempt=lease.attempt if lease else None)
-        except ReservationError:
-            return False
+            execution, _, _ = read_execution_evidence(alias, execution_id)
+            if execution is None:
+                return {"status": "uncertain", "reason": "Matching execution evidence is missing."}
+            if release_despite_unknown_effects and execution.current_attempt is not None:
+                released = release_fenced_execution(
+                    alias, execution_id, execution.current_attempt, actor=actor.strip(), reason=reason.strip(),
+                )
+            else:
+                released = close_execution_admission(alias, execution_id, reason.strip())
+        except (DatabaseError, ResourceContention) as exc:
+            return {"status": "uncertain", "reason": str(exc)}
+        return {"status": "cleaned" if released else "uncertain", "reason": reason.strip()}
 
     def check_conflict(self, object_data: dict[str, list[Hashable]]) -> set[Hashable]:
         """Check if objects are currently locked by other tasks.
@@ -1661,43 +996,18 @@ class TaskCoordinator:
         Returns:
             set: Set of object IDs that are currently locked by other tasks.
         """
-        conflicts = set()
         alias = self.get_coordination_config().database_alias
-        if alias is not None:
-            from .database_resources import resource_key
-            from .models import Resource
+        if alias is None:
+            raise AsyncConfigurationError("Background coordination requires TASK_COORDINATOR_DATABASE_ALIAS.")
+        from .database_resources import resource_key
+        from .models import Resource
 
-            keys = {
-                resource_key(self.conflict_model_prefix, model, pk): pk
-                for model, ids in object_data.items() for pk in ids
-            }
-            owned = Resource.objects.using(alias).filter(pk__in=keys, execution_id__isnull=False)
-            return {keys[key] for key in owned.values_list("pk", flat=True)}
-
-        reservations = Reservations(self)
-        for model_name, obj_ids in object_data.items():
-            for obj_id in obj_ids:
-                if reservations.conflicts(model_name, obj_id):
-                    conflicts.add(obj_id)
-
-        if conflicts:
-            log.warning(f"Conflict detected with IDs {conflicts}")
-        # else:
-        #     log.debug("No conflicts detected")
-
-        return conflicts
-
-    def remove_conflict_ids(
-        self, task_name: str, conflict_ids: Optional[dict[Hashable]] = None
-    ):
-        """Release the task's own locks while preserving registry membership."""
-        log.debug(
-            f"remove_conflict_ids for task_name: {task_name}, conflict_ids: {conflict_ids}"
-        )
-        identity = self.get_task_identity(task_name)
-        Reservations(self).close(
-            task_name, execution=identity.execution.id if identity else None, remove_member=False,
-        )
+        keys = {
+            resource_key(self.conflict_model_prefix, model, pk): pk
+            for model, ids in object_data.items() for pk in ids
+        }
+        owned = Resource.objects.using(alias).filter(pk__in=keys, execution_id__isnull=False)
+        return {keys[key] for key in owned.values_list("pk", flat=True)}
 
     # =============================================================================
     # Progress Tracking Functions
@@ -1765,29 +1075,18 @@ class TaskCoordinator:
             raise ValueError("Progress data must be a string")
         progress_key = f"{self.progress_prefix}{task_name}"
         try:
-            from .state import retired_key
             from .context import get_current_task
 
-            config = self.get_coordination_config()
-            if config.database_alias is None and self.cache.get(retired_key(config, task_name)) is not None:
-                return
-            reservations = Reservations(self) if config.database_alias is None else None
             context = get_current_task()
             lease = context.lease if context and context.task_name == task_name else None
             if lease is not None:
                 lease.check()
-            reservation = reservations.read(task_name) if reservations is not None else None
-            if reservation and reservation.get("state") in {"closed", "terminal"}:
-                return
             identity = self.get_task_identity(task_name)
             observation = self.get_task_observation(task_name, cache_only=True, expected_identity=identity)
             if observation["terminal"]:
                 return
             if identity is not None and (
-                lease is None or (
-                    lease.reservations.execution_id == identity.execution.id if reservations is None
-                    else reservation and reservation.get("execution") == identity.execution.id
-                )
+                lease is None or lease.reservations.execution_id == identity.execution.id
             ):
                 payload = (identity.execution.id, progress_data)
             else:
@@ -1799,11 +1098,6 @@ class TaskCoordinator:
                 except Exception:
                     self._progress_cache_call("delete", progress_key)
                     return
-            reservation = reservations.read(task_name) if reservations is not None else None
-            retired = config.database_alias is None and self.cache.get(retired_key(config, task_name)) is not None
-            if retired or (reservation and reservation.get("state") in {"closed", "terminal"}):
-                self.cache.delete(progress_key)
-                return
             log.debug(f"Updated progress for {task_name}: {progress_data}")
             self._emit_lifecycle(
                 event="progress",
@@ -1828,11 +1122,6 @@ class TaskCoordinator:
             raise ValueError("task_name cannot be empty")
         progress_key = f"{self.progress_prefix}{task_name}"
         try:
-            from .state import retired_key
-
-            config = self.get_coordination_config()
-            if config.database_alias is None and self.cache.get(retired_key(config, task_name)) is not None:
-                return None
             result = self._progress_cache_call("get", progress_key, None)
             if isinstance(result, tuple):
                 stored_execution, payload = result
@@ -1843,25 +1132,6 @@ class TaskCoordinator:
         except Exception as e:
             log.warning(f"Failed to get progress for {task_name}: {e}")
             return None
-
-    def clear_expired_progress_keys(self) -> None:
-        """Clear expired progress keys based on active tasks."""
-        active_tasks = self.get_active_tasks()
-        for task_name in active_tasks:
-            progress_key = f"{self.progress_prefix}{task_name}"
-            try:
-                # Check if key exists but value is None (expired or cleared)
-                if self.cache.get(progress_key) is None and self.cache.has_key(
-                    progress_key
-                ):
-                    self.cache.delete(progress_key)
-                    log.debug(f"Cleared expired progress key for {task_name}")
-            except Exception as e:
-                log.warning(f"Failed to clear expired progress for {task_name}: {e}")
-
-    # =============================================================================
-    # Lifecycle Events
-    # =============================================================================
 
     def async_task_lifecycle(self, event, task_name, **kwargs):
         """Lifecycle hook for task-related events.
@@ -1933,16 +1203,6 @@ class TaskCoordinator:
                     result=result_payload,
                     timestamp=accepted["finished_at"],
                 )
-            if self.get_coordination_config().database_alias is not None:
-                return
-            try:
-                self.remove_active_task(task_name)
-            except Exception:
-                log.exception("Could not clean active task state for %s", task_name)
-            self._emit_lifecycle(event="cleanup", task_name=task_name, status=status)
-            log.debug(
-                "Handled completion for task_name %s (status: %s)", task_name, status
-            )
         except Exception as e:
             log.error(f"Error in handle_task_completion for {task_name}: {e}")
 

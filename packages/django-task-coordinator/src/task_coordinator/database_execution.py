@@ -32,7 +32,9 @@ def validate_database_alias(alias):
     from django.db import connections, router
     from .checks import validate_database_capabilities
 
-    if not alias or alias != getattr(settings, "TASK_COORDINATOR_DATABASE_ALIAS", None) or alias not in connections:
+    if alias is None:
+        raise AsyncConfigurationError("Background coordination requires TASK_COORDINATOR_DATABASE_ALIAS.")
+    if not isinstance(alias, str) or not alias or alias != getattr(settings, "TASK_COORDINATOR_DATABASE_ALIAS", None) or alias not in connections:
         raise AsyncConfigurationError("The task's database alias differs from the live coordinator configuration.")
     connection = connections[alias]
     validate_database_capabilities(connection)

@@ -1,4 +1,6 @@
-"""Tests for reusable task context and factory-bound descendant locks."""
+"""Tests for reusable task context and transaction-bound descendant locks."""
+
+import pytest
 
 from task_coordinator.context import (
     get_current_task,
@@ -33,53 +35,21 @@ def test_nested_task_context_restores_parent_context():
 
 
 def test_register_descendant_conflicts_without_context():
-    called = []
-
-    class DummyManager:
-        def add_conflict_ids(self, *args, **kwargs):
-            called.append((args, kwargs))
-
-    register_descendant_conflicts(
-        "coordinator_testapp.Book", [1, 2], manager_factory=lambda: DummyManager()
-    )
-    assert called == [], "Descendant registration should be a no-op without task context"
+    """An ordinary synchronous caller has no descendant reservation to extend."""
+    register_descendant_conflicts("coordinator_testapp.Book", [1, 2])
+    assert get_current_task() is None, "Descendant registration must leave synchronous calls unbound"
 
 
-def test_register_descendant_conflicts_invokes_manager():
-    added = {}
-
-    class DummyManager:
-        def add_conflict_ids(self, task_name, payload):
-            added["task"] = task_name
-            added["payload"] = payload
-
+def test_register_descendant_conflicts_uses_transaction_guard():
+    """Resolve the model label and preserve typed identifiers for the active guard."""
+    added = []
     with task_context("task-abc"):
-        register_descendant_conflicts(
-            "coordinator_testapp.Book",
-            [1, "2", None],
-            manager_factory=lambda: DummyManager(),
-        )
-    assert added["task"] == "task-abc", "Descendant locks should use the active task key"
-    assert added["payload"] == {"coordinator_testapp.book": {1, "2"}}, "Descendant IDs should retain their original Python types"
+        get_current_task().protect_resources = lambda label, ids: added.append((label, ids))
+        register_descendant_conflicts("coordinator_testapp.Book", [1, "2", None])
+    assert added == [("coordinator_testapp.book", {1, "2"})], "Pass typed IDs to the open transaction guard"
 
 
-def test_failed_descendant_acquisition_stops_before_following_work():
-    """A failed descendant reservation is visible to the protected caller."""
-    class RejectingManager:
-        """Represent a conflict backend that rejects a new protected object."""
-
-        def add_conflict_ids(self, task_name, payload):
-            """Reject acquisition while recording the attempted typed values."""
-            return False
-
-    with task_context("parent"):
-        try:
-            register_descendant_conflicts(
-                "coordinator_testapp.Book", ["uuid-pk"],
-                manager_factory=RejectingManager,
-            )
-        except DescendantConflictError:
-            reached_following_work = False
-        else:
-            reached_following_work = True
-    assert not reached_following_work, "Rejected descendant acquisition must prevent protected work"
+def test_descendant_registration_refuses_work_outside_the_guard():
+    """Require the active database write boundary for descendant registration."""
+    with task_context("parent"), pytest.raises(DescendantConflictError, match="open coordinator transaction"):
+        register_descendant_conflicts("coordinator_testapp.Book", ["uuid-pk"])

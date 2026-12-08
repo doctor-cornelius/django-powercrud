@@ -30,18 +30,12 @@ else:
 
 
 def register_descendant_conflicts(model_path, ids):
-    """Register descendant locks with the legacy public base manager."""
+    """Register descendant locks in the active coordinator transaction."""
     if not coordinator_available:
         return
     from task_coordinator.context import register_descendant_conflicts as register
 
-    def manager_factory():
-        """Resolve the public base manager at call time for legacy overrides."""
-        from powercrud.async_manager import AsyncManager
-
-        return AsyncManager()
-
-    return register(model_path, ids, manager_factory=manager_factory)
+    return register(model_path, ids)
 
 
 __all__ = [

@@ -9,6 +9,9 @@ from sample.models import Book
 
 
 class CustomManager:
+    qcluster_settings = {}
+    conflict_model_prefix = "test:"
+
     def __init__(self, config=None):
         self.config = config
 
@@ -28,6 +31,10 @@ class CustomManager:
     def export_manager_config(self):
         """Expose the config supplied by the selected manager factory."""
         return self.config
+
+    def get_coordination_config(self):
+        """Supply the selected write alias without opening a database."""
+        return SimpleNamespace(database_alias="default", key_namespace="test")
 
 
 class DummyAsyncView(AsyncMixin):
@@ -104,7 +111,18 @@ def test_async_bulk_configuration_error_precedes_conflict_check(monkeypatch):
         )
 
 
+def _stub_async_database_preflight(monkeypatch):
+    """Observe the launch payload without reserving rows or connecting to a database."""
+    monkeypatch.setattr("task_coordinator.database_execution.validate_database_alias", lambda alias: None)
+    monkeypatch.setattr("powercrud.mixins.async_mixin._has_held_bulk_resources", lambda alias, keys: False)
+    monkeypatch.setattr(
+        "powercrud.mixins.async_mixin.transaction.get_connection",
+        lambda **kwargs: SimpleNamespace(in_atomic_block=False, get_autocommit=lambda: True),
+    )
+
+
 def test_handle_async_bulk_operation_enqueues(monkeypatch):
+    _stub_async_database_preflight(monkeypatch)
     captured = {}
 
     class Manager(CustomManager):
@@ -177,6 +195,7 @@ def test_handle_async_bulk_operation_failure(monkeypatch):
 
 
 def test_handle_async_bulk_update_passes_persistence_backend_kwargs(monkeypatch):
+    _stub_async_database_preflight(monkeypatch)
     captured = {}
 
     class Manager(CustomManager):

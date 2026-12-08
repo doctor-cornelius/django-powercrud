@@ -4,50 +4,17 @@ from unittest.mock import patch
 
 from django.test import SimpleTestCase
 
-from coordinator_tests.workers import simple_test_worker
-from coordinator_tests.q2_testing import q2_submission
 from task_coordinator.config import CoordinatorConfig
-from task_coordinator.context import get_current_task, register_descendant_conflicts, task_context
-from task_coordinator.exceptions import SubmissionRejected
 from task_coordinator.manager import TaskCoordinator as AsyncManager
-from task_coordinator.types import ExecutionRef, TaskIdentity
 
 
 class TestCoordinationFactories(SimpleTestCase):
-    """Exercise real cache effects without a q2 worker or consumer dependencies."""
+    """Exercise launch metadata validation before coordinator side effects."""
 
     def setUp(self):
-        """Use different configured cache aliases and namespaces for each location."""
-        self.first = AsyncManager(coordination_config=CoordinatorConfig(enabled=True, cache_name="default", key_namespace="factory-first"))
+        """Use the isolated manager cache and namespace."""
         self.second = AsyncManager(coordination_config=CoordinatorConfig(enabled=True, cache_name="coordinator_async", key_namespace="factory-second"))
-        self.first.cache.clear()
         self.second.cache.clear()
-
-    def test_descendant_factory_selects_cache_and_namespace(self):
-        """Context metadata must not replace the explicitly supplied manager factory."""
-        with task_context("parent", "ignored.until.phase.C.Manager"):
-            register_descendant_conflicts("coordinator_testapp.Book", [1, "2", None], manager_factory=lambda: self.second)
-        resources = {"coordinator_testapp.book": [1]}
-        self.assertEqual(self.second.check_conflict(resources), {1}, "The selected factory must receive descendant reservations")
-        self.assertFalse(self.first.check_conflict(resources), "Descendant registration must not use the other cache")
-
-    def test_inline_worker_reconstructs_supplied_metadata_and_keeps_result(self):
-        """Inline signal execution must bind the manager and retain its cache location."""
-        observed = []
-
-        def context_worker(message, **kwargs):
-            """Record automatic context before running the existing suite worker."""
-            current = get_current_task()
-            observed.append((current.task_name, current.manager.get_coordination_config().key_namespace))
-            return simple_test_worker(message, **kwargs)
-
-        with patch("task_coordinator.q2.async_task", side_effect=q2_submission("execution-id", execute=True)):
-            key = self.second.launch(context_worker, "metadata worker", task_key="worker-key")
-        self.assertEqual(key, "worker-key", "Inline launch must retain its logical key")
-        self.assertEqual(observed, [("worker-key", "factory-second")], "The selected manager and logical key must be available in worker context")
-        self.assertEqual(self.second.get_progress(key), "Processing completed", "The worker-only seam must preserve worker progress")
-        self.assertEqual(self.second.get_task_status_cache_only(key), "success", "Terminal evidence must survive launch return")
-        self.assertIsNone(self.first.get_progress(key), "Worker progress must not leak into another location")
 
     def test_internal_launch_rejects_reserved_worker_metadata_conflicts(self):
         """Reserved metadata must fail before enqueue or any cache reservation."""
@@ -57,33 +24,3 @@ class TestCoordinationFactories(SimpleTestCase):
                     self.second.launch("worker", task_key="reserved-key", worker_kwargs={field: "conflicting"})
                 enqueue.assert_not_called()
                 self.assertIsNone(self.second.get_progress("reserved-key"), "Conflicting worker metadata must not create task state")
-
-    def test_shared_launch_order_and_registration_failure_handling(self):
-        """A failed active registration must block delivery and release acquired locks."""
-        for raises in (False, True):
-            with self.subTest(raises=raises):
-                events = []
-
-                def register(*args, **kwargs):
-                    """Represent both legacy registration failure forms."""
-                    events.append("register")
-                    if raises:
-                        raise RuntimeError("registration failed")
-                    return False
-
-                def submit(*args, **kwargs):
-                    """Run real signal preparation before simulating broker delivery."""
-                    execution_id = q2_submission("exec")(*args, **kwargs)
-                    events.append("deliver")
-                    return execution_id
-
-                with (
-                    patch("task_coordinator.q2.async_task", side_effect=submit),
-                    patch.object(self.second, "add_active_task", side_effect=register),
-                    patch.object(self.second, "_emit_lifecycle", side_effect=lambda **kw: events.append(kw["event"])),
-                ):
-                    task_key = f"order-key-{raises}"
-                    with self.assertRaises(SubmissionRejected):
-                        self.second.launch("worker", task_key=task_key, conflict_ids={"app.Model": {1}})
-                self.assertEqual(events, ["register"], "A launch with incomplete registration must not announce or deliver")
-                self.assertFalse(self.second.check_conflict({"app.Model": [1]}), "Rejection must release the reservation")

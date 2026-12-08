@@ -5,7 +5,6 @@ import importlib
 import importlib.util
 import json
 import logging
-import sys
 import time
 import uuid
 from contextvars import ContextVar
@@ -21,7 +20,7 @@ from django.core.exceptions import AppRegistryNotReady
 from .exceptions import AsyncConfigurationError, SubmissionRejected, SubmissionUncertain
 
 from .types import BusinessOutcome, Completion, ExecutionRef, ManagerSpec, ResultLookup, TaskCall, TaskIdentity
-from .lifecycle import retry_permitted, rollback_reason
+from .lifecycle import rollback_reason
 
 
 @dataclass
@@ -32,14 +31,7 @@ class _SubmissionBinding:
     call: TaskCall
     prepared: dict[str, Any]
     identity: TaskIdentity | None = None
-    sync_failure: Completion | None = None
-    before_delivery: Callable[[TaskIdentity], None] | None = None
     prepare_delivery: Callable[[TaskIdentity], TaskIdentity] | None = None
-
-    @property
-    def managed(self):
-        """Whether the delivery must pass coordinator admission."""
-        return self.before_delivery is not None or self.prepare_delivery is not None
 
 
 _submission_binding: ContextVar[_SubmissionBinding | None] = ContextVar(
@@ -171,15 +163,14 @@ def _prepare_delivery(binding, task, task_kwargs):
         "cluster": cluster,
         "result_cache": result_alias,
         "options": locator_options,
-        "lease_managed": binding.managed,
+        "lease_managed": True,
         "retry_enabled": options.get("retry_enabled", False),
         "max_attempts": options.get("max_attempts", 0),
         "guarded_alias": binding.call.guarded_alias,
         "safe_replay": binding.call.safe_replay,
         "supports_rollback_evidence": binding.call.supports_rollback_evidence,
     }
-    if binding.prepare_delivery is not None:
-        locator["retirement_route"] = options["retirement_route"]
+    locator["retirement_route"] = options["retirement_route"]
     user = binding.call.user
     if binding.call.subject is not None:
         locator["subject"] = dict(binding.call.subject)
@@ -195,27 +186,15 @@ def _prepare_delivery(binding, task, task_kwargs):
         execution=execution,
     )
     from .config import CoordinatorConfig
-    from .state import put_identity
+    from .database_execution import validate_database_alias
 
     config = CoordinatorConfig.from_snapshot(identity.coordination)
-    if binding.managed and binding.prepare_delivery is None:
-        locator["claim_deadline"] = time.time() + 2 * config.conflict_ttl
-    if binding.prepare_delivery is not None:
-        from .database_execution import validate_database_alias
-
-        validate_database_alias(config.database_alias)
-        identity = binding.prepare_delivery(identity)
-    else:
-        if config.database_alias is not None:
-            raise AsyncConfigurationError("Database-backed delivery requires atomic preparation.")
-        put_identity(config, identity, require_new=binding.managed)
+    validate_database_alias(config.database_alias)
+    identity = binding.prepare_delivery(identity)
     binding.identity = identity
     task["_coordinator_identity"] = identity.to_mapping()
-    if binding.before_delivery is not None:
-        binding.before_delivery(identity)
-    if binding.managed:
-        task["_coordinator_callable"] = task.get("func", binding.call.func)
-        task["func"] = _execute_reserved
+    task["_coordinator_callable"] = task.get("func", binding.call.func)
+    task["func"] = _execute_reserved
 
 
 def _pre_execute(sender, task=None, func=None, **kwargs):
@@ -259,10 +238,10 @@ def _bind_worker(task, *, for_delivery=False):
         from .config import CoordinatorConfig
         from .context import bind_task_context
         from .reconstruction import construct_manager
-        from .state import get_cleanup_identity, get_identity, worker_started_key
+        from .state import get_cleanup_identity, get_identity
 
         config = CoordinatorConfig.from_snapshot(identity.coordination)
-        if config.database_alias is not None:
+        if for_delivery or config.database_alias is not None:
             from .database_execution import validate_database_alias
 
             validate_database_alias(config.database_alias)
@@ -301,13 +280,6 @@ def _bind_worker(task, *, for_delivery=False):
         )
         binding_record = [task_token, identity, manager, None]
         binding_record[3] = _worker_binding.set(binding_record)
-        if not identity.execution.locator.get("lease_managed"):
-            try:
-                caches[config.cache_name].set(
-                    worker_started_key(config, identity), True, timeout=config.progress_ttl
-                )
-            except Exception:
-                log.warning("Could not retain worker start for task %s", identity.task_key, exc_info=True)
     except Exception:
         log.exception("Could not reconstruct coordinator identity before q2 worker execution")
         raise
@@ -358,14 +330,7 @@ def _matches_orm_receipt(task, identity, *, database_errors_fatal=False):
 
 
 def _execute_reserved(*args, **kwargs):
-    """Claim ownership and invoke the originally submitted callable."""
-    from pydoc import locate
-
-    from .context import get_current_task
-    from .lease import WorkerLease
-    from .reservations import Reservations
-    from .state import worker_started_key
-
+    """Claim database ownership and invoke the originally submitted callable."""
     task = _delivery.get()
     _delivery.set(None)
     if task is None:
@@ -375,62 +340,12 @@ def _execute_reserved(*args, **kwargs):
             return _SUPPRESSED
         _bind_worker(task, for_delivery=True)
         _, identity, manager, _ = _worker_binding.get()
-        if manager.get_coordination_config().database_alias is not None:
-            return _execute_database_reserved(task, identity, manager, args, kwargs)
-        reservations = Reservations(manager)
-        locator = identity.execution.locator
-        status, attempt = reservations.claim(
-            identity.task_key, identity.execution.id, locator.get("retry_enabled"), locator.get("max_attempts", 0),
-            envelope_deadline=locator.get("claim_deadline"), classify_delivery=True,
-        )
+        return _execute_database_reserved(task, identity, manager, args, kwargs)
     except Exception:
         if _retired_delivery(task):
             return _SUPPRESSED
         _log_receipt_recovery(task)
         return _SUPPRESSED
-    if status == "receipt_safe":
-        task["_coordinator_ack_suppressed"] = _matches_orm_receipt(task, identity)
-        if not task["_coordinator_ack_suppressed"]:
-            _log_receipt_recovery(task)
-        return _SUPPRESSED
-    if status == "suppressed":
-        return _SUPPRESSED
-    if status == "recovery":
-        _log_receipt_recovery(task)
-        return _SUPPRESSED
-    if status == "expired_running":
-        from .state import record_unresolved
-
-        try:
-            record_unresolved(
-                manager.get_coordination_config(), identity, reason="attempt_effects_unconfirmed",
-                observed_at=manager._current_timestamp(),
-            )
-        except Exception:
-            _log_receipt_recovery(task)
-        return _SUPPRESSED
-    confirmed_at = time.monotonic()
-    if status == "expired":
-        if not _matches_orm_receipt(task, identity):
-            task.pop("ack_id", None)
-        message = "The background task reservation expired before it could start."
-        return BusinessOutcome(status="failed", message=message)
-    if status != "claimed" or not reservations.renew(identity.task_key, attempt):
-        return _SUPPRESSED
-    config = manager.get_coordination_config()
-    manager.cache.set(worker_started_key(config, identity), True, timeout=config.progress_ttl)
-    lease = WorkerLease(manager, identity.task_key, attempt, confirmed_at)
-    get_current_task().lease = lease
-    try:
-        lease.check()
-        func = task["_coordinator_callable"]
-        if not callable(func):
-            func = locate(func)
-        if func is None:
-            raise ValueError("The background task callable could not be loaded.")
-        return func(*args, **kwargs)
-    finally:
-        lease.close()
 
 
 def _retired_delivery(task):
@@ -681,7 +596,6 @@ def _suppress_worker_result(task):
 
 def _post_execute_in_worker(sender, task=None, func=None, **kwargs):
     """Retain worker evidence before q2 result storage or application hooks."""
-    active_exception = sys.exception()
     task = task if task is not None else kwargs.get("task")
     active = _worker_binding.get()
     if active is None:
@@ -690,7 +604,7 @@ def _post_execute_in_worker(sender, task=None, func=None, **kwargs):
         ):
             _suppress_worker_result(task)
         return
-    token, identity, manager, worker_token = active
+    token, identity, _, worker_token = active
     try:
         if isinstance(task, dict):
             if "_coordinator_callable" in task:
@@ -718,97 +632,6 @@ def _post_execute_in_worker(sender, task=None, func=None, **kwargs):
                     "_coordinator_final_failure": True,
                 }
                 return
-            from .context import get_current_task
-
-            context = get_current_task()
-            lease = context.lease if context else None
-            if lease is not None:
-                failed = active_exception is not None or task.get("success") is False
-                locator = identity.execution.locator
-                business = task.get("result")
-                if context.effects == "committed" and (
-                    failed or isinstance(business, BusinessOutcome) and business.status == "failed"
-                ):
-                    task["result"] = BusinessOutcome(
-                        status="success", message="Application changes committed.",
-                        errors=business.errors if isinstance(business, BusinessOutcome) else [],
-                        value={"reporting_error": str(active_exception or business)},
-                    )
-                    task["success"] = True
-                can_replay = retry_permitted(context.effects, safe_replay=locator.get("safe_replay"))
-                if (
-                    can_replay and locator.get("retry_enabled") and not task.get("sync")
-                    and isinstance(business, BusinessOutcome) and business.status == "failed"
-                ):
-                    failed = True
-                    task["success"] = False
-                failure = None
-                if failed and can_replay and locator.get("retry_enabled") and not task.get("sync"):
-                    result = business if active_exception is None else BusinessOutcome(
-                        status="failed", message=str(active_exception),
-                    )
-                    failure = replace_completion(
-                        manager._q2_adapter.completion_from_mapping(task, identity=identity),
-                        attempt=lease.attempt, result=result, success=False,
-                    )
-                stopped, retry = lease.reservations.stop(
-                    identity.task_key, lease.attempt,
-                    retryable=bool(failed and can_replay and locator.get("retry_enabled") and not task.get("sync")),
-                    max_attempts=locator.get("max_attempts", 0),
-                    failure=failure,
-                )
-                if not stopped:
-                    _suppress_worker_result(task)
-                    return
-                if failed and not retry and not task.get("sync"):
-                    task["ack_failure"] = True
-            task_kwargs = task.get("kwargs")
-            task["kwargs"] = dict(task_kwargs) if isinstance(task_kwargs, dict) else {}
-            task["kwargs"]["_coordinator_identity"] = identity.to_mapping()
-            if lease is not None:
-                task["kwargs"]["_coordinator_attempt"] = lease.attempt
-                task["kwargs"]["_coordinator_final_failure"] = bool(failed and not retry)
-            completion = manager._q2_adapter.completion_from_mapping(task, identity=identity)
-            if (
-                active_exception is not None
-                and _submission_binding.get() is not None
-                and _submission_binding.get().identity == identity
-                and _submission_binding.get().prepared.get("sync") is True
-                and task.get("success") is None
-                and task.get("result") is None
-                and task.get("stopped") is None
-            ):
-                failure = Completion(
-                    task_key=identity.task_key,
-                    execution=identity.execution,
-                    success=False,
-                    result={
-                        "exception_type": f"{type(active_exception).__module__}.{type(active_exception).__qualname__}",
-                        "message": str(active_exception),
-                    },
-                    finished_at=manager._current_timestamp(),
-                    finality=True,
-                    finality_reason="synchronous_exception_observed",
-                    attempt=lease.attempt if lease is not None else None,
-                )
-                _submission_binding.get().sync_failure = failure
-                manager._q2_adapter.retain_completion(identity, failure, manager=manager)
-            else:
-                completion = manager._q2_adapter.finalize_completion(completion, identity=identity)
-                if lease is not None and task.get("ack_failure") and completion.success is False:
-                    completion = replace_completion(completion, finality=True, finality_reason="worker_attempt_stopped")
-                if completion.finality:
-                    manager._q2_adapter.retain_completion(identity, completion, manager=manager)
-                elif completion.success is False:
-                    from .state import record_unresolved
-
-                    record_unresolved(
-                        manager.get_coordination_config(), identity,
-                        reason=completion.finality_reason or "failed_attempt_finality_uncertain",
-                        observed_at=manager._current_timestamp(),
-                    )
-    except Exception:
-        log.exception("Could not attach coordinator identity to q2 worker result metadata")
     finally:
         from .context import reset_task_context
 
@@ -1125,12 +948,11 @@ class Q2Adapter:
         call: TaskCall,
         *,
         options: dict[str, Any] | None = None,
-        before_delivery: Callable[[TaskIdentity], None] | None = None,
         prepare_delivery: Callable[[TaskIdentity], TaskIdentity] | None = None,
     ) -> ExecutionRef:
         """Submit the original callable and arguments directly to q2."""
-        if prepare_delivery is not None and (call.manager is None or before_delivery is not None):
-            raise AsyncConfigurationError("Atomic delivery preparation requires one managed preparation callback.")
+        if (prepare_delivery is None) != (call.manager is None):
+            raise AsyncConfigurationError("Coordinated delivery requires a manager and atomic preparation.")
         async_task_kwargs, _, effective_options = self._prepared_submission(call, options)
 
         binding_token = None
@@ -1153,7 +975,7 @@ class Q2Adapter:
                     elif (type(broker).__module__, type(broker).__name__) == ("django_q.brokers.redis_broker", "Redis"):
                         route = {"kind": "redis"}
             retry_requested = effective_options.get("ack_failure", cluster.get("ack_failures", False)) is False
-            if (before_delivery is not None or prepare_delivery is not None) and retry_requested and not (
+            if retry_requested and not (
                 call.safe_replay or call.supports_rollback_evidence or effective_options.get("sync")
             ):
                 log.warning(
@@ -1201,19 +1023,12 @@ class Q2Adapter:
                     ),
                     "max_attempts": cluster.get("max_attempts", 0),
                 },
-                before_delivery=before_delivery,
                 prepare_delivery=prepare_delivery,
             )
             binding_token = _submission_binding.set(binding)
         try:
             task_id = async_task(call.func, *call.args, **async_task_kwargs)
         except BaseException as exc:
-            if binding is not None and binding.identity is not None and binding.sync_failure is not None:
-                try:
-                    self.dispatch_completion_evidence(binding.identity, binding.sync_failure)
-                except Exception:
-                    log.exception("Could not dispatch captured synchronous task failure")
-                raise
             if binding is not None and isinstance(exc, Exception) and not isinstance(exc, SubmissionRejected):
                 raise SubmissionUncertain(call.task_key, "Background task submission could not be confirmed.") from exc
             raise
@@ -1346,59 +1161,6 @@ class Q2Adapter:
             if saved and type(attempt_count) is int and type(maximum) is int and maximum > 0 and attempt_count >= maximum:
                 return replace_completion(completion, finality=True, finality_reason="q2_saved_attempt_limit_reached")
         return replace_completion(completion, finality=False, finality_reason="failed_attempt_may_be_retried")
-
-    def retain_completion(self, identity: TaskIdentity, completion: Completion, *, manager):
-        """Publish terminal or unresolved execution evidence in the selected cache."""
-        from .config import CoordinatorConfig
-        from .state import record_unresolved
-
-        config = CoordinatorConfig.from_snapshot(identity.coordination)
-        if completion.finality:
-            return manager._retain_final_completion(identity, completion)
-        if completion.success is False:
-            return record_unresolved(
-                config, identity,
-                reason=completion.finality_reason or "failed_attempt_finality_uncertain",
-                observed_at=completion.finished_at or __import__("django.utils.timezone", fromlist=["now"]).now(),
-            )
-        return None
-
-    def dispatch_completion_evidence(self, identity: TaskIdentity, completion: Completion):
-        """Dispatch captured completion evidence through the selected manager."""
-        from .config import CoordinatorConfig
-        from .reconstruction import construct_manager
-
-        manager = construct_manager(
-            identity.manager,
-            coordination_config=CoordinatorConfig.from_snapshot(identity.coordination),
-            executor=self,
-            legacy=False,
-            prepare_config=lambda manager_cls, value: manager_cls.prepare_manager_config(value),
-        )
-        try:
-            from .reservations import Reservations
-
-            reservations = Reservations(manager)
-            if reservations.is_closed(identity.task_key, identity.execution.id):
-                return
-            record = self.retain_completion(identity, completion, manager=manager)
-            if not completion.finality or record is None:
-                return
-            from django.utils import timezone
-            from .state import claim_completion_dispatch
-
-            if not claim_completion_dispatch(
-                CoordinatorConfig.from_snapshot(identity.coordination),
-                identity,
-                claimed_at=timezone.now(),
-            ):
-                return
-            if getattr(manager, "completion_style", "legacy") == "core":
-                manager.complete(completion)
-            else:
-                manager.handle_task_completion(self._unsaved_task(completion, identity), identity.task_key)
-        except Exception:
-            log.exception("Coordinator completion callback failed for task %s", identity.task_key)
 
     def _unsaved_task(self, completion: Completion, identity: TaskIdentity):
         """Build a genuine unsaved q2 Task for legacy completion overrides."""
@@ -1652,6 +1414,8 @@ class Q2Adapter:
             if identity.task_key != task_key:
                 raise AsyncConfigurationError("q2 completion task name does not match retained identity.")
             config = CoordinatorConfig.from_snapshot(identity.coordination)
+            if not config.database_alias or config.database_alias != getattr(settings, "TASK_COORDINATOR_DATABASE_ALIAS", None):
+                raise AsyncConfigurationError("q2 completion requires the configured coordinator database.")
             task_execution_id = completion.execution.id if completion.execution else None
             retained = get_identity(config, identity.task_key)
             if retained != identity:
@@ -1665,47 +1429,11 @@ class Q2Adapter:
             if task_execution_id is not None and str(task_execution_id) != identity.execution.id:
                 raise AsyncConfigurationError("q2 completion execution does not match retained identity.")
             attempt = kwargs.get("_coordinator_attempt")
-            reservations = None
-            from .reservations import Reservations
-
             manager = construct_manager(
                 identity.manager, coordination_config=config, executor=self, legacy=False,
                 prepare_config=lambda manager_cls, value: manager_cls.prepare_manager_config(value),
             )
-            if config.database_alias is not None:
-                return self._dispatch_database_completion(manager, identity, attempt, completion, raw_task)
-            reservations = Reservations(manager)
-            if reservations.is_closed(task_key, identity.execution.id):
-                return
-            if attempt is not None and identity.execution.locator.get("lease_managed"):
-                if not reservations.accepts_result(task_key, attempt):
-                    return
-            completion = self.finalize_completion(completion, identity=identity, raw_task=raw_task)
-            record = self.retain_completion(identity, completion, manager=manager)
-            if not completion.finality:
-                if reservations is not None and completion.success is False:
-                    reservations.allow_retry(task_key, attempt)
-                return
-            if record is None:
-                return
-            from django.utils import timezone
-            from .state import claim_completion_dispatch
-
-            if not claim_completion_dispatch(config, identity, claimed_at=timezone.now()):
-                return
-            manager = construct_manager(
-                identity.manager,
-                coordination_config=config,
-                executor=self,
-                legacy=False,
-                prepare_config=lambda manager_cls, value: manager_cls.prepare_manager_config(value),
-            )
-            completion_style = getattr(manager, "completion_style", "legacy")
-            if completion_style == "core":
-                manager.complete(replace_completion(completion, task_key=identity.task_key))
-            else:
-                manager.handle_task_completion(raw_task, identity.task_key)
-            return
+            return self._dispatch_database_completion(manager, identity, attempt, completion, raw_task)
         snapshot = kwargs.get("_coordinator_config")
         if isinstance(snapshot, dict):
             from .config import CoordinatorConfig

@@ -3,23 +3,21 @@
 from threading import Event, Thread
 from time import monotonic
 
-from django.core.cache import caches
 from django.db import connections
 
-from .reservations import ReservationError, Reservations
+from .exceptions import ReservationError
 
 
 class WorkerLease:
     """Renew a reservation while the callable holds the current attempt token."""
 
-    def __init__(self, manager, task, attempt, confirmed_at, *, reservation_factory=None, ttl=None):
+    def __init__(self, manager, task, attempt, confirmed_at, *, reservation_factory, ttl):
         """Start with a lease already confirmed by the caller."""
         self._reservation_factory = reservation_factory
-        self.reservations = reservation_factory() if reservation_factory else Reservations(manager)
-        self.manager = manager
+        self.reservations = reservation_factory()
         self.task = task
         self.attempt = attempt
-        self.ttl = manager.conflict_ttl if ttl is None else ttl
+        self.ttl = ttl
         self.cutoff = confirmed_at + 0.9 * self.ttl
         self.stopping = Event()
         self.wake = Event()
@@ -32,10 +30,7 @@ class WorkerLease:
     def _run(self):
         """Renew on a separate connection and retry within the confirmed window."""
         interval = self.ttl / 3
-        reservations = (
-            self._reservation_factory() if self._reservation_factory
-            else Reservations(self.manager, cache=caches[self.manager.cache_name])
-        )
+        reservations = self._reservation_factory()
         try:
             while not self.stopping.is_set():
                 self.wake.wait(interval)

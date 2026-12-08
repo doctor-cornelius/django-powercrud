@@ -427,6 +427,10 @@ Phase H upgrade guide record for commit 1:
 | `MAX_TASK_DURATION` | PowerCRUD defaults and manager config, legacy lifetime validation and startup notice W005 | Worker timeout in `Q_CLUSTER` |
 | `CLEANUP_SCHEDULE_INTERVAL` | PowerCRUD defaults and the manager's advisory interval attribute | `TASK_COORDINATOR_TIMING["RECOVERY_INTERVAL"]` drives the recovery schedule |
 
+Commit 2 removes cache reservations, the active and ownership registries, conditional cache operations and cached deferred access. The G5.1 trace leaves optional progress reads and writes, post-commit progress deletion, the explicit cache health diagnostic, and q2 result lookup and probe cleanup. The cached retirement check in `create_progress_key` is still listed for commit 3. q2 keeps its configured cache-alias check.
+
+Commit 2 verification passed 149 coordinator tests on PostgreSQL, 132 focused PowerCRUD server tests and three browser Stop cases. The browser cases cover rollback, commit and unrelated write failure through the durable attempt and real HTTP Stop endpoint.
+
 ##### G5.3.2 WriteGuard
 
 Before edits, list every `AsyncMixin` branch conditioned on `get_guarded_handover_alias` or `TASK_COORDINATOR_GUARDED_HANDOVER`. Compare current and proposed database-mode behavior with the setting present and absent. Include conflict-check enablement, the fail-closed return from `_check_for_conflicts`, and the form, delete and submission branches. Stop for Michael before editing if any behavior changes. If the behavior matches, delete the unreleased app, model and migration with their remaining references, including the PowerCRUD adapter. Record the comparison and targeted test results for commit 4.

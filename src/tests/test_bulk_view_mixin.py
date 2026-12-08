@@ -513,6 +513,13 @@ def test_async_bulk_update_submits_pickle_safe_field_metadata(rf, monkeypatch):
     class CapturingManager:
         """Capture the q2 call to inspect its positional worker payload."""
 
+        qcluster_settings = {}
+        conflict_model_prefix = "test:"
+
+        def get_coordination_config(self):
+            """Use the test write database for this deferred submission."""
+            return SimpleNamespace(database_alias="default", key_namespace="metadata-test")
+
         def generate_task_name(self):
             """Return a stable logical task key for the test."""
             return "async-field-metadata-test"
@@ -531,6 +538,7 @@ def test_async_bulk_update_submits_pickle_safe_field_metadata(rf, monkeypatch):
             captured["kwargs"] = kwargs
 
     manager = CapturingManager()
+    monkeypatch.setattr("task_coordinator.database_execution.validate_database_alias", lambda alias: None)
     monkeypatch.setattr(view, "get_async_manager", lambda: manager)
     monkeypatch.setattr(view, "get_async_manager_class_path", lambda: "sample.Manager")
     monkeypatch.setattr(view, "get_async_manager_config", lambda: None)
@@ -583,14 +591,16 @@ def test_async_bulk_update_submits_pickle_safe_field_metadata(rf, monkeypatch):
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("delete_selected", [False, True])
 @pytest.mark.parametrize("outcome", ["commit", "rollback", "savepoint", "rejected", "uncertain"])
-def test_bulk_submission_runs_only_after_commit(rf, monkeypatch, delete_selected, outcome):
+def test_bulk_submission_runs_only_after_commit(rf, monkeypatch, settings, delete_selected, outcome):
     """Exercise real commit and savepoint boundaries with a separate reader connection."""
     from django.contrib.auth import get_user_model
 
     request = make_htmx_request(rf, method="post")
     request.user = get_user_model().objects.create_user(username=f"bulk-{outcome}")
     view = HarnessView(request)
+    settings.TASK_COORDINATOR_DATABASE_ALIAS = Book.objects.db
     manager = AsyncManager()
+    monkeypatch.setattr("task_coordinator.database_execution.validate_database_alias", lambda alias: None)
     task_key = manager.generate_task_name()
     alias = Book.objects.db
     observed = []
@@ -663,7 +673,7 @@ def test_bulk_submission_runs_only_after_commit(rf, monkeypatch, delete_selected
         poll = progress_view(manager_factory=lambda: manager)(poll_request)
         result = json.loads(poll.content)
         assert result["reason"] == f"submission_{outcome}", "Deferred errors must reach progress."
-        assert result["terminal"] is False, "Submission evidence must not imply an execution outcome."
+        assert result["terminal"] is (outcome == "rejected"), "Only definite rejection settles submission."
         expected_status = 286 if outcome == "rejected" else 200
         assert poll.status_code == expected_status, "Only definite rejection should stop polling immediately."
 

@@ -572,6 +572,9 @@ class AsyncMixin:
         from task_coordinator.exceptions import SubmissionRejected, SubmissionUncertain
         coordinator = getattr(async_manager, "get_coordination_config", lambda: None)()
         coordinator_alias = getattr(coordinator, "database_alias", None)
+        if coordinator_alias is None:
+            error = AsyncConfigurationError("Background coordination requires TASK_COORDINATOR_DATABASE_ALIAS.")
+            return self.async_queue_failure(request, error, selected_ids)
 
         # Check for conflicts only after explicit async setup has been validated.
         if coordinator_alias is None and self.get_guarded_handover_alias() is None and self.get_conflict_checking_enabled() and self._check_for_conflicts(
@@ -645,9 +648,6 @@ class AsyncMixin:
 
             def record_deferred_issue(issue):
                 """Retain a callback failure if preparation has not consumed the grant."""
-                if coordinator_alias is None:
-                    async_manager._record_submission_issue(task_name, issue)
-                    return
                 from task_coordinator.database_execution import record_submission_issue
 
                 try:
@@ -689,22 +689,17 @@ class AsyncMixin:
             if coordinator_alias is not None and not connection.in_atomic_block and not connection.get_autocommit():
                 raise AsyncConfigurationError("Deferred submission requires a Django atomic block.")
             if connection.in_atomic_block:
-                from powercrud.async_progress import requester, submission_access_key
+                from powercrud.async_progress import requester
+                from task_coordinator.database_execution import reserve_pending_access
 
                 actor = requester(user)
-                if coordinator_alias is not None:
-                    from task_coordinator.database_execution import reserve_pending_access
-
-                    pending_id = reserve_pending_access(database_alias, coordinator.key_namespace, task_name, actor).pk
-                    task_kwargs["_pending_submission_id"] = pending_id
-                elif actor is not None:
-                    async_manager.cache.set(submission_access_key(async_manager, task_name), actor, timeout=60)
+                pending_id = reserve_pending_access(database_alias, coordinator.key_namespace, task_name, actor).pk
+                task_kwargs["_pending_submission_id"] = pending_id
                 response = self.async_queue_waiting_for_commit(request, task_name, selected_ids)
                 transaction.on_commit(submit_after_commit, using=database_alias)
                 return response
             submit_bulk_operation()
         except SubmissionUncertain:
-            async_manager._record_submission_issue(task_name, "uncertain")
             return self._render_async_queue_progress(
                 request,
                 task_name,

@@ -248,15 +248,13 @@ def test_bulk_success_stays_visible_until_dismissed(page, books_url, sample_book
 
 
 @pytest.mark.parametrize("outcome", ["rollback", "commit", "failure"])
-def test_request_stop_reports_the_transaction_result(page, books_url, sample_books, client, outcome):
+def test_request_stop_reports_the_transaction_result(page, books_url, sample_books, client, outcome, settings):
     """Use the actual modal, stop endpoint, reservation and database transaction."""
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
-    from types import SimpleNamespace
     from unittest.mock import patch
     from uuid import uuid4
 
-    from django.conf import settings
     from django.contrib.auth import get_user_model
     from django.db import DEFAULT_DB_ALIAS, connections
     from django.middleware.csrf import get_token
@@ -264,14 +262,20 @@ def test_request_stop_reports_the_transaction_result(page, books_url, sample_boo
 
     from powercrud.async_manager import AsyncManager
     from powercrud.async_progress import requester
-    from task_coordinator.context import get_current_task, task_context
-    from task_coordinator.reservations import Reservations
-    from task_coordinator.types import BusinessOutcome, Completion, ExecutionRef, TaskIdentity
-    from task_coordinator.write_protection import StopRequested, bulk_write_transaction
+    from task_coordinator.config import database_timing
+    from task_coordinator.database_execution import StopRequested, claim_execution, guarded_attempt, prepare_execution
+    from task_coordinator.database_resources import resource_key
+    from task_coordinator.models import Attempt, CoordinationLock
+    from task_coordinator.q2 import _finish_database_attempt
+    from task_coordinator.types import BusinessOutcome, ExecutionRef, TaskIdentity
 
+    alias = DEFAULT_DB_ALIAS
+    if connections[alias].vendor != "postgresql":
+        pytest.skip("The browser stop test uses PostgreSQL write and Stop connections")
+    settings.TASK_COORDINATOR_DATABASE_ALIAS = alias
+    CoordinationLock.objects.get_or_create(pk=1)
     manager = AsyncManager()
     config = manager.get_coordination_config()
-    reservations = Reservations(manager)
     commit_wins = outcome == "commit"
     task = uuid4().hex
     user = get_user_model().objects.get(pk=client.session["_auth_user_id"])
@@ -300,30 +304,27 @@ def test_request_stop_reports_the_transaction_result(page, books_url, sample_boo
             wait_for_post()
             commit()
 
-        success = True
-        result = None
-        failure = RuntimeError("Unrelated write failure")
+        result = failure = None
         try:
-            with task_context(task, coordination_config=config):
-                get_current_task().lease = lease
+            try:
                 with patch.object(connection, "commit", side_effect=commit_after_post if commit_wins else commit):
-                    with bulk_write_transaction(model, [pk], using=DEFAULT_DB_ALIAS):
+                    with guarded_attempt(alias, execution.id, attempt.pk):
                         model.objects.filter(pk=pk).update(bestseller=True)
                         if not commit_wins:
                             wait_for_post()
                         if outcome == "failure":
-                            raise failure
-        except StopRequested:
-            success = False
-        except RuntimeError as error:
-            if error is not failure:
-                raise
-            success = False
-            result = BusinessOutcome("failed", errors=[str(error)])
+                            raise RuntimeError("Unrelated write failure")
+            except StopRequested as error:
+                failure = error
+            except RuntimeError as error:
+                if outcome != "failure":
+                    raise
+                failure = error
+                result = BusinessOutcome("failed", errors=[str(error)])
+            _finish_database_attempt({}, identity, manager, attempt, result, failure, False, 0)
+            manager._q2_adapter.resume_database_completion(identity, attempt.pk)
         finally:
             connection.close()
-        reservations.stop(task, attempt, retryable=not success)
-        manager.complete(Completion(task, execution, success, result, finality=True, attempt=attempt))
 
     endpoint = reverse("powercrud:async_progress")
     request = RequestFactory().get(books_url)
@@ -354,9 +355,18 @@ def test_request_stop_reports_the_transaction_result(page, books_url, sample_boo
     modal = page.locator("#powercrudBaseModal")
     modal.locator("input.field-toggle[value='bestseller']").check()
     modal.locator("select[name='bestseller']").select_option("true")
-    manager.put_task_identity(identity)
-    reservations.prepare(task, execution.id)
-    assert reservations.add(task, {resource: {pk}}), "Reserve the sample book before claiming"
+    prepare_execution(
+        alias, namespace=config.key_namespace, identity=identity,
+        keys={resource_key(manager.conflict_model_prefix, resource, pk)}, timing=database_timing(),
+    )
+    identity = manager.get_task_identity(task)
+
+    def claim():
+        """Claim the exact prepared execution before requesting Stop."""
+        claimed = claim_execution(alias, execution.id, ttl=60, max_attempts=2)
+        assert claimed is not None, "The prepared execution must admit one worker"
+        return claimed
+
     if outcome == "rollback":
         def claim_before_cancel(route):
             """Let first claim win after the browser submits its queued target."""
@@ -365,7 +375,7 @@ def test_request_stop_reports_the_transaction_result(page, books_url, sample_boo
                 assert parse_qs(route.request.post_data, keep_blank_values=True)["attempt"] == [""], (
                     "The first click must send the queued target"
                 )
-                _, attempt = reservations.claim(task, execution.id, True, 0)
+                attempt = claim()
             route.continue_()
 
         attempt = None
@@ -376,11 +386,10 @@ def test_request_stop_reports_the_transaction_result(page, books_url, sample_boo
         notice = modal.get_by_text("The task had already started. Select Request stop again to stop it.")
         expect(notice).to_be_visible()
         page.unroute(pattern, claim_before_cancel)
-        assert not reservations.stop_requested(task, attempt), "The queued click must not stop the claimed attempt"
+        assert Attempt.objects.get(pk=attempt.pk).stopped_at is None, "The queued click must not stop the claimed attempt"
     else:
-        _, attempt = reservations.claim(task, execution.id, True, 0)
+        attempt = claim()
         modal.get_by_role("button", name="Apply Changes").click()
-    lease = SimpleNamespace(attempt=attempt, reservations=reservations, check=lambda **kwargs: None)
     with ThreadPoolExecutor(max_workers=1) as pool:
         work = pool.submit(write)
         try:
@@ -395,8 +404,8 @@ def test_request_stop_reports_the_transaction_result(page, books_url, sample_boo
     heading = {"rollback": "Stopped", "commit": "Bulk Operation Completed", "failure": "Bulk Operation Failed"}
     expect(modal.get_by_role("heading", name=heading[outcome])).to_be_visible()
     assert model.objects.get(pk=pk).bestseller == commit_wins, "Saved rows must match the reported operation"
-    assert reservations.owner(resource, pk) is None, "Both outcomes must release the matching reservation"
-    assert reservations.claim(task, execution.id, True, 0) == ("suppressed", None), "Stop must block retries"
+    assert not manager.check_conflict({resource: [pk]}), "All outcomes must release the matching reservation"
+    assert claim_execution(alias, execution.id, ttl=60, max_attempts=2) is None, "Stop must block retries"
     if outcome == "failure":
         observation = manager.get_task_observation(task)
         assert observation["details"]["errors"] == ["Unrelated write failure"], "Keep the failure evidence"

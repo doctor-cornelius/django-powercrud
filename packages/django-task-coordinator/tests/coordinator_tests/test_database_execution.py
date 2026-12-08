@@ -961,7 +961,7 @@ class DatabaseExecutionTests(TransactionTestCase):
         from task_coordinator.context import get_current_task, task_context
         from task_coordinator.database_execution import DatabaseLeaseReservations, check_attempt
         from task_coordinator.lease import WorkerLease
-        from task_coordinator.reservations import ReservationError
+        from task_coordinator.exceptions import ReservationError
         from task_coordinator.write_protection import check_write_checkpoint
 
         execution = self.prepare("error-checkpoint", {"resource"})

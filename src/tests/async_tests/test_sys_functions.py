@@ -33,6 +33,7 @@ class DummyConflictView(AsyncMixin):
     pk_url_kwarg = "pk"
     bulk_async_backend = "q2"
 
+@override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
 class TestSingleRecordConflicts(AsyncManagerTestMixin, TestCase):
     """Task 6: ensure single-record operations respect async locks."""
 
@@ -56,10 +57,16 @@ class TestSingleRecordConflicts(AsyncManagerTestMixin, TestCase):
         return book
 
     def test_check_for_conflicts_single_pk(self):
+        """Recognize a durable resource owned by background work."""
+        from task_coordinator.database_resources import resource_key
+        from task_coordinator.models import Resource
+
         book = self._make_book("Async Test")
-        task_name = "conflict_task"
         model_name = f"{book._meta.app_label}.{book._meta.model_name}"
-        self.manager.add_conflict_ids(task_name, {model_name: {book.pk}})
+        Resource.objects.create(
+            pk=resource_key(self.manager.conflict_model_prefix, model_name, book.pk),
+            execution_id="conflict_task", generation=uuid.uuid4(),
+        )
 
         self.assertTrue(self.view._check_for_conflicts(selected_ids=[book.pk]))
 
