@@ -386,6 +386,120 @@ Use the evidence map below with the [canonical F6 inventory](../phase_F/phase_F_
 
 Publish the comparison at named commits against F6's **5,491 lines in 21 coordinator Python files**, **29 reservation fields**, and **17 first-party correctness key families**, plus the separately tracked q2 result cache. Follow the [F6 counting rules](../phase_F/phase_F_notes.md#reproducible-f6-baseline), report other record counts and moved responsibilities, and pair the source counts with G4 workload results. Audit all correctness paths from launch and access to retirement. Run cache absent or unavailable, evicted and stale-cache scenarios, including deferred authorisation and polling without progress, and confirm that failures or stale values affect only optional display or retrieval. Keep observational polling free of lifecycle writes. Verify the final tree has no cache-backed coordination fallback, with any exception explicitly approved and justified by the user.
 
+#### G5 review requirements
+
+[G5.1 inventory and proposed dispositions](phase_G_g5_1_inventory.md)
+
+[G5.2 results and F6 comparison](phase_G_g5_2_results.md)
+
+Reviewer base revision `ad5d9eae`. The canary and inventory are recorded in the linked G5.1 report. Michael approved the three cleanup decisions and the unreleased WriteGuard disposition. G5.1 is complete. Retentions are subject to G5.2 proving cache-independent access and correctness.
+
+1. **G5.1 — Inventory and disposition.** Record the search terms and remaining callers, imports, settings, system checks, tests, benchmarks and documentation in both packages for each proposed removal. Record the rare case each fallback handles and the durable replacement or Phase H drain prerequisite. Run a test-only canary that fails on entry to the legacy coordination path from database-path scenarios. Record its scope and each hit. Identify intentional legacy coverage, a database-path fixture missing durable evidence, or a production path still reaching the fallback. Submit the dispositions to Michael before deletion.
+
+    - **Second conflict lookup.** At the supported 1,000-selected-record cap, PowerCRUD's caller passes one model and at most 1,000 distinct selected PKs to `check_conflict`. The database branch hashes each model/PK into one resource key and binds those keys in one `pk__in`. The `IS NOT NULL` filter and projected PK add zero binds. That gives **1,000 keys and 1,000 binds**, with **1,100** of SQL Server's **2,100** parameters to spare. The count at this lookup is also **1,000 for a job with descendants**, because this caller passes only selected roots. The acquired resource set can grow beyond 1,000 as descendants are discovered. The selection cap gives no bound for that combined set, and descendant ownership updates already use `resource_key_batches(..., fixed_binds=2)`. A standalone caller that supplies descendant IDs directly to `check_conflict` adds one bind per distinct key, so 1,100 extra keys reach the limit and 1,101 exceed it. [PowerCRUD caller](../../../../src/powercrud/mixins/async_mixin.py#L372) · [Coordinator lookup](../../../../packages/django-task-coordinator/src/task_coordinator/manager.py#L1658) · [Descendant acquisition](../../../../packages/django-task-coordinator/src/task_coordinator/database_execution.py#L410)
+    - **Proposed rerun disposition.** The capped lookup's 1,000 binds are within budget. Michael approved deferring chunking after verification of the caller and bind count. Carry forward G4.2 with a source trace if the final changes preserve the measured paths. Changing the lookup's batching triggers one database-only 990-row G4.2 matrix on the final G5 tree. Trace the final diff for other triggers, including progress pacing, the exact checkpoint and lease checks, scalar lock reuse and 500-row preparation checks, resource and ownership chunking, mixed FK/M2M batching, and the launch preflight. If those measured paths are preserved, explain why the existing evidence applies. The supported 1,000-record high-link-density delete and exploratory 2,500-row run remain in Phase H. [G4 final matrix](phase_G_g4_results.md#final-990-row-follow-up) · [Phase H register](../0_async_hardening-notes.md#interim-stable-documentation-through-phase-g)
+
+    - **Unreleased WriteGuard.** Delete the app, model and migration outright in G5.3 under Michael’s approved disposition. Development and test databases may hold a stray unused table. [Release-history evidence](phase_G_g5_1_inventory.md#proposed-decisions)
+
+2. **G5.2 — Prove cache independence before deletion.** Test immediate cache exceptions, a bounded hang or timeout, eviction, stale done progress and foreign-owner access entries as distinct faults. Use a short timeout and observe whether the database transaction holds locks while the cache call waits and when it releases them. Cover deferred authorisation, observational polling and completion through retirement. Keep the broker available while injecting faults into optional cache access. Publish the comparison against F6 `bbf98cef` from `refs/heads/benchmarks/g4-f6-baseline`, with added and removed lines and files by sub-step and separate product and test counts. Refresh the source comparison for the final G5.3 candidate.
+
+    - **Completion regression.** In `cleanup_database_display`, the first action is an unguarded `manager.cache.delete`. The completion transaction catches `CompletionLockBusy`; a cache exception escapes, so required dashboard cleanup is skipped and `external_cleanup_pending` stays set. Retirement calls the same method when canonical outcome is absent and external cleanup is pending, so it can also be blocked by a cache fault. Reproduce the completion failure on the existing database path and commit the failing test by itself before committing the fix. At the reviewed revision PowerCRUD inherits the coordinator's no-op `cleanup_dashboard_data`. Its bundled tracking manager handles required dashboard cleanup through `ModelTrackingMixin.async_task_lifecycle`, which also obtains a task observation. Trace the bundled dashboard manager’s observation and cleanup paths for indirect cache access, including any configured overrides, before fixing the direct cache delete. Verify the retirement call site under cache faults as well. Verify that cache faults cannot prevent required cleanup and that an actual cleanup-hook failure still leaves the obligation pending. Preserve the existing callback and cleanup idempotence contracts. [Completion path](../../../../packages/django-task-coordinator/src/task_coordinator/q2.py#L1534) · [Retirement call](../../../../packages/django-task-coordinator/src/task_coordinator/retirement.py#L134) · [Default cleanup hook](../../../../packages/django-task-coordinator/src/task_coordinator/manager.py#L1871) · [PowerCRUD tracking manager](../../../../src/powercrud/async_dashboard.py#L7) · [Tracking lifecycle](../../../../packages/django-task-coordinator/src/task_coordinator/tracking.py#L186)
+
+3. **G5.3 — Verify prerequisites, then delete.** Delete the unreleased WriteGuard app, model and migration outright under Michael’s approved disposition. Verify startup and explicit-use capability checks before removing the fallback. After deletion, audit the final tree and run the full coordinator and PowerCRUD server suites serially through `./runproj exec` and `runtests`. Record pass, skip and failure counts and reasons separately from the reviewer's sandbox results. Phase H owns the actual drain, rehearsal and downstream cutover.
+
+#### G5.3 commit sequence and release gate
+
+The reviewer accepted the post-commit cache deletion follow-up and the three-chunk sequence. G5.3 awaits Michael's release. Once Michael releases a chunk, plan and implement it in one pass. Run the relevant test selections before pushing each of the five commits and remove legacy tests with the mechanisms they cover. Investigate failures before changing any tests. Stop for Michael on a proposed exception to fallback removal or on a hidden dependency beyond intentional coverage of a retired path.
+
+Use capability-based wording in edited docs and messages. Coordination uses the Django ORM and requires `select_for_update`, `NOWAIT` and explicit Read Committed isolation. SQLite is refused. SQL Server must work, with manual verification in Phase H. Oracle and MySQL/MariaDB are supported and remain unverified. Name PostgreSQL only when reporting evidence or test scope.
+
+##### G5.3.1 Database-only coordination
+
+1. Verify the startup system check and explicit-use capability validation before removing the fallback. Include an explicit test that enabling coordination without an alias fails, and verify synchronous-only PowerCRUD without a coordinator database. Remove obsolete settings and checks. Record every removed legacy setting and its consumers for the Phase H upgrade guide. Retain `CONFLICT_TTL` and every setting with a durable timing or delivery consumer unless Michael approves removal. [Settings inventory](phase_G_g5_1_inventory.md#removal-surfaces)
+2. Remove the cache coordination store, conditional cache operations and their runtime callers. Trace remaining cache uses against the G5.1 inventory, including optional progress display and q2 result retrieval. Send Michael that trace in a short inline update after commit 2 and continue unless a test failure or stop condition requires a pause.
+3. Remove legacy readers and helpers, including the cached retirement check in `create_progress_key`. Apply the [custom-backend refusal wording](#g53-user-facing-refusal-wording) and review the remaining messages. Consider renaming `cleanup_database_display` in this cleanup and covering the retirement lock probe with an ORM-broker-only test. The chunk ends with three tested commits and the inventory trace. The checkpoint signature cleanup moved to G5.3.3 with the remaining non-database lease branches.
+
+Phase H upgrade guide record for commit 1:
+
+| Removed setting | Former consumers | Current control |
+| --- | --- | --- |
+| `CLEANUP_GRACE_PERIOD` | PowerCRUD defaults and manager config, legacy lifetime validation and startup notice W004 | `TASK_COORDINATOR_TIMING["UNRESOLVED_LIMIT"]` |
+| `MAX_TASK_DURATION` | PowerCRUD defaults and manager config, legacy lifetime validation and startup notice W005 | Worker timeout in `Q_CLUSTER` |
+| `CLEANUP_SCHEDULE_INTERVAL` | PowerCRUD defaults and the manager's advisory interval attribute | `TASK_COORDINATOR_TIMING["RECOVERY_INTERVAL"]` drives the recovery schedule |
+
+Commit 2 removes cache reservations, the active and ownership registries, conditional cache operations and cached deferred access. The G5.1 trace leaves optional progress reads and writes, post-commit progress deletion, the explicit cache health diagnostic, and q2 result lookup and probe cleanup. The cached retirement check in `create_progress_key` is still listed for commit 3. q2 keeps its configured cache-alias check.
+
+Commit 2 verification passed 149 coordinator tests on PostgreSQL, 132 focused PowerCRUD server tests and three browser Stop cases. The browser cases cover rollback, commit and unrelated write failure through the durable attempt and real HTTP Stop endpoint.
+
+Commit 3 removes the cached retirement read from `create_progress_key` and resolves inline lock details through the durable resource owner. Inline write admission still uses the database conflict check. Completion requires the retained identity and exact execution and attempt. The old unsigned completion and name-only result readers are retired. Optional q2 result lookup and probe cleanup, progress display, the cache diagnostic and post-commit progress deletion remain.
+
+For the Phase H upgrade guide, manager configuration stored with an execution must round-trip through JSON without changing values or their types. Module-level dashboard formatter functions still work in `format_user`, `format_affected` and `format_payload`. The snapshot stores their import paths and reconstruction verifies they are callable. Sets, tuples, lambdas and other unsupported configuration are refused before enqueue. Subclass formatter methods are unaffected.
+
+Commit 3 passed 145 coordinator tests on PostgreSQL and 139 focused PowerCRUD server tests. The ORM retirement probe has its own test case with no Redis broker dependency. The Redis case still covers queued, dequeued and lost delivery.
+
+##### G5.3.2 WriteGuard
+
+Before edits, list every `AsyncMixin` branch conditioned on `get_guarded_handover_alias` or `TASK_COORDINATOR_GUARDED_HANDOVER`. Compare current and proposed database-mode behavior with the setting present and absent. Include conflict-check enablement, the fail-closed return from `_check_for_conflicts`, and the form, delete and submission branches. Stop for Michael before editing if any behavior changes. If the behavior matches, delete the unreleased app, model and migration with their remaining references, including the PowerCRUD adapter. Record the comparison and targeted test results for commit 4.
+
+The reviewer accepted the [behavior audit](phase_G_g5_3_2_writeguard_behavior_notes.md) at `5cdf59b1` by source review. Michael approved retiring the setting and all policy effects. Commit `e8709b0c` removes the setting, WriteGuard app, model and initial migration. A failed default conflict lookup still logs and lets the request continue under the durable write guard. Existing locator keys remain readable and have no policy effect. Completion without coordinator identity logs the task name. Development and test databases may retain an unused WriteGuard table.
+
+Focused verification through `./runproj exec` and `runtests` passed 202 PowerCRUD tests, 73 coordinator tests on PostgreSQL, and five minimal-settings tests with two skips. The coordinator selection covered execution, real broker delivery and the q2 adapter, including old locator compatibility and the missing-identity warning. The source inventory leaves retired identifiers in compatibility assertions and historical planning records.
+
+##### G5.3.3 Fixtures and final verification
+
+Commit 5 (`65911e66`) removes the unreachable non-database lease branches, the unused `all_resources` parameter and their obsolete fixtures. The [final verification report](phase_G_g5_3_3_results.md) records the server suites, G5.1 inventory rerun, database-only 990-row matrix and source comparison against F6 `bbf98cef`. Michael reviews the measured source-size comparison.
+
+The reviewer accepted the paired G4/G5 rerun. Update-worker medians differed by −1.7% to +2.8%, worker SQL medians were within 20 statements, and every applicable F6 target was met. The original matrix remains recorded. No bisection is needed. Pair revision comparisons in one session because repeated measurements of the same revision on the same machine varied by about 10–13% across sessions. The cause is unknown. [Paired results and F6 ratios](phase_G_g5_3_3_results.md#paired-g4-and-g5-benchmark)
+
+The retained Authors Stop variants use a separate database connection so the accepted Stop commits independently and survives the worker transaction rollback. The same-connection variant would roll back its Stop write with the application writes. The sample skip messages describe the automated test scope. Phase H tracks the three affected MkDocs pages and the old cache-size tuning prose. [Sample lifecycle follow-up](phase_G_g5_3_3_results.md#sample-lifecycle-follow-up) · [Phase H documentation register](../0_async_hardening-notes.md#interim-stable-documentation-through-phase-g)
+
+Verify the remote tip and give Michael one copy-ready brief with the branch and commit range at the top, followed by the result in plain English, the checks run and any checks left unrun. The external reviewer checks that the final diff and evidence match the recorded dispositions. [F6 counting rules](../phase_F/phase_F_notes.md#reproducible-f6-baseline) · [G4 matrix](phase_G_g4_results.md#final-990-row-follow-up)
+
+#### G5.3 user-facing refusal wording
+
+Split the custom persistence rejection in `AsyncManager.validate_guarded_callable` from the unsupported-worker rejection. Use “A custom persistence backend cannot be used for background bulk updates.” Keep enforcement at launch and worker admission.
+
+| Location | Other wording to review in G5.3 |
+| --- | --- |
+| PowerCRUD `async_manager.py` | Review the configured write alias message and remove the obsolete legacy guarded handover message. |
+| Coordinator `manager.py` | Guarded handover requires a supported managed bulk writer. |
+| Coordinator `q2.py` | The queued task’s guarded handover policy differs from the worker deployment. |
+| Coordinator `write_protection.py` | The async write protection app is required; run the `task_coordinator_write_guard` migration before queuing bulk writes. |
+| PowerCRUD bulk and async mixins | A guarded background worker is required; custom form or bulk persistence requires a cooperating database write guard. Review clarity while preserving database write protection. |
+
+The Books sample, documentation and manual acceptance setup belong to [Phase H](../0_async_hardening-notes.md#books-custom-backend-and-background-bulk-updates).
+
+#### G5.4 Recover guarded bulk writes after worker timeout
+
+Live dev job #100 changed Pages on 1,000 Books. q2 killed its worker at the configured 250-second timeout. The database recorded rollback and fenced the attempt. Recovery retained all 1,000 locks because the worker never wrote its attempt-end record. Stop was requested after the worker died. An audited operator release and a separate dashboard repair closed the incident. Commit `783ac95f` removed the artificial sleeps that drove the Books timeout. The same edit completed in 14.24 seconds on an isolated test database. That run did not exercise a supervisor kill.
+
+##### G5.4.1 Trace the write boundary and reproduce the failure
+
+- Trace launch and worker admission to `guarded_write` for scalar, FK, M2M and mixed updates, and for deletes including collector cascades and through-table deletes. Record the actual write alias and show that every covered write and the commit marker share one transaction under the same attempt gate. Verify which callables can set `supports_rollback_evidence=True`. The reviewer checks the trace before accepting the assumption that an absent commit marker proves rollback.
+- Use a separate q2 supervisor and worker, a real broker and an isolated test database. Give the test worker a short timeout. Make a covered write, signal that it reached the intended point, then hold the test worker before commit until the supervisor kills it. Capture q2's timeout evidence, application rows, attempt and gate state, resource ownership, receipt disposition and dashboard status. Repeat with Stop submitted after lease expiry. Keep the sample's production-facing Books delays removed.
+- **Reviewer evidence only.** In the reviewer's PostgreSQL 16.15 sandbox, a second psycopg connection was refused with NOWAIT while the first held the gate after releasing its inner savepoint. The second connection acquired the lock after outer rollback and after termination of the lock-holding database session. Oracle and MySQL/MariaDB remain unverified.
+
+##### G5.4.2 Settle covered outcomes and report Stop accurately
+
+- Automatic rollback settlement without `ended_at` is limited to `supports_rollback_evidence=True`. Require an expired lease, acquisition of the exact `AttemptGate` with NOWAIT, no `committed_at`, and a durable `barred_at` established under that lock. Refuse settlement on conflicting effects or changed attempt, ownership or resource generation. A busy gate leaves protection in place. Apply the same evidence checks when recovery has already closed admission as unresolved. Jobs without the capability retain their existing attempt-end or audited override requirement.
+- Admit `confirmed_rollback`, release the exact owner's locks and run normal completion so history shows **Failed** without operator repair. Verify idempotence across repeated recovery passes. A committed marker takes precedence and recovery delivers the committed outcome. For a hard-timeout rollback under this rule, close without entering `retry_eligible` or opening a `retry_deadline`. q2 timeout and broker redelivery settings still govern the runner and its receipts. The coordinator must refuse execution of a late copy and settle its receipt safely. Preserve existing retry behavior for jobs without covered rollback evidence.
+- Preserve Stop behavior and verify lock release in each case. An accepted queued cancellation releases locks before claim. A running worker that acts on Stop rolls back and releases locks through normal completion. If commit wins, retain the committed outcome and release normally. A Stop recorded after lease expiry does not turn worker loss into a stopped outcome. Recovery releases locks for the confirmed covered rollback and reports the timeout as Failed.
+- Use Michael's wording. While the worker can act on Stop use “Stop requested. Waiting for the worker to stop.” After lease expiry while checking the outcome use “The background job stopped responding. Checking whether any changes were saved.” After worker loss with confirmed covered rollback use “The job stopped unexpectedly before finishing. No records were changed.” Only use the last message for `supports_rollback_evidence=True`.
+- Keep an audited operator path for cases that cannot settle automatically. Assess what the dashboard must expose for those cases so the user can tell whether recovery is pending or needs an operator. Any new dashboard action that releases locks requires its own design and approval.
+
+##### G5.4.3 Verify failure ordering and hand off backend checks
+
+| Case | Acceptance evidence |
+| --- | --- |
+| Pre-commit hard kill with covered rollback, with and without late Stop | All writes rolled back, Failed result through normal completion, no held locks or retry window, and no operator repair. Record elapsed time to settlement relative to lease expiry and the recovery schedule. |
+| Pre-commit hard kill without rollback evidence | Missing attempt-end evidence still prevents automatic release. Verify the existing audited override and retry behavior. |
+| Expired lease with the writer transaction still open | NOWAIT fails to take the gate and recovery leaves the locks and outcome alone. |
+| Kill after commit and before attempt-end reporting | The write and commit marker survive, the committed outcome is recorded, and exact-owner release completes without repeating the write. |
+| Late or redelivered receipt after closure | No new attempt or writes. Account for receipt handling and show that a safely settled receipt does not incorrectly prevent retirement. |
+| Normal Stop and commit racing Stop | Queued cancellation and cooperative rollback release locks. Commit precedence survives and completion releases locks. |
+
+The implementer records commands, versions, timings and results, with reviewer evidence kept separate. The external reviewer checks the write trace, release predicate, outcome and retry rules, and the reproduction evidence. Phase H's manual SQL Server verification must repeat the pre-commit hard kill and the two-connection gate test. Check successful savepoint release with the outer transaction still open, NOWAIT refusal from the second connection, and gate acquisition after outer rollback and session termination. [Phase H database verification scope](../0_async_hardening-notes.md#database-verification-scope)
+
 ## Recommended implementation sequence
 
 | Chunk | Work and dependencies | Evidence required to advance |

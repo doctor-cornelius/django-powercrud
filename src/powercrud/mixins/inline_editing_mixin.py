@@ -61,9 +61,9 @@ class InlineEditingMixin:
         """Hold the shared resource lock through inline POST persistence."""
         self.kwargs = kwargs
         self.request = request
-        guard = getattr(self, "_with_database_post_guard", None)
-        if request.method == "POST" and guard is not None:
-            return guard(lambda: self._handle_inline_row(request))
+        route = getattr(self, "_with_database_post_route", None)
+        if request.method == "POST" and route is not None:
+            return route(lambda: self._handle_inline_row(request))
         return self._handle_inline_row(request)
 
     def _handle_inline_row(self, request):
@@ -71,8 +71,6 @@ class InlineEditingMixin:
         if not self.get_inline_editing():
             raise Http404("Inline editing disabled")
 
-        check_before_load = getattr(self, "_guarded_conflict_before_load", None)
-        guarded_conflict = bool(request.method == "POST" and check_before_load and check_before_load())
         obj = self.get_object()
 
         should_render_display = request.GET.get("inline_display") or request.POST.get(
@@ -82,11 +80,6 @@ class InlineEditingMixin:
         auth_state = self._evaluate_inline_state(obj, request)
         if auth_state["status"] != "ok":
             return self._build_inline_guard_response(obj, auth_state)
-        if guarded_conflict:
-            return self._build_inline_guard_response(
-                obj, {"status": "locked", "message": _("A bulk operation is in progress for this record.")},
-            )
-
         if request.method != "POST" or should_render_display:
             lock_state = self._evaluate_inline_conflict(obj)
             if lock_state["status"] != "ok":
@@ -108,6 +101,14 @@ class InlineEditingMixin:
                 post_save_state = self._evaluate_inline_conflict(obj)
                 if post_save_state["status"] != "ok":
                     return self._build_inline_guard_response(obj, post_save_state)
+
+                if getattr(self, "_database_post_alias", None) is not None and not getattr(self, "_database_post_guard_active", False):
+                    return self._with_database_post_guard(
+                        lambda: self._handle_inline_row(request),
+                        on_conflict=lambda: self._build_inline_guard_response(
+                            obj, {"status": "locked", "message": _("A bulk operation is in progress for this record.")},
+                        ),
+                    )
 
                 protect = getattr(self, "_protect_database_form", None)
                 if protect is not None:
@@ -997,14 +998,22 @@ class InlineEditingMixin:
         except Exception:
             return metadata
 
-        cache = getattr(manager, "cache", None)
-        prefix = getattr(manager, "conflict_model_prefix", None)
-        if not cache or not prefix:
+        try:
+            from task_coordinator.database_resources import resource_key
+            from task_coordinator.models import Execution, Resource
+
+            config = manager.get_coordination_config()
+            alias = config.database_alias
+            if alias is None:
+                return metadata
+            lock_key = resource_key(manager.conflict_model_prefix, self.model._meta.label_lower, obj.pk)
+            owners = Resource.objects.using(alias).filter(pk=lock_key).values("execution_id")
+            task_name = Execution.objects.using(alias).filter(
+                pk__in=owners, namespace=config.key_namespace,
+            ).values_list("task_key", flat=True).first()
+        except Exception:
             return metadata
 
-        model_label = f"{self.model._meta.app_label}.{self.model._meta.model_name}"
-        lock_key = f"{prefix}{model_label}:{obj.pk}"
-        task_name = cache.get(lock_key)
         if not task_name:
             return metadata
 

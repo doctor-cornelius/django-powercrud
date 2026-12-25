@@ -5,6 +5,7 @@ Async task functions for django-q2 (and future backends like Celery)
 from time import monotonic
 
 from django.apps import apps
+from django.db import router
 
 from powercrud.logging import get_logger
 from powercrud.bulk_persistence import (
@@ -15,11 +16,9 @@ from powercrud.bulk_persistence import (
 from .mixins.bulk_mixin import BulkMixin
 from .async_manager import AsyncManager
 from task_coordinator.config import CoordinatorConfig
-from task_coordinator.exceptions import AsyncConfigurationError
 from task_coordinator.reconstruction import construction_scope
 from task_coordinator.q2 import Q2Adapter
 from powercrud.async_outcomes import BusinessOutcome
-from powercrud.async_write_protection import validate_write_protection
 from task_coordinator.context import (
     bind_task_context,
     get_current_task,
@@ -29,15 +28,15 @@ from task_coordinator.context import (
 log = get_logger(__name__)
 
 
-def _require_guarded_attempt(model, kwargs):
-    """Reject a guarded payload when the worker cannot enforce its write permit."""
-    required = kwargs.pop("_require_write_protection", False)
-    task = get_current_task()
-    if task and task.coordination_config and task.coordination_config.database_alias is not None:
-        return
-    if validate_write_protection(model, required=required):
-        if task is None or task.lease is None:
-            raise AsyncConfigurationError("Write protection requires a coordinator-managed worker attempt.")
+def _load_task_records(model_class, selected_ids):
+    """Require the worker to resolve the whole selection on the write database."""
+    expected = {model_class._meta.pk.to_python(value) for value in selected_ids}
+    queryset = model_class.objects.filter(pk__in=expected).using(
+        router.db_for_write(model_class),
+    ).distinct()
+    if {obj.pk for obj in queryset} != expected:
+        raise ValueError("The job could not load all selected records. No changes were made.")
+    return queryset
 
 
 def bulk_delete_task(model_path, selected_ids, user_id, **kwargs):
@@ -94,8 +93,7 @@ def bulk_delete_task(model_path, selected_ids, user_id, **kwargs):
             manager.update_progress(task_name, "starting delete")
 
         model_class = apps.get_model(model_path)
-        _require_guarded_attempt(model_class, kwargs)
-        queryset = model_class.objects.filter(pk__in=selected_ids)
+        queryset = _load_task_records(model_class, selected_ids)
 
         # Use the shared business logic with progress callback
         mixin = BulkMixin()
@@ -220,8 +218,7 @@ def bulk_update_task(
             manager.update_progress(task_name, "starting update")
 
         model_class = apps.get_model(model_path)
-        _require_guarded_attempt(model_class, kwargs)
-        queryset = model_class.objects.filter(pk__in=selected_ids)
+        queryset = _load_task_records(model_class, selected_ids)
 
         last_row_progress = None
 

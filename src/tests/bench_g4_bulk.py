@@ -60,7 +60,6 @@ def test_g4_bulk_cost(client, settings, monkeypatch, request, kind, size):
     from django_q.signing import SignedPackage
     from django_q.worker import worker
     from sample.models import Author, Book, Genre
-    from sample.views import BookCRUDView
     from task_coordinator.manager import TaskCoordinator
     from redis import Redis
     import task_coordinator
@@ -101,7 +100,6 @@ def test_g4_bulk_cost(client, settings, monkeypatch, request, kind, size):
 
         CoordinationLock.objects.get_or_create(pk=1)
     monkeypatch.setattr("sample.models.time", SimpleNamespace(sleep=lambda _: None))
-    monkeypatch.setattr(BookCRUDView, "bulk_update_persistence_backend_path", None)
     client.post(reverse("sample:demo-login", args=["manager"]))
     old, target = Author.objects.bulk_create([Author(name="Old"), Author(name="Target")])
     genre = Genre.objects.create(name="Target")
@@ -227,7 +225,7 @@ def test_g4_bulk_cost(client, settings, monkeypatch, request, kind, size):
             assert rows.filter(genres=genre).count() == size, "Every relationship mutation must commit"
         if suppress_child_progress and kind in {"scalar", "fk"}:
             assert 1 <= progress_emitters["bulk row"] <= size, "Keep the initial row report and count intermediate reports"
-            assert progress_emitters["child suppressed"] == size * 3, "Suppress only the sample child updates"
+            assert progress_emitters["child suppressed"] == 0, "The coordinated sample must leave progress to the bulk writer"
             assert progress_emitters["task lifecycle"] == 2, "Keep starting and final progress"
         if run:
             samples.append({

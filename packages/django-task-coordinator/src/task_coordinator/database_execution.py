@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 from django.db import DatabaseError, InterfaceError, connections, transaction
 from django.db.models import DateTimeField, Exists, ExpressionWrapper, OuterRef, Q
 from django.db.models.functions import Now
+from django.utils.dateparse import parse_datetime
 
 from .database_resources import (
     ResourceContention, initialize_for_write, initialize_resources, lock_resources, release_resources,
@@ -32,7 +33,9 @@ def validate_database_alias(alias):
     from django.db import connections, router
     from .checks import validate_database_capabilities
 
-    if not alias or alias != getattr(settings, "TASK_COORDINATOR_DATABASE_ALIAS", None) or alias not in connections:
+    if alias is None:
+        raise AsyncConfigurationError("Background coordination requires TASK_COORDINATOR_DATABASE_ALIAS.")
+    if not isinstance(alias, str) or not alias or alias != getattr(settings, "TASK_COORDINATOR_DATABASE_ALIAS", None) or alias not in connections:
         raise AsyncConfigurationError("The task's database alias differs from the live coordinator configuration.")
     connection = connections[alias]
     validate_database_capabilities(connection)
@@ -385,7 +388,7 @@ class DatabaseLeaseReservations:
         """Renew the matching execution and attempt."""
         return renew_attempt(self.alias, self.execution_id, attempt, ttl=self.ttl)
 
-    def owns(self, task, attempt, *, all_resources=True):
+    def owns(self, task, attempt):
         """Read exact current attempt and ownership without acquiring locks."""
         try:
             check_attempt(self.alias, self.execution_id, attempt)
@@ -427,6 +430,56 @@ def _protect_descendants(alias, execution_id, attempt_id, keys):
         )
 
 
+def _settlement_identity(execution, attempt, effects):
+    """Bind recovery proof to the exact attempt and resource generation."""
+    return {
+        "execution": execution.pk, "attempt": attempt.pk,
+        "generation": execution.evidence.get("resource_generation"), "effects": effects,
+    }
+
+
+def _supports_recovery_settlement(execution):
+    """Check the admitted identity without extending coverage to legacy rows."""
+    from .types import TaskIdentity
+
+    try:
+        identity = TaskIdentity.from_mapping(execution.identity)
+    except ValueError:
+        return False
+    return identity.execution.locator.get("supports_rollback_evidence") is True
+
+
+def recovery_settled_at(execution, attempt, gate):
+    """Return the verified recovery timestamp for a covered, fenced attempt."""
+    if not gate or gate.attempt_id != attempt.pk or attempt.execution_id != execution.pk or not gate.barred_at:
+        return None
+    settlement = attempt.evidence.get("recovery_settlement")
+    if not isinstance(settlement, dict) or attempt.evidence.get("conflicting_effects"):
+        return None
+    effects = "committed" if gate.committed_at is not None else "rolled_back"
+    expected = _settlement_identity(execution, attempt, effects)
+    if (
+        not _supports_recovery_settlement(execution)
+        or attempt.evidence.get("effects") != effects
+        or not expected["generation"]
+        or any(settlement.get(key) != value for key, value in expected.items())
+    ):
+        return None
+    try:
+        timestamp = parse_datetime(settlement["settled_at"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if timestamp and timestamp.tzinfo and attempt.lease_expires_at:
+        if timestamp >= max(gate.barred_at, attempt.lease_expires_at):
+            return timestamp
+    return None
+
+
+def attempt_outcome_settled(execution, attempt, gate):
+    """Accept worker end evidence or equivalent durable recovery proof."""
+    return attempt.ended_at is not None or recovery_settled_at(execution, attempt, gate) is not None
+
+
 def recover_expired_attempt(alias, execution_id, attempt_id):
     """Record covered effects after fencing an expired current attempt."""
     with transaction.atomic(using=alias, durable=True):
@@ -448,7 +501,22 @@ def recover_expired_attempt(alias, execution_id, attempt_id):
         if previous and previous != effects:
             attempts.update(evidence={**attempt.evidence, "conflicting_effects": [previous, effects]})
             return None
-        attempts.update(evidence={**attempt.evidence, "effects": effects})
+        if attempt.evidence.get("conflicting_effects"):
+            return None
+        evidence = {**attempt.evidence, "effects": effects}
+        if attempt.ended_at is None and not evidence.get("recovery_settlement"):
+            generation = execution.evidence.get("resource_generation")
+            if (
+                _supports_recovery_settlement(execution)
+                and not execution.evidence.get("released")
+                and _owns_initial_resources(alias, execution)
+                and not Resource.objects.using(alias).filter(execution_id=execution_id).exclude(generation=generation).exists()
+            ):
+                now = attempts.annotate(database_now=Now()).get().database_now
+                evidence["recovery_settlement"] = {
+                    **_settlement_identity(execution, attempt, effects), "settled_at": now.isoformat(),
+                }
+        attempts.update(evidence=evidence)
         if effects == "committed" and execution.state not in {"closed", "ended", "outcome_recorded"}:
             execution.state = "outcome_recorded"
             execution.save(using=alias, update_fields=["state"])
@@ -588,7 +656,7 @@ def admit_outcome(alias, execution_id, attempt_id, record):
     """Admit one outcome, including matching proof after unresolved closure."""
     with transaction.atomic(using=alias):
         execution = Execution.objects.using(alias).select_for_update().filter(
-            pk=execution_id, current_attempt=attempt_id, state__in={"ended", "outcome_recorded", "closed"},
+            pk=execution_id, current_attempt=attempt_id, state__in={"ended", "outcome_recorded", "closed", "ownership_lost"},
         ).first()
         if execution is None or execution.evidence.get("outcome") is not None:
             return False
@@ -598,9 +666,9 @@ def admit_outcome(alias, execution_id, attempt_id, record):
             "publication_pending": True,
             "external_cleanup_pending": True,
         }
-        if execution.state == "closed":
+        if execution.state in {"closed", "ownership_lost"}:
             attempt = Attempt.objects.using(alias).filter(pk=attempt_id, execution_id=execution_id).first()
-            if not _is_unresolved_deadline_closure(execution, attempt):
+            if execution.state == "closed" and not _is_unresolved_deadline_closure(execution, attempt):
                 return False
             gate = AttemptGate.objects.using(alias).filter(pk=attempt_id, barred_at__isnull=False).first()
             if attempt is None or gate is None or attempt.evidence.get("conflicting_effects"):
@@ -609,13 +677,14 @@ def admit_outcome(alias, execution_id, attempt_id, record):
                 if attempt.evidence.get("effects") != "committed" or record.get("reason") != "confirmed_commit":
                     return False
             elif (
-                attempt.ended_at is None or attempt.evidence.get("effects") != "rolled_back"
+                not attempt_outcome_settled(execution, attempt, gate) or attempt.evidence.get("effects") != "rolled_back"
+                or (execution.state == "ownership_lost" and not recovery_settled_at(execution, attempt, gate))
                 or record.get("reason") not in {"confirmed_rollback", "covered_rollback"}
             ):
                 return False
-            else:
+            elif execution.state == "closed":
                 evidence["callback_skipped"] = True
-        else:
+        if execution.state != "closed":
             execution.state = "outcome_recorded"
         execution.evidence = evidence
         execution.save(using=alias, update_fields=["state", "evidence"])
@@ -682,7 +751,10 @@ def release_fenced_execution(alias, execution_id, attempt_id, *, actor=None, rea
         if execution.evidence.get("released"):
             return True
         committed = gate.committed_at is not None
-        rollback_ended = attempt.ended_at is not None and attempt.evidence.get("effects") == "rolled_back"
+        rollback_ended = attempt_outcome_settled(execution, attempt, gate) and attempt.evidence.get("effects") == "rolled_back"
+        if actor is None and attempt.evidence.get("recovery_settlement") and attempt.ended_at is None:
+            if not recovery_settled_at(execution, attempt, gate) or not execution.evidence.get("outcome"):
+                return False
         if actor is None and (gate.barred_at is None or not (committed or rollback_ended)):
             return False
         if actor is None and _is_unresolved_deadline_closure(execution, attempt) and not execution.evidence.get("outcome"):
@@ -692,8 +764,12 @@ def release_fenced_execution(alias, execution_id, attempt_id, *, actor=None, rea
                 return False
         if not _owns_initial_resources(alias, execution):
             return False
-        keys = set(Resource.objects.using(alias).filter(execution_id=execution_id).values_list("pk", flat=True))
         generation = UUID(execution.evidence["resource_generation"])
+        resources = Resource.objects.using(alias).filter(execution_id=execution_id)
+        if actor is None and attempt.ended_at is None and attempt.evidence.get("recovery_settlement"):
+            if resources.exclude(generation=generation).exists():
+                return False
+        keys = set(resources.values_list("pk", flat=True))
         release_resources(alias, keys, execution_id, generation)
         if gate.barred_at is None:
             AttemptGate.objects.using(alias).filter(pk=attempt_id).update(barred_at=Now())

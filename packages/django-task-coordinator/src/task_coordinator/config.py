@@ -78,17 +78,13 @@ class CoordinatorConfig:
     key_prefixes: dict[str, str] | None = None
     conflict_ttl: int = 3600
     progress_ttl: int = 7200
-    cleanup_grace_period: int = 86400
-    max_task_duration: int | None = 3600
     terminal_result_ttl: int = 86400
     terminal_result_max_bytes: int = 16384
     database_alias: str | None = None
 
     def resolved_key_prefixes(self) -> dict[str, str]:
-        """Return the effective cache-key prefixes, including legacy defaults."""
+        """Return the effective resource and progress key prefixes."""
         defaults = {
-            "active_prefix": f"{self.key_namespace}:async:active_tasks",
-            "conflict_prefix": f"{self.key_namespace}:async:conflict:",
             "conflict_model_prefix": f"{self.key_namespace}:conflict:model:",
             "progress_prefix": f"{self.key_namespace}:async:progress:",
         }
@@ -116,13 +112,16 @@ class CoordinatorConfig:
             "key_prefixes",
             "conflict_ttl",
             "progress_ttl",
-            "cleanup_grace_period",
-            "max_task_duration",
             "terminal_result_ttl",
             "terminal_result_max_bytes",
             "database_alias",
         }
         values = {key: mapping[key] for key in fields if key in mapping}
+        if isinstance(values.get("key_prefixes"), Mapping):
+            values["key_prefixes"] = {
+                name: value for name, value in values["key_prefixes"].items()
+                if name not in {"active_prefix", "conflict_prefix"}
+            }
         # Version-1 records that omit the namespace predate the standalone default.
         values.setdefault("key_namespace", "powercrud")
         return cls(**values)

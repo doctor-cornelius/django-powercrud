@@ -9,6 +9,9 @@ from sample.models import Book
 
 
 class CustomManager:
+    qcluster_settings = {}
+    conflict_model_prefix = "test:"
+
     def __init__(self, config=None):
         self.config = config
 
@@ -28,6 +31,10 @@ class CustomManager:
     def export_manager_config(self):
         """Expose the config supplied by the selected manager factory."""
         return self.config
+
+    def get_coordination_config(self):
+        """Supply the selected write alias without opening a database."""
+        return SimpleNamespace(database_alias="default", key_namespace="test")
 
 
 class DummyAsyncView(AsyncMixin):
@@ -104,7 +111,18 @@ def test_async_bulk_configuration_error_precedes_conflict_check(monkeypatch):
         )
 
 
+def _stub_async_database_preflight(monkeypatch):
+    """Observe the launch payload without reserving rows or connecting to a database."""
+    monkeypatch.setattr("task_coordinator.database_execution.validate_database_alias", lambda alias: None)
+    monkeypatch.setattr("powercrud.mixins.async_mixin._has_held_bulk_resources", lambda alias, keys: False)
+    monkeypatch.setattr(
+        "powercrud.mixins.async_mixin.transaction.get_connection",
+        lambda **kwargs: SimpleNamespace(in_atomic_block=False, get_autocommit=lambda: True),
+    )
+
+
 def test_handle_async_bulk_operation_enqueues(monkeypatch):
+    _stub_async_database_preflight(monkeypatch)
     captured = {}
 
     class Manager(CustomManager):
@@ -177,6 +195,7 @@ def test_handle_async_bulk_operation_failure(monkeypatch):
 
 
 def test_handle_async_bulk_update_passes_persistence_backend_kwargs(monkeypatch):
+    _stub_async_database_preflight(monkeypatch)
     captured = {}
 
     class Manager(CustomManager):
@@ -218,3 +237,17 @@ def test_handle_async_bulk_update_passes_persistence_backend_kwargs(monkeypatch)
     }, (
         "Async bulk launch should pass the configured bulk update persistence backend config into the worker payload."
     )
+def test_async_startup_requires_a_coordinator_database_alias(settings):
+    """Report the missing alias only when background coordination is enabled."""
+    from django.core.checks import Tags, registry
+    from powercrud.apps import check_async_database_alias
+
+    settings.TASK_COORDINATOR_DATABASE_ALIAS = None
+    assert check_async_database_alias in registry.registry.get_checks(), "Startup must register the alias check"
+    assert Tags.database in check_async_database_alias.tags, "Database checks must include the alias check"
+
+    settings.POWERCRUD_SETTINGS = {"ASYNC_ENABLED": True}
+    assert [error.id for error in check_async_database_alias()] == ["powercrud.E001"], "Enabled coordination must require an alias"
+
+    settings.POWERCRUD_SETTINGS = {"ASYNC_ENABLED": False}
+    assert not check_async_database_alias(), "Synchronous-only PowerCRUD must work without an alias"

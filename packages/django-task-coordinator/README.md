@@ -6,9 +6,8 @@ completion for Django applications using django-q2.
 Import `TaskCoordinator` from `task_coordinator` and pass an explicit
 `CoordinatorConfig` from `task_coordinator.config`. Add `task_coordinator`
 to `INSTALLED_APPS` alongside `django_q` so q2 workers register the
-coordinator's signals. Applications that use database write permits also add
-`task_coordinator.write_guard` and apply its migrations on the application
-write database.
+coordinator's signals. Configure the coordinator database on the application
+write alias for background coordination.
 
 ## Run the standalone example
 

@@ -36,15 +36,7 @@ def task_completion_hook(task: object) -> None:
     try:
         require_coordinator()
 
-        def legacy_factory(manager_class_path, manager_config):
-            """Resolve managers through the public compatibility API."""
-            from powercrud.async_manager import AsyncManager
-
-            return AsyncManager.resolve_manager(
-                manager_class_path, config=manager_config
-            )
-
-        _q2_adapter.dispatch_completion(task, legacy_factory=legacy_factory)
+        _q2_adapter.dispatch_completion(task)
 
     except Exception as e:
         # Never let hook failures break the worker

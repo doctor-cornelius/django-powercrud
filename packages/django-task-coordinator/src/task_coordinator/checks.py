@@ -71,8 +71,6 @@ def check_coordinator_database(app_configs=None, **kwargs):
         Warning(message, id=check_id)
         for name, message, check_id in (
             ("CONFLICT_TTL", "CONFLICT_TTL is deprecated for database coordination. Set TASK_COORDINATOR_TIMING['QUEUE_WAIT'].", "task_coordinator.W003"),
-            ("CLEANUP_GRACE_PERIOD", "CLEANUP_GRACE_PERIOD is ignored for database coordination. Set TASK_COORDINATOR_TIMING['UNRESOLVED_LIMIT'].", "task_coordinator.W004"),
-            ("MAX_TASK_DURATION", "MAX_TASK_DURATION is ignored for database coordination. Set the execution timeout in Q_CLUSTER.", "task_coordinator.W005"),
         )
         if name in legacy
     ]

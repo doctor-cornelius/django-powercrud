@@ -45,6 +45,10 @@ class SnapshotWorkerManager(tasks.AsyncManager):
 
 
 class DummyQueryset(list):
+    def using(self, alias):
+        """Keep the test rows on the requested database alias."""
+        return self
+
     def distinct(self):
         """Return the already distinct test records."""
         return self

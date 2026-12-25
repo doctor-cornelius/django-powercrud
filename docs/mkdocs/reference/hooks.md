@@ -55,7 +55,7 @@ Migration guide:
 - If you currently override `form_valid()` only to control the write, move that write logic into `persist_single_object()`.
 - If you currently override inline save internals only to control the write, move that write logic into the same `persist_single_object()` hook.
 - If you currently override sync bulk internals such as `bulk_edit_process_post()` or `_perform_bulk_update()` only to route updates through app code, move that write logic into `persist_bulk_update()`.
-- If you currently customize async bulk update by patching worker code or forking `powercrud.tasks.bulk_update_task`, move that write logic into a `BulkUpdatePersistenceBackend` and configure `bulk_update_persistence_backend_path`.
+- If your bulk writes require custom persistence, use a synchronous view. Coordinator-backed background bulk updates require built-in persistence.
 
 Keep the older override only when it is doing something broader than persistence, such as:
 
@@ -67,8 +67,7 @@ Upgrade notes:
 
 - `persist_single_object()` covers normal create/update forms and inline row update, but not delete flows.
 - `persist_bulk_update()` is the sync bulk-update hook only. Bulk delete remains separate.
-- `BulkUpdatePersistenceBackend` is the async bulk-update hook for writes. It is not a general-purpose `AsyncManager` save hook.
-- When `bulk_update_persistence_backend_path` is configured, the default sync bulk-update path also uses that same backend so sync and async bulk update can share one write path.
+- `BulkUpdatePersistenceBackend` can encapsulate custom synchronous bulk persistence. A synchronous view using database coordination must preserve the guarded write path. [Synchronous Books example](../guides/advanced/persistence_hooks_async_bulk.md)
 - Live CRUD view instances are not passed into async workers.
 - Built-in single delete now redisplays cleanly when `model.delete()` raises `ValidationError`, but delete still has no persistence hook equivalent to `persist_single_object()`.
 
@@ -272,7 +271,7 @@ Upgrade notes:
     - `success`: `True` when the bulk operation completed without handled errors.
     - `success_records`: Count of updated rows on success. In the built-in transactional path this is `0` when validation fails, because the batch is rolled back.
     - `errors`: A list of `(label, messages)` tuples. `label` is a generic scope such as a field name or `"general"`, and `messages` is a list of user-displayable strings.
-- Important note: This is still the sync view hook. Async bulk update uses a worker-safe backend contract instead. If `bulk_update_persistence_backend_path` is configured and you do not override this hook yourself, the default sync implementation delegates to that same backend so sync and async can share one write path.
+- Coordinated background bulk updates use the built-in worker. A custom synchronous hook must preserve the guarded write path when coordination is configured.
 - Important note: When `errors` is non-empty, PowerCRUD re-renders the bulk edit modal with those handled errors instead of treating the result as a server failure.
 - Short example:
 
@@ -581,8 +580,8 @@ Related docs:
 
 ### `BulkUpdatePersistenceBackend.persist_bulk_update()`
 
-- Purpose: Use this when async bulk update needs to go through app-level write orchestration without depending on a live CRUD view instance.
-- When it is called: By the async bulk worker, and by the default sync bulk path as well when `bulk_update_persistence_backend_path` is configured.
+- Purpose: Encapsulate app-level orchestration for bulk writes.
+- When it is called: A synchronous view can call its backend from `persist_bulk_update(...)`. Outside database coordination, the default synchronous path also resolves a configured backend.
 - Signature: `def persist_bulk_update(self, *, queryset, bulk_fields, fields_to_update, field_data, context, progress_callback=None)`
 - Key arguments:
     - `queryset`: The objects selected for update.

@@ -184,15 +184,17 @@ class Book(models.Model):
             if descendant_ids:
                 register_descendant_conflicts("sample.Genre", descendant_ids)
 
-            manager = context.manager if context.manager is not None else AsyncManager()
-            total = len(descendant_ids) if descendant_ids else 5
-
-            for idx in range(1, total + 1):
-                time.sleep(0.2)
-                manager.update_progress(
-                    context.task_name,
-                    f"Saving book {self.pk}: processed child {idx}/{total}",
-                )
+            # Keep the artificial delay and child messages in the standalone
+            # demo. The coordinated bulk writer owns the job's row counter.
+            if context.database_write is None:
+                manager = context.manager if context.manager is not None else AsyncManager()
+                total = len(descendant_ids) if descendant_ids else 5
+                for idx in range(1, total + 1):
+                    time.sleep(0.2)
+                    manager.update_progress(
+                        context.task_name,
+                        f"Saving book {self.pk}: processed child {idx}/{total}",
+                    )
         else:
             # Preserve the original artificial delay for synchronous saves.
             time.sleep(0)

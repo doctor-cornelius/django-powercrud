@@ -15,6 +15,10 @@ class DescendantConflictError(Exception):
     """A descendant could not join its parent's protected work set."""
 
 
+class ReservationError(RuntimeError):
+    """The active attempt can no longer protect its work."""
+
+
 class SubmissionError(Exception):
     """A launch could not confirm submission of the specified logical task."""
 

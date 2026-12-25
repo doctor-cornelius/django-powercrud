@@ -518,6 +518,13 @@ def test_async_bulk_update_submits_pickle_safe_field_metadata(rf, monkeypatch):
     class CapturingManager:
         """Capture the q2 call to inspect its positional worker payload."""
 
+        qcluster_settings = {}
+        conflict_model_prefix = "test:"
+
+        def get_coordination_config(self):
+            """Use the test write database for this deferred submission."""
+            return SimpleNamespace(database_alias="default", key_namespace="metadata-test")
+
         def generate_task_name(self):
             """Return a stable logical task key for the test."""
             return "async-field-metadata-test"
@@ -536,6 +543,7 @@ def test_async_bulk_update_submits_pickle_safe_field_metadata(rf, monkeypatch):
             captured["kwargs"] = kwargs
 
     manager = CapturingManager()
+    monkeypatch.setattr("task_coordinator.database_execution.validate_database_alias", lambda alias: None)
     monkeypatch.setattr(view, "get_async_manager", lambda: manager)
     monkeypatch.setattr(view, "get_async_manager_class_path", lambda: "sample.Manager")
     monkeypatch.setattr(view, "get_async_manager_config", lambda: None)
@@ -588,14 +596,16 @@ def test_async_bulk_update_submits_pickle_safe_field_metadata(rf, monkeypatch):
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("delete_selected", [False, True])
 @pytest.mark.parametrize("outcome", ["commit", "rollback", "savepoint", "rejected", "uncertain"])
-def test_bulk_submission_runs_only_after_commit(rf, monkeypatch, delete_selected, outcome):
+def test_bulk_submission_runs_only_after_commit(rf, monkeypatch, settings, delete_selected, outcome):
     """Exercise real commit and savepoint boundaries with a separate reader connection."""
     from django.contrib.auth import get_user_model
 
     request = make_htmx_request(rf, method="post")
     request.user = get_user_model().objects.create_user(username=f"bulk-{outcome}")
     view = HarnessView(request)
+    settings.TASK_COORDINATOR_DATABASE_ALIAS = Book.objects.db
     manager = AsyncManager()
+    monkeypatch.setattr("task_coordinator.database_execution.validate_database_alias", lambda alias: None)
     task_key = manager.generate_task_name()
     alias = Book.objects.db
     observed = []
@@ -668,7 +678,7 @@ def test_bulk_submission_runs_only_after_commit(rf, monkeypatch, delete_selected
         poll = progress_view(manager_factory=lambda: manager)(poll_request)
         result = json.loads(poll.content)
         assert result["reason"] == f"submission_{outcome}", "Deferred errors must reach progress."
-        assert result["terminal"] is False, "Submission evidence must not imply an execution outcome."
+        assert result["terminal"] is (outcome == "rejected"), "Only definite rejection settles submission."
         expected_status = 286 if outcome == "rejected" else 200
         assert poll.status_code == expected_status, "Only definite rejection should stop polling immediately."
 
@@ -1441,3 +1451,56 @@ def test_bulk_choices_failure_is_logged_and_field_is_omitted(
         "Log the field, view class and exception traceback"
     )
     assert capsys.readouterr().out == "", "Bulk field failures should use logging"
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("inside_transaction", [False, True])
+@pytest.mark.parametrize("refusal", ["scope", "permission", "row_rule", "relation", "conflict"])
+def test_async_refusal_leaves_no_launch_state(
+    rf, fake_render, review_records, settings, monkeypatch, inside_transaction, refusal,
+):
+    """Refused requests create neither queued jobs nor coordinator launch state."""
+    from contextlib import nullcontext
+
+    from django.contrib.auth import get_user_model
+    from django_q.models import OrmQ, Task
+    from task_coordinator.models import Execution, PendingAccess, Resource
+
+    book, other = review_records
+    alias = Book.objects.db
+    settings.TASK_COORDINATOR_DATABASE_ALIAS = alias
+    request = make_htmx_request(rf, method="post", data={
+        "bulk_submit": "1", "selected_ids[]": [book.pk],
+        "fields_to_update": ["author"], "author": other.author_id if refusal == "relation" else book.author_id,
+    })
+    request.user = get_user_model().objects.create_user(username="refused-bulk")
+    view = HarnessView(request)
+    view.should_process_async = lambda count: True
+    view.get_conflict_checking_enabled = lambda: True
+    view.get_bulk_choices_for_field = lambda field_name, field: [book.author]
+    conflict_checks = []
+    view._check_for_conflicts = lambda ids: conflict_checks.append(ids) or True
+    if refusal == "scope":
+        view.get_queryset = lambda: Book.objects.filter(pk=other.pk)
+    elif refusal == "permission":
+        view.has_power_update_permission = lambda request, obj: False
+    elif refusal == "row_rule":
+        view.can_update_object = lambda obj, request: False
+
+    models = (Execution, PendingAccess, Resource, OrmQ, Task)
+    before = [model.objects.using(alias).count() for model in models]
+    guard = transaction.atomic(using=alias) if inside_transaction else nullcontext()
+    with TestCase.captureOnCommitCallbacks(using=alias, execute=True) as callbacks:
+        with guard:
+            response = view.bulk_edit(request)
+            assert [model.objects.using(alias).count() for model in models] == before, (
+                "The rejected request must leave no durable launch state inside the transaction"
+            )
+    assert response.status_code == 200, "A validation refusal should render in the bulk modal"
+    assert not callbacks, "Refused requests must not register deferred submission"
+    assert [model.objects.using(alias).count() for model in models] == before, (
+        "No job, execution, pending submission or reservation may survive the refusal"
+    )
+    assert bool(conflict_checks) == (refusal == "conflict"), (
+        "Conflict checking must follow successful scope, permission, row and relation checks"
+    )

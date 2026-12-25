@@ -146,26 +146,28 @@ class AsyncMixin:
         """Check if conflict checking is enabled using new AsyncManager system."""
 
         cfg = resolve_config(self)
-        return self.get_guarded_handover_alias() is not None or bool(
+        return bool(
             cfg.bulk_async_conflict_checking and self.get_bulk_async_enabled()
         )
 
-    def get_guarded_handover_alias(self):
-        """Find the live guard policy for the manager serving this view."""
-        if not getattr(settings, "TASK_COORDINATOR_GUARDED_HANDOVER", {}):
-            return None
-        from task_coordinator.write_protection import guarded_handover_alias
-
-        return guarded_handover_alias(self.get_async_manager().get_coordination_config())
-
-    def _with_database_post_guard(self, action, *, creating=False):
-        """Protect an ordinary write before its handler loads the object."""
+    def _with_database_post_route(self, action):
+        """Read protected records on the writer before requesting any locks."""
         if not getattr(settings, "TASK_COORDINATOR_DATABASE_ALIAS", None):
             return action()
-        manager = self.get_async_manager()
-        alias = manager.get_coordination_config().database_alias
-        if alias is None:
+        alias = self.get_async_manager().get_coordination_config().database_alias
+        previous = getattr(self, "_database_post_alias", None)
+        self._database_post_alias = alias
+        try:
             return action()
+        finally:
+            self._database_post_alias = previous
+
+    def _with_database_post_guard(self, action, *, on_conflict, creating=False):
+        """Acquire the write guard after request validation and hold it through saving."""
+        alias = getattr(self, "_database_post_alias", None)
+        if alias is None or getattr(self, "_database_post_guard_active", False):
+            return action()
+        manager = self.get_async_manager()
         from task_coordinator.database_resources import ResourceContention, ordinary_write, resource_key
         from task_coordinator.config import database_timing
 
@@ -177,19 +179,18 @@ class AsyncMixin:
             keys.add(resource_key(manager.conflict_model_prefix, self.model._meta.label_lower, self.model._meta.pk.to_python(pk)))
         try:
             with ordinary_write(alias, keys, timeout=database_timing(manager.conflict_ttl)["RESOURCE_INIT_WAIT"]):
-                self._database_post_alias = alias
+                self._database_post_guard_active = True
                 try:
                     return action()
                 finally:
-                    self._database_post_alias = None
+                    self._database_post_guard_active = False
         except ResourceContention:
-            if creating:
-                return HttpResponse("A related record is locked by another operation.", status=409)
-            self._database_post_conflict = True
-            try:
-                return action()
-            finally:
-                self._database_post_conflict = False
+            return on_conflict()
+
+    def bulk_edit(self, request, *args, **kwargs):
+        """Resolve bulk selections on the protected writer without acquiring a lock."""
+        handler = super().bulk_edit
+        return self._with_database_post_route(lambda: handler(request, *args, **kwargs))
 
     def get_queryset(self):
         """Load protected mutation objects from the writer connection."""
@@ -371,8 +372,7 @@ class AsyncMixin:
 
     def _check_for_conflicts(self, selected_ids=None):
         """Check for conflicts using new AsyncManager conflict detection system."""
-        guarded = self.get_guarded_handover_alias() is not None
-        if not guarded and not self.get_bulk_async_enabled():
+        if not self.get_bulk_async_enabled():
             return False
 
         try:
@@ -388,26 +388,13 @@ class AsyncMixin:
 
         except Exception as e:
             log.error(f"Error checking conflicts: {e}")
-            return guarded
+            return False
 
     def _check_single_record_conflict(self, pk):
         """Check if a single record is involved in any bulk operation"""
         if pk is None:
             return False
         return self._check_for_conflicts(selected_ids=[pk])
-
-    def _guarded_conflict_before_load(self):
-        """Check handover before loading the record that a POST may persist."""
-        if getattr(self, "_database_post_conflict", False):
-            return True
-        if getattr(self, "_database_post_alias", None):
-            return False
-        if self.get_guarded_handover_alias() is None:
-            return False
-        pk = self.kwargs.get(getattr(self, "pk_url_kwarg", "pk")) or self.kwargs.get("pk")
-        if pk is None:
-            pk = self.get_object().pk
-        return self._check_single_record_conflict(pk)
 
     def _render_conflict_response(self, request, pk, operation):
         """Render conflict response for single operations"""
@@ -485,56 +472,31 @@ class AsyncMixin:
         return f"{storage_key}_{operation_type}_{timestamp}"
 
     def confirm_delete(self, request, *args, **kwargs):
-        """Override to check for conflicts before showing delete confirmation"""
-        pk = kwargs.get(getattr(self, "pk_url_kwarg", "pk")) or kwargs.get("id")
-        if pk is None:
-            obj = self.get_object()
-            self.object = obj
-            pk = obj.pk
-        if self.get_conflict_checking_enabled() and self._check_for_conflicts(
-            selected_ids=[pk]
-        ):
-            self.object = getattr(self, "object", None) or self.get_object()
-            context = self.get_context_data(
-                conflict_detected=True,
-                conflict_message=(
-                    f"Cannot delete - bulk operation in progress on "
-                    f"{self.model._meta.verbose_name_plural}. Please try again later."
-                ),
-            )
-            return self.render_to_response(context)
-
-        # No conflict, proceed normally
-        return super().confirm_delete(request, *args, **kwargs)
+        """Authorize the scoped row before checking delete conflicts."""
+        denial = self._prepare_single_delete(request, kwargs)
+        if denial is not None:
+            return denial
+        if self.get_conflict_checking_enabled() and self._check_for_conflicts([self.object.pk]):
+            return self._render_conflict_response(request, self.object.pk, "delete")
+        return self._render_single_delete_confirmation()
 
     def process_deletion(self, request, *args, **kwargs):
-        """Protect a deletion across the actual POST handler."""
-        return self._with_database_post_guard(lambda: self._process_guarded_deletion(request, *args, **kwargs))
+        """Route deletion checks and persistence through the writer."""
+        return self._with_database_post_route(lambda: self._process_guarded_deletion(request, kwargs))
 
-    def _process_guarded_deletion(self, request, *args, **kwargs):
-        """Override to check for conflicts before actual deletion"""
-        pk = kwargs.get(getattr(self, "pk_url_kwarg", "pk")) or kwargs.get("id")
-        if getattr(self, "_database_post_conflict", False):
-            self.object = self.get_object()
-            if not self.has_power_delete_permission(request, self.object):
-                return self.handle_power_permission_denied(request, "delete", obj=self.object)
-            return self._render_conflict_response(request, pk, "delete")
-        if getattr(self, "_database_post_alias", None):
-            return super().process_deletion(request, *args, **kwargs)
-        guarded = self.get_guarded_handover_alias() is not None
-        if pk is None and guarded:
-            pk = self.get_object().pk
-        if (
-            (guarded or self.get_conflict_checking_enabled())
-            and pk
-            and self._check_for_conflicts(selected_ids=[pk])
-        ):
-            if guarded or getattr(request, "htmx", False):
-                return self._render_conflict_response(request, pk, "delete")
-            return self.confirm_delete(request, *args, **kwargs)
-
-        # No conflict, proceed with deletion
-        return super().process_deletion(request, *args, **kwargs)
+    def _process_guarded_deletion(self, request, kwargs):
+        """Authorize deletion before locking and recheck the row under the guard."""
+        denial = self._prepare_single_delete(request, kwargs)
+        if denial is not None:
+            return denial
+        if self.get_conflict_checking_enabled() and self._check_for_conflicts([self.object.pk]):
+            return self._render_conflict_response(request, self.object.pk, "delete")
+        if getattr(self, "_database_post_alias", None) is not None and not getattr(self, "_database_post_guard_active", False):
+            return self._with_database_post_guard(
+                lambda: self._process_guarded_deletion(request, kwargs),
+                on_conflict=lambda: self._render_conflict_response(request, self.object.pk, "delete"),
+            )
+        return self._delete_single_object(request)
 
     def _handle_async_bulk_operation(
         self,
@@ -572,14 +534,9 @@ class AsyncMixin:
         from task_coordinator.exceptions import SubmissionRejected, SubmissionUncertain
         coordinator = getattr(async_manager, "get_coordination_config", lambda: None)()
         coordinator_alias = getattr(coordinator, "database_alias", None)
-
-        # Check for conflicts only after explicit async setup has been validated.
-        if coordinator_alias is None and self.get_guarded_handover_alias() is None and self.get_conflict_checking_enabled() and self._check_for_conflicts(
-            selected_ids
-        ):
-            return self._render_bulk_conflict_response(
-                request, selected_ids, delete_selected
-            )
+        if coordinator_alias is None:
+            error = AsyncConfigurationError("Background coordination requires TASK_COORDINATOR_DATABASE_ALIAS.")
+            return self.async_queue_failure(request, error, selected_ids)
 
         # Prepare conflict_ids for new system
         model_name = f"{self.model._meta.app_label}.{self.model._meta.model_name}"
@@ -645,9 +602,6 @@ class AsyncMixin:
 
             def record_deferred_issue(issue):
                 """Retain a callback failure if preparation has not consumed the grant."""
-                if coordinator_alias is None:
-                    async_manager._record_submission_issue(task_name, issue)
-                    return
                 from task_coordinator.database_execution import record_submission_issue
 
                 try:
@@ -657,10 +611,6 @@ class AsyncMixin:
                 except Exception:
                     log.exception("Could not retain deferred submission outcome for %s", task_name)
 
-            from powercrud.async_write_protection import validate_write_protection
-
-            if coordinator_alias is None:
-                validate_write_protection(self.model)
             database_alias = router.db_for_read(self.model)
             if coordinator_alias is not None:
                 from django.db import connections
@@ -689,22 +639,17 @@ class AsyncMixin:
             if coordinator_alias is not None and not connection.in_atomic_block and not connection.get_autocommit():
                 raise AsyncConfigurationError("Deferred submission requires a Django atomic block.")
             if connection.in_atomic_block:
-                from powercrud.async_progress import requester, submission_access_key
+                from powercrud.async_progress import requester
+                from task_coordinator.database_execution import reserve_pending_access
 
                 actor = requester(user)
-                if coordinator_alias is not None:
-                    from task_coordinator.database_execution import reserve_pending_access
-
-                    pending_id = reserve_pending_access(database_alias, coordinator.key_namespace, task_name, actor).pk
-                    task_kwargs["_pending_submission_id"] = pending_id
-                elif actor is not None:
-                    async_manager.cache.set(submission_access_key(async_manager, task_name), actor, timeout=60)
+                pending_id = reserve_pending_access(database_alias, coordinator.key_namespace, task_name, actor).pk
+                task_kwargs["_pending_submission_id"] = pending_id
                 response = self.async_queue_waiting_for_commit(request, task_name, selected_ids)
                 transaction.on_commit(submit_after_commit, using=database_alias)
                 return response
             submit_bulk_operation()
         except SubmissionUncertain:
-            async_manager._record_submission_issue(task_name, "uncertain")
             return self._render_async_queue_progress(
                 request,
                 task_name,
@@ -718,7 +663,7 @@ class AsyncMixin:
 
     def async_queue_success(self, request, task_name: str, selected_ids: List[int]):
         """Clear selection and render progress for a confirmed submission."""
-        self.clear_selection_from_session(request)
+        self.remove_processed_selection(request, selected_ids)
         response = self._render_async_queue_progress(request, task_name, selected_ids)
         response["HX-Trigger"] = json.dumps(
             {
