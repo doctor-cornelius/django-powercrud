@@ -20,8 +20,7 @@ PowerCRUD’s async support consists of five cooperating pieces:
 |-------|----------------|-------------------|
 | `AsyncMixin` | Decides when to queue work, runs conflict checks, and forwards metadata (manager path/config) to the worker. | Enabling `bulk_async`, setting thresholds, overriding helper methods. |
 | `AsyncManager` | Reserves & releases locks, stores progress, raises lifecycle events, exposes the HTMX polling view, performs cleanup. | Supplying a different manager class/config or overriding lifecycle hooks. |
-| Worker functions (`powercrud.tasks`) | Execute the bulk update/delete in the background, calling `update_progress` and returning a result payload. Bulk update workers can resolve a configured persistence backend before applying writes. | Writing your own worker functions or adding custom behavior. |
-| `BulkUpdatePersistenceBackend` | Owns the actual async bulk update write contract without depending on a live CRUD view instance. | Supplying `bulk_update_persistence_backend_path` and a backend class that subclasses `BulkUpdatePersistenceBackend`. |
+| Worker functions (`powercrud.tasks`) | Execute coordinated bulk updates and deletes using built-in persistence, call `update_progress`, and return a result payload. | Configure the view's bulk fields, thresholds and notifications. |
 | Dashboard / lifecycle consumers | Persist task status, show progress, notify users. | Using `ModelTrackingAsyncManager`, building your own manager, or wiring lifecycle events elsewhere. |
 
 The guides (Async Manager → Bulk editing (async) → Async dashboard add-on) explain how to configure these layers in your project. This reference dives into the architecture, cache layout, lifecycle flow, and troubleshooting patterns.
@@ -181,12 +180,7 @@ Drain queued and running jobs before deploying the C5 coordination format to eve
 
 These live inside `POWERCRUD_SETTINGS`. Override them in your project’s `settings.py`.
 
-Per-view async bulk persistence can also be customized with:
-
-- `bulk_update_persistence_backend_path`
-- `bulk_update_persistence_backend_config`
-
-These are view attributes rather than global `POWERCRUD_SETTINGS` entries because they control bulk update behavior for a specific CRUD surface.
+Leave `bulk_update_persistence_backend_path` unset on views that queue coordinated background bulk updates. Use a [synchronous view](../guides/advanced/persistence_hooks_async_bulk.md) to demonstrate custom bulk persistence.
 
 ---
 

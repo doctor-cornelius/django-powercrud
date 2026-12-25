@@ -1,7 +1,7 @@
 """Tutorial-oriented sample backends for persistence hook documentation.
 
-These helpers demonstrate the async-safe bulk update backend contract using
-the sample book domain. They exist to support the advanced docs tutorials.
+This backend demonstrates custom bulk persistence for the synchronous Books
+view.
 """
 
 from __future__ import annotations
@@ -19,7 +19,12 @@ from .services import BookBulkUpdateService
 
 
 class BookBulkUpdateBackend(BulkUpdatePersistenceBackend):
-    """Worker-safe sample backend used by the advanced persistence tutorials."""
+    """Sample persistence backend used by the synchronous Books demo."""
+
+    def __init__(self, config=None, *, write=None):
+        """Accept a guarded writer from the synchronous view when supplied."""
+        super().__init__(config)
+        self.write = write
 
     def persist_bulk_update(
         self,
@@ -44,7 +49,7 @@ class BookBulkUpdateBackend(BulkUpdatePersistenceBackend):
         Returns:
             Standard PowerCRUD bulk result payload.
         """
-        return BookBulkUpdateService().apply(
+        return BookBulkUpdateService(write=self.write).apply(
             queryset=queryset,
             bulk_fields=bulk_fields,
             fields_to_update=fields_to_update,

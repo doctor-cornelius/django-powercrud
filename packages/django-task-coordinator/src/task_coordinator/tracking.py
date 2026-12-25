@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Any, Callable, Dict, Mapping, MutableMapping, Optional
 
 from django.db import models
@@ -10,7 +10,9 @@ from django.db import transaction
 from django.apps import apps
 from django.core.exceptions import ImproperlyConfigured
 
+from .exceptions import AsyncConfigurationError
 from .manager import TaskCoordinator
+from .reconstruction import import_string
 
 import logging
 
@@ -18,6 +20,18 @@ log = logging.getLogger(__name__)
 
 
 FieldFormatter = Callable[[Any], Any]
+_FORMATTER_FIELDS = ("format_user", "format_affected", "format_payload")
+
+
+def _load_formatter(name, path):
+    """Resolve and validate a dashboard formatter import path."""
+    try:
+        formatter = import_string(path)
+    except (ImportError, AttributeError) as exc:
+        raise AsyncConfigurationError(f"Dashboard formatter {name} must name an importable callable.") from exc
+    if not callable(formatter):
+        raise AsyncConfigurationError(f"Dashboard formatter {name} must name an importable callable.")
+    return formatter
 
 
 @dataclass(frozen=True)
@@ -57,7 +71,7 @@ class ModelTrackingMixin:
         """Initialize tracking and continue the manager constructor chain once."""
         super().__init__(coordination_config=coordination_config, executor=executor)
         self._factory_manager_config = config
-        self._config = config or AsyncDashboardConfig(
+        self._config = self.prepare_manager_config(config) if config else AsyncDashboardConfig(
             record_model_path=self.get_record_model_path(),
             field_map=self.field_map,
             create_defaults=self.create_defaults,
@@ -68,14 +82,29 @@ class ModelTrackingMixin:
     def prepare_manager_config(cls, config):
         """Convert legacy mapping configuration for tracking managers."""
         if isinstance(config, dict):
+            config = dict(config)
+            for name in _FORMATTER_FIELDS:
+                if isinstance(config.get(name), str):
+                    config[name] = _load_formatter(name, config[name])
             return AsyncDashboardConfig(**config)
         return config
 
     def export_manager_config(self):
         """Export the effective tracking configuration."""
-        if self.get_coordination_config().database_alias is not None:
-            return asdict(self._config)
-        return self._config
+        config = {item.name: getattr(self._config, item.name) for item in fields(self._config)}
+        for name in _FORMATTER_FIELDS:
+            formatter = config[name]
+            if formatter is None:
+                continue
+            module = getattr(formatter, "__module__", None)
+            qualname = getattr(formatter, "__qualname__", None)
+            if not module or not qualname or not qualname.isidentifier():
+                raise AsyncConfigurationError(f"Dashboard formatter {name} must be an importable module-level function.")
+            path = f"{module}.{qualname}"
+            if _load_formatter(name, path) is not formatter:
+                raise AsyncConfigurationError(f"Dashboard formatter {name} must be an importable module-level function.")
+            config[name] = path
+        return config
 
     # --------------------------------------------------------------------- #
     # Configuration helpers

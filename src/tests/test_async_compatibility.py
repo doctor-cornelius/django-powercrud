@@ -2,6 +2,7 @@
 
 from unittest.mock import Mock, patch
 
+from django.db import connection
 from django.test import TestCase, override_settings
 from django.urls import URLPattern, URLResolver
 
@@ -9,6 +10,11 @@ from powercrud.async_manager import AsyncManager
 from powercrud.async_manager import AsyncConfigurationError, AsyncDisabledError
 from task_coordinator.config import CoordinatorConfig
 from task_coordinator.reconstruction import current_binding
+
+
+def format_dashboard_user(user):
+    """Represent a downstream module-level dashboard formatter."""
+    return f"Reviewer: {user}"
 
 
 def _capturing_q2_submit(execution_id):
@@ -80,8 +86,17 @@ class ConfigManager(AsyncManager):
         super().__init__()
 
 
+@override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
 class TestAsyncCompatibility(TestCase):
     """Keep established URL and completion-hook imports observable."""
+
+    def setUp(self):
+        """Configure the test writer for managed delivery cases."""
+        super().setUp()
+        if connection.vendor == "postgresql":
+            from django.db.backends.postgresql.psycopg_any import IsolationLevel
+
+            self.enterContext(patch.dict(connection.settings_dict["OPTIONS"], isolation_level=IsolationLevel.READ_COMMITTED))
 
     def test_public_configuration_keeps_the_legacy_namespace_default(self):
         """PowerCRUD configuration exports retain PowerCRUD's cache namespace."""
@@ -110,7 +125,9 @@ class TestAsyncCompatibility(TestCase):
         task_key = "pre-extraction-task"
         cache_key = f"powercrud:async:task:{task_key}"
         config = manager.get_coordination_config().to_snapshot()
-        manager.cache.set(cache_key, {
+        from task_coordinator.models import Execution
+
+        identity_data = {
             "version": 1,
             "task_key": task_key,
             "manager": {
@@ -120,8 +137,11 @@ class TestAsyncCompatibility(TestCase):
             },
             "coordination": config,
             "execution": {"backend": "q2", "id": "old-execution", "locator": {}},
-        }, timeout=60)
-        self.addCleanup(manager.cache.delete, cache_key)
+        }
+        Execution.objects.create(
+            pk="old-execution", namespace=config["key_namespace"], task_key=task_key,
+            identity=identity_data, state="queued",
+        )
 
         identity, reconstructed = manager.reconstruct_task_manager(task_key)
         self.assertEqual(identity.execution.id, "old-execution")
@@ -185,68 +205,6 @@ class TestAsyncCompatibility(TestCase):
                 self.fail(f"Completion hook raised unexpectedly: {exc}")
         self.assertTrue(hook_callable, "Completion hook should be callable without errors")
 
-    def test_public_hook_preserves_legacy_manager_resolution_arguments(self):
-        """Legacy q2 hook passes its parsed path/config to the public resolver once."""
-        from types import SimpleNamespace
-        from powercrud.async_hooks import task_completion_hook
-
-        manager = SimpleNamespace(handle_task_completion=Mock())
-        payload = {"record_model_path": "sample.AsyncTaskRecord"}
-        task = SimpleNamespace(
-            name="logical-key",
-            kwargs={"manager_class": "sample.async_manager.SampleAsyncManager", "manager_config": payload},
-        )
-        with patch.object(AsyncManager, "resolve_manager", return_value=manager) as resolve:
-            task_completion_hook(task)
-        resolve.assert_called_once_with(
-            "sample.async_manager.SampleAsyncManager", config=payload
-        )
-        manager.handle_task_completion.assert_called_once_with(task, "logical-key")
-
-        manager.handle_task_completion.reset_mock()
-        task.kwargs = {"manager_class": "sample.async_manager.SampleAsyncManager"}
-        with patch.object(AsyncManager, "resolve_manager", return_value=manager) as resolve:
-            task_completion_hook(task)
-        resolve.assert_called_once_with("sample.async_manager.SampleAsyncManager", config=None)
-        manager.handle_task_completion.assert_called_once_with(task, "logical-key")
-
-        manager.handle_task_completion.reset_mock()
-        task.kwargs = None
-        with patch.object(AsyncManager, "resolve_manager", return_value=manager) as resolve:
-            task_completion_hook(task)
-        resolve.assert_called_once_with(None, config=None)
-        manager.handle_task_completion.assert_called_once_with(task, "logical-key")
-
-    def test_completion_override_calls_super_once_with_raw_task(self):
-        """Legacy overrides receive the q2 object once and super handles it once."""
-        from powercrud.async_hooks import task_completion_hook
-
-        class SuperCallingManager(AsyncManager):
-            def __init__(self):
-                super().__init__()
-                self.received = []
-
-            def handle_task_completion(self, task, task_name):
-                self.received.append((task, task_name))
-                super().handle_task_completion(task, task_name)
-
-        manager = SuperCallingManager()
-        task = type(
-            "MockTask",
-            (),
-            {"name": "completion-key", "id": "execution-id", "success": True, "result": False},
-        )()
-        with patch.object(AsyncManager, "resolve_manager", return_value=manager):
-            with patch.object(manager, "remove_active_task", return_value=True) as remove:
-                with patch.object(manager, "_emit_lifecycle") as emit:
-                    task_completion_hook(task)
-
-        self.assertEqual(len(manager.received), 1)
-        self.assertIs(manager.received[0][0], task)
-        self.assertEqual(manager.received[0][1], "completion-key")
-        remove.assert_not_called()
-        emit.assert_not_called()
-
     def test_public_manager_translates_settings_and_preserves_falsey_values(self):
         """PowerCRUD settings remain the public source, including explicit falsey values."""
         with override_settings(
@@ -263,8 +221,6 @@ class TestAsyncCompatibility(TestCase):
         self.assertFalse(manager._coordination_config.enabled)
         self.assertEqual(manager.conflict_ttl, 0)
         self.assertIsNone(manager.progress_ttl)
-        self.assertEqual(manager.cleanup_grace_period, 0)
-        self.assertEqual(manager.max_task_duration, 0)
 
     def test_public_manager_rechecks_current_launch_enablement(self):
         """A manager created while enabled must honor a later disable before launch."""
@@ -273,7 +229,7 @@ class TestAsyncCompatibility(TestCase):
         with (
             override_settings(POWERCRUD_SETTINGS={"ASYNC_ENABLED": False}),
             patch.object(manager._q2_adapter, "submit") as submit,
-            patch.object(manager, "add_conflict_ids") as reserve,
+            patch.object(manager, "_launch_database") as reserve,
             patch.object(manager, "create_progress_key") as progress,
         ):
             with self.assertRaisesRegex(AsyncDisabledError, "ASYNC_ENABLED"):
@@ -302,15 +258,11 @@ class TestAsyncCompatibility(TestCase):
 
         added = []
 
-        class ManagerStub:
-            def add_conflict_ids(self, task_name, conflicts):
-                added.append((task_name, conflicts))
-
-        with patch("powercrud.async_manager.AsyncManager", return_value=ManagerStub()):
-            with task_context("parent-task"):
-                self.assertIs(get_current_task(), core_get_current_task())
-                register_descendant_conflicts("sample.Book", [1, "2", None])
-        self.assertEqual(added, [("parent-task", {"sample.book": {1, "2"}})])
+        with task_context("parent-task"):
+            self.assertIs(get_current_task(), core_get_current_task())
+            get_current_task().protect_resources = lambda model, ids: added.append((model, ids))
+            register_descendant_conflicts("sample.Book", [1, "2", None])
+        self.assertEqual(added, [("sample.book", {1, "2"})])
 
     def test_progress_decorator_remains_a_public_compatibility_helper(self):
         """Legacy progress callback lookup continues to use task_name."""
@@ -394,8 +346,8 @@ class TestAsyncCompatibility(TestCase):
         """Legacy parsing validates UUIDs without rewriting caller supplied strings."""
         values = ["ABCDEFAB-CDEF-4ABC-8DEF-ABCDEFABCDEF", "abcdefabcdef4abc8defabcdefabcdef", "{abcdefab-cdef-4abc-8def-abcdefabcdef}"]
         manager = AsyncManager()
-        for value in values:
-            with self.subTest(value=value), patch("task_coordinator.q2.async_task", side_effect=_capturing_q2_submit("exec")) as enqueue:
+        for index, value in enumerate(values):
+            with self.subTest(value=value), patch("task_coordinator.q2.async_task", side_effect=_capturing_q2_submit(f"exec-{index}")) as enqueue:
                 returned = manager.launch_async_task("worker", "payload", value)
                 self.assertEqual(returned, value, "Valid trailing UUID text must remain byte-for-byte unchanged")
                 self.assertEqual(enqueue.call_args.args, ("worker", "payload"), "Only the final UUID argument is consumed")
@@ -465,8 +417,8 @@ class TestAsyncCompatibility(TestCase):
                 with self.assertRaisesRegex(SubmissionRejected, "execution identifier"):
                     manager.launch_async_task("worker", task_key="rejected", conflict_ids={"sample.Book": {987654}})
                 self.assertIsNone(manager.get_progress("rejected"), "Failed enqueue must remove progress")
-                self.assertNotIn("rejected", manager.get_active_tasks(), "Failed enqueue must not register active work")
-                self.assertIsNone(manager.cache.get(f"{manager.conflict_model_prefix}sample.Book:987654"), "Rejection must precede reservation")
+                self.assertIsNone(manager.get_task_identity("rejected"), "Failed enqueue must not register active work")
+                self.assertFalse(manager.check_conflict({"sample.Book": [987654]}), "Rejection must precede reservation")
 
     def test_falsey_or_mismatched_return_preserves_legacy_launch_state(self):
         """A valid prepared envelope may already have been delivered when q2 returns."""
@@ -486,7 +438,7 @@ class TestAsyncCompatibility(TestCase):
             with self.subTest(returned=returned), patch("task_coordinator.q2.async_task", side_effect=submit):
                 with self.assertRaises(SubmissionUncertain):
                     manager.launch_async_task("worker", task_key=task_key, conflict_ids=conflicts)
-                self.assertTrue(manager.is_active_task(task_key), "A possibly accepted task stays active")
+                self.assertIsNotNone(manager.get_task_identity(task_key), "A possibly accepted task remains retained")
                 self.assertEqual(manager.check_conflict(conflicts), conflicts["sample.Book"])
                 self.assertEqual(manager.get_task_observation(task_key)["reason"], "submission_uncertain")
 
@@ -504,29 +456,6 @@ class TestAsyncCompatibility(TestCase):
             self.assertIs(manager.qcluster_settings, override, "The public property must retain assigned mappings")
             self.assertIs(manager._q2_adapter.cluster_settings, override, "The executor must use the same override")
             self.assertEqual(queue_settings.Q_CLUSTER, {"timeout": 123}, "Assignment must not mutate Django settings")
-
-    def test_snapshot_legacy_completion_retains_raw_task_and_python_config(self):
-        """Snapshot dispatch must call a no-super legacy override once, under its config."""
-        from types import SimpleNamespace
-        from powercrud.async_hooks import task_completion_hook
-
-        LegacyRecordingManager.received.clear()
-        app_config = ("application", frozenset({1, 2}))
-        config = CoordinatorConfig(cache_name="default", key_namespace="snapshot-legacy", conflict_ttl=37)
-        task = SimpleNamespace(name="logical", id="exec", success=True, result=False, kwargs={
-            "manager_class": f"{LegacyRecordingManager.__module__}.{LegacyRecordingManager.__qualname__}",
-            "manager_config": app_config, "_coordinator_config": config.to_snapshot(),
-        })
-        with patch.object(LegacyRecordingManager, "complete") as complete:
-            task_completion_hook(task)
-        self.assertEqual(len(LegacyRecordingManager.received), 1, "A legacy override must receive exactly one completion call")
-        raw, key, received_config, effective = LegacyRecordingManager.received[0]
-        self.assertIs(raw, task, "The actual q2 task must reach legacy overrides")
-        self.assertEqual(key, "logical", "Completion must use the logical task name")
-        self.assertIs(received_config, app_config, "Snapshot config must retain supported Python values")
-        self.assertEqual(effective.to_snapshot(), config.to_snapshot(), "Completion must reconstruct the supplied coordination location")
-        complete.assert_not_called()
-        self.assertIsNone(current_binding(), "Completion reconstruction must reset its scope")
 
     def test_public_tracking_overrides_super_chain_and_falsey_config(self):
         """Public tracking must initialize once and persist overridden lifecycle behavior."""
@@ -558,7 +487,7 @@ class TestAsyncCompatibility(TestCase):
             manager = CustomTrackingManager(config=AsyncDashboardConfig(record_model_path="sample.AsyncTaskRecord"))
             fallback = CustomTrackingManager(config={})
         self.assertEqual(calls, [manager, fallback], "Each tracking manager must initialize its public manager base exactly once")
-        self.assertEqual(fallback.export_manager_config().record_model_path, "sample.AsyncTaskRecord", "Falsey tracking config must retain class-attribute fallback")
+        self.assertEqual(fallback.export_manager_config()["record_model_path"], "sample.AsyncTaskRecord", "Falsey tracking config must retain class-attribute fallback")
         manager.async_task_lifecycle("create", "b4-tracking", user="reviewer")
         record = AsyncTaskRecord.objects.get(task_name="b4-tracking")
         self.assertEqual(record.user_label, "override:reviewer", "An override using super must persist through the shared mixin")
@@ -577,11 +506,6 @@ class TestAsyncCompatibility(TestCase):
                 self.cache_hook_called = True
                 return super().get_cache()
 
-            def validate_cache_backend(self):
-                """Keep application cache validation participating in initialization."""
-                self.validation_hook_called = True
-                return super().validate_cache_backend()
-
             def __init__(self):
                 """Apply application prefix and TTL overrides after base construction."""
                 super().__init__(coordination_config=CoordinatorConfig(cache_name="not-selected"))
@@ -591,21 +515,45 @@ class TestAsyncCompatibility(TestCase):
         manager = CustomManager()
         snapshot = manager.get_coordination_config().to_snapshot()
         self.assertTrue(manager.cache_hook_called, "Custom cache acquisition must run")
-        self.assertTrue(manager.validation_hook_called, "Custom cache validation must run")
         self.assertEqual(snapshot["cache_name"], "default", "Snapshots must export the selected cache alias")
         self.assertEqual(snapshot["conflict_ttl"], 19, "Snapshots must export effective TTL overrides")
         self.assertEqual(snapshot["key_prefixes"]["progress_prefix"], "application:progress:", "Snapshots must export effective prefix overrides")
 
-    def test_public_hook_suppresses_legacy_override_errors(self):
-        """An application completion override must retain the public hook boundary."""
-        from types import SimpleNamespace
-        from powercrud.async_hooks import task_completion_hook
+    def test_module_formatter_launches_and_reconstructs_from_the_database(self):
+        """Persist a formatter import path and execute the reconstructed formatter."""
+        from powercrud.async_dashboard import ModelTrackingAsyncManager
 
-        manager = SimpleNamespace(handle_task_completion=Mock(side_effect=RuntimeError("application hook failure")))
-        task = SimpleNamespace(name="failing-hook", kwargs=None)
-        with patch.object(AsyncManager, "resolve_manager", return_value=manager):
-            self.assertIsNone(task_completion_hook(task), "Application hook failures must remain suppressed")
-        manager.handle_task_completion.assert_called_once_with(task, "failing-hook")
+        manager = ModelTrackingAsyncManager(config={
+            "record_model_path": "sample.AsyncTaskRecord", "format_user": format_dashboard_user,
+        })
+        with patch("task_coordinator.q2.async_task", side_effect=_capturing_q2_submit("formatter-execution")):
+            key = manager.launch_async_task("application.worker", task_key="formatter")
+        identity, restored = manager.reconstruct_task_manager(key)
+        self.assertEqual(identity.manager.config["format_user"], f"{__name__}.format_dashboard_user")
+        self.assertEqual(restored.format_user("Michael"), "Reviewer: Michael")
+
+    def test_lambda_formatter_is_refused_before_enqueue(self):
+        """Provide the formatter-specific validation error before publishing."""
+        from powercrud.async_dashboard import ModelTrackingAsyncManager
+
+        manager = ModelTrackingAsyncManager(config={
+            "record_model_path": "sample.AsyncTaskRecord", "format_user": lambda user: user,
+        })
+        with patch("task_coordinator.q2.async_task") as enqueue:
+            with self.assertRaisesRegex(AsyncConfigurationError, "format_user.*importable module-level"):
+                manager.launch_async_task("application.worker")
+        enqueue.assert_not_called()
+
+    def test_background_bulk_launch_refuses_custom_persistence(self):
+        """Reject custom background persistence before publishing a delivery."""
+        manager = AsyncManager()
+        with patch("task_coordinator.q2.async_task") as enqueue:
+            with self.assertRaisesRegex(AsyncConfigurationError, "A custom persistence backend cannot be used for background bulk updates"):
+                manager.launch_async_task(
+                    "powercrud.tasks.bulk_update_task", "sample.Book", [], None,
+                    bulk_update_persistence_backend_path="sample.backends.CustomBackend",
+                )
+        enqueue.assert_not_called()
 
     def test_public_explicit_executor_wins_over_construction_binding(self):
         """Optional public dependencies must use None-only selection precedence."""

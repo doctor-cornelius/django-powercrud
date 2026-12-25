@@ -15,11 +15,9 @@ from powercrud.bulk_persistence import (
 from .mixins.bulk_mixin import BulkMixin
 from .async_manager import AsyncManager
 from task_coordinator.config import CoordinatorConfig
-from task_coordinator.exceptions import AsyncConfigurationError
 from task_coordinator.reconstruction import construction_scope
 from task_coordinator.q2 import Q2Adapter
 from powercrud.async_outcomes import BusinessOutcome
-from powercrud.async_write_protection import validate_write_protection
 from task_coordinator.context import (
     bind_task_context,
     get_current_task,
@@ -27,17 +25,6 @@ from task_coordinator.context import (
 )
 
 log = get_logger(__name__)
-
-
-def _require_guarded_attempt(model, kwargs):
-    """Reject a guarded payload when the worker cannot enforce its write permit."""
-    required = kwargs.pop("_require_write_protection", False)
-    task = get_current_task()
-    if task and task.coordination_config and task.coordination_config.database_alias is not None:
-        return
-    if validate_write_protection(model, required=required):
-        if task is None or task.lease is None:
-            raise AsyncConfigurationError("Write protection requires a coordinator-managed worker attempt.")
 
 
 def bulk_delete_task(model_path, selected_ids, user_id, **kwargs):
@@ -94,7 +81,6 @@ def bulk_delete_task(model_path, selected_ids, user_id, **kwargs):
             manager.update_progress(task_name, "starting delete")
 
         model_class = apps.get_model(model_path)
-        _require_guarded_attempt(model_class, kwargs)
         queryset = model_class.objects.filter(pk__in=selected_ids)
 
         # Use the shared business logic with progress callback
@@ -220,7 +206,6 @@ def bulk_update_task(
             manager.update_progress(task_name, "starting update")
 
         model_class = apps.get_model(model_path)
-        _require_guarded_attempt(model_class, kwargs)
         queryset = model_class.objects.filter(pk__in=selected_ids)
 
         last_row_progress = None

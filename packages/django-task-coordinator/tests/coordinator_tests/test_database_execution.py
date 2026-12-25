@@ -8,7 +8,7 @@ import json
 from threading import Event
 from time import monotonic
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 from uuid import uuid4
 
 from django.db import DatabaseError, OperationalError, connection, connections, transaction
@@ -245,7 +245,8 @@ class DatabaseExecutionTests(TransactionTestCase):
         evidence["outcome"]["expires_at"] = expired
         evidence.update(callback_claimed=True, external_cleanup_pending="running")
         Execution.objects.filter(pk=execution.pk).update(evidence=evidence)
-        progress_key = manager.create_progress_key(identity.task_key)
+        progress_key = f"{manager.progress_prefix}{identity.task_key}"
+        manager.cache.set(progress_key, manager.STATUSES.PENDING, manager.progress_ttl)
         raw_task = manager._q2_adapter._unsaved_task(
             Completion(task_key=identity.task_key, execution=identity.execution, attempt=attempt.pk, success=True),
             identity,
@@ -295,6 +296,140 @@ class DatabaseExecutionTests(TransactionTestCase):
         current_owner = Resource.objects.get(pk="resource")
         self.assertEqual(current_owner.execution_id, replacement.pk, "The replacement must keep its resource")
         self.assertEqual(current_owner.generation, owner.generation, "Cleanup must preserve the replacement generation")
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_recovery_finishes_cleanup_when_progress_cache_delete_fails(self):
+        """Settle required cleanup even when optional progress cannot be removed."""
+        self._assert_cache_fault_cleanup(OSError("progress cache unavailable"))
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_recovery_keeps_database_usable_after_cache_sql_error(self):
+        """Recover from a cache statement failure on the same database connection."""
+        if connection.vendor != "postgresql":
+            self.skipTest("Uses PostgreSQL statement failure semantics")
+
+        def delete(*args):
+            """Abort the savepoint with a real SQL statement error."""
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT 1 / 0")
+
+        self._assert_cache_fault_cleanup(delete)
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_recovery_commits_cleanup_before_cache_timeout(self):
+        """A separate connection must see settled cleanup during the cache wait."""
+        if not connection.features.has_select_for_update_nowait:
+            self.skipTest("Requires NOWAIT row locking")
+
+        def probe(execution_id):
+            """Attempt to acquire the same row on an independent connection."""
+            try:
+                with transaction.atomic():
+                    return Execution.objects.select_for_update(nowait=True).get(
+                        pk=execution_id,
+                    ).evidence["external_cleanup_pending"]
+            finally:
+                connections.close_all()
+
+        probes = []
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def delete(*args):
+                """Hold the cache call until the independent NOWAIT probe returns."""
+                waiting = pool.submit(probe, "cache-cleanup")
+                probes.append(waiting)
+                waiting.exception(timeout=2)
+                raise TimeoutError("bounded progress cache timeout")
+
+            self._assert_cache_fault_cleanup(delete)
+            self.assertEqual(len(probes), 1)
+            self.assertIs(probes[0].result(timeout=2), False)
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_recovery_keeps_failed_required_cleanup_pending(self):
+        """Leave genuine cleanup hook failures eligible for recovery."""
+        self._assert_cache_fault_cleanup(OSError("cache unreachable"), hook_failure=True)
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_recovery_rollback_does_not_delete_progress(self):
+        """A failure writing the cleanup flag leaves progress and recovery intact."""
+        from task_coordinator import database_execution
+
+        update = database_execution.update_outcome_obligation
+
+        def reject_cleanup_flag(alias, execution, attempt, key, *args, **kwargs):
+            """Fail the durable update after the required cleanup hook succeeds."""
+            if key == "external_cleanup_pending":
+                raise RuntimeError("cleanup flag write failed")
+            return update(alias, execution, attempt, key, *args, **kwargs)
+
+        with patch.object(database_execution, "update_outcome_obligation", side_effect=reject_cleanup_flag):
+            self._assert_cache_fault_cleanup(OSError("cache unreachable"), rollback=True)
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_database_progress_cache_sql_fault_does_not_abort_write(self):
+        """Optional progress reads and writes cannot abort the surrounding transaction."""
+        from django.core.cache.backends.db import DatabaseCache
+
+        if connection.vendor != "postgresql":
+            self.skipTest("Uses PostgreSQL statement failure semantics")
+        config = CoordinatorConfig(enabled=True, key_namespace="tests", database_alias="default")
+        manager = CoordinatorAsyncManager(coordination_config=config)
+        manager.cache = DatabaseCache("unavailable_progress_cache", {})
+        for method, action in (("get", manager.get_progress), ("set", lambda key: manager.update_progress(key, "working"))):
+            with self.subTest(method=method), transaction.atomic():
+                with patch.object(manager.cache, method, wraps=getattr(manager.cache, method)) as cache_call:
+                    action("cache-sql-fault")
+                cache_call.assert_called_once()
+                self.assertTrue(CoordinationLock.objects.filter(pk=1).exists(), "The real cache SQL error must leave the write transaction usable")
+
+    def _assert_cache_fault_cleanup(self, fault, *, hook_failure=False, rollback=False):
+        """Exercise the real recovery path with one injected cache fault."""
+        config = CoordinatorConfig(enabled=True, key_namespace="tests", database_alias="default")
+        manager = CoordinatorAsyncManager(coordination_config=config)
+        identity = TaskIdentity("cache-cleanup", manager.get_manager_spec(), config.to_snapshot(),
+                                ExecutionRef(id="cache-cleanup"))
+        deadline = timezone.now() + timedelta(minutes=1)
+        execution = prepare_execution("default", namespace="tests", identity=identity, keys={"resource"},
+                                      queue_deadline=deadline, envelope_deadline=deadline)
+        attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+        with guarded_attempt("default", execution.pk, attempt.pk):
+            pass
+        record_attempt_end("default", execution.pk, attempt.pk)
+        with patch.object(manager._q2_adapter, "resume_database_completion"):
+            manager.cleanup_completed_tasks()
+        execution.refresh_from_db()
+        outcome = execution.evidence["outcome"]
+        Execution.objects.filter(pk=execution.pk).update(
+            evidence={**execution.evidence, "callback_claimed": True},
+        )
+        progress_key = f"{manager.progress_prefix}{identity.task_key}"
+        stale = (execution.pk, "updating: 1/2")
+        manager.cache.set(progress_key, stale, timeout=None)
+        with (
+            patch.object(type(manager.cache), "delete", side_effect=fault) as delete,
+            patch.object(
+                CoordinatorAsyncManager, "cleanup_dashboard_data", autospec=True,
+                side_effect=RuntimeError("required cleanup failed") if hook_failure else None,
+            ) as cleanup,
+            patch.object(CoordinatorAsyncManager, "complete", autospec=True) as callback,
+        ):
+            result = manager.cleanup_completed_tasks()
+        if hook_failure or rollback:
+            delete.assert_not_called()
+            self.assertIn(identity.task_key, result["failed"], "Cleanup failures must remain visible")
+        else:
+            delete.assert_called_once_with(f"{manager.progress_prefix}{identity.task_key}")
+            self.assertIn(identity.task_key, result["cleaned"], "Cache failure must not stop required cleanup")
+        cleanup.assert_called_once_with(ANY, identity.task_key)
+        callback.assert_not_called()
+        execution.refresh_from_db()
+        self.assertIs(execution.evidence["external_cleanup_pending"], hook_failure or rollback)
+        self.assertEqual(execution.evidence["outcome"], outcome)
+        self.assertIs(execution.evidence["callback_claimed"], True)
+        self.assertEqual(manager.cache.get(progress_key), stale)
+        observation = manager.get_task_observation(identity.task_key)
+        self.assertTrue(observation["terminal"])
+        self.assertIsNone(observation["progress"])
 
     @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
     def test_guarded_lock_timeout_keeps_connection_and_allows_retry(self):
@@ -495,6 +630,59 @@ class DatabaseExecutionTests(TransactionTestCase):
             claim_execution("default", execution.pk, ttl=60, max_attempts=2),
             "Late settlement must leave claims barred",
         )
+
+    @override_settings(TASK_COORDINATOR_DATABASE_ALIAS="default")
+    def test_expired_settlement_requires_an_available_gate_and_covered_effects(self):
+        """Keep protection for a live writer and for an uncovered fenced attempt."""
+        if connection.vendor != "postgresql":
+            self.skipTest("This automated test uses independent PostgreSQL connections.")
+        manager = CoordinatorAsyncManager(coordination_config=CoordinatorConfig(enabled=True, database_alias="default"))
+        for covered in (True, False):
+            with self.subTest(covered=covered):
+                key = manager.launch(save_covered_effect, "unused", conflict_ids={"test.Book": {int(covered) + 1}},
+                                     execution_options={"sync": False})
+                execution = Execution.objects.get(task_key=key)
+                if covered:
+                    execution.identity["execution"]["locator"]["supports_rollback_evidence"] = True
+                    execution.save(update_fields=["identity"])
+                attempt = claim_execution("default", execution.pk, ttl=60, max_attempts=1)
+                Attempt.objects.filter(pk=attempt.pk).update(lease_expires_at=Now() - timedelta(seconds=1))
+                ready, release = Event(), Event()
+
+                def hold_gate():
+                    """Keep the attempt gate locked on another connection."""
+                    try:
+                        with transaction.atomic():
+                            AttemptGate.objects.select_for_update().get(pk=attempt.pk)
+                            ready.set()
+                            if not release.wait(10):
+                                raise TimeoutError("The test did not release the gate.")
+                    finally:
+                        connections.close_all()
+
+                if covered:
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        holder = pool.submit(hold_gate)
+                        try:
+                            self.assertTrue(ready.wait(5), "The independent transaction must own the gate.")
+                            summary = manager.cleanup_completed_tasks()
+                            self.assertIn("gate could not be acquired", summary["uncertain"][key])
+                            attempt.refresh_from_db()
+                            self.assertNotIn("recovery_settlement", attempt.evidence)
+                            self.assertTrue(Resource.objects.filter(execution_id=execution.pk).exists())
+                        finally:
+                            release.set()
+                        holder.result(timeout=5)
+                    self.assertIn(key, manager.cleanup_completed_tasks()["cleaned"])
+                else:
+                    summary = manager.cleanup_completed_tasks()
+                    self.assertIn("Attempt end still requires", summary["uncertain"][key])
+                    attempt.refresh_from_db()
+                    self.assertNotIn("recovery_settlement", attempt.evidence)
+                    self.assertEqual(attempt.evidence["effects"], "rolled_back")
+                    self.assertIsNone(attempt.ended_at)
+                    self.assertIsNotNone(AttemptGate.objects.get(pk=attempt.pk).barred_at)
+                    self.assertTrue(Resource.objects.filter(execution_id=execution.pk).exists())
 
     def test_unresolved_deadline_is_checked_when_admitting_retry(self):
         """Protect a valid retry and refuse it at the unresolved cutoff."""
@@ -827,7 +1015,7 @@ class DatabaseExecutionTests(TransactionTestCase):
         from task_coordinator.context import get_current_task, task_context
         from task_coordinator.database_execution import DatabaseLeaseReservations, check_attempt
         from task_coordinator.lease import WorkerLease
-        from task_coordinator.reservations import ReservationError
+        from task_coordinator.exceptions import ReservationError
         from task_coordinator.write_protection import check_write_checkpoint
 
         execution = self.prepare("error-checkpoint", {"resource"})
@@ -884,6 +1072,9 @@ class DatabaseExecutionTests(TransactionTestCase):
         payload = broker.get_connection().get(key=broker.list_key).payload
         delivered = SignedPackage.loads(payload)
         self.assertEqual(delivered["_coordinator_identity"], execution.identity, "The envelope must match durable identity")
+        self.assertNotIn("guarded_alias", execution.identity["execution"]["locator"])
+        delivered["_coordinator_identity"]["execution"]["locator"]["guarded_alias"] = None
+        Execution.objects.filter(pk=execution.pk).update(identity=delivered["_coordinator_identity"])
         self.assertEqual(get_identity(config, task_key).execution.id, execution.pk, "Identity must be read from the write database")
         self.assertEqual(Resource.objects.get(pk=resource).execution_id, execution.pk, "The delivery must be reserved")
         worker = delivered["func"]
@@ -891,7 +1082,7 @@ class DatabaseExecutionTests(TransactionTestCase):
         result = worker(*delivered["args"], **delivered["kwargs"])
         delivered.update(result=result, success=True)
         post_execute_in_worker.send(sender=None, task=delivered, func=worker)
-        self.assertEqual(result, "covered-effect", "The database-admitted worker must run the original callable")
+        self.assertEqual(result, "covered-effect", "A retained legacy locator key must not block the database worker")
         execution.refresh_from_db()
         gate = AttemptGate.objects.get(pk=execution.current_attempt)
         self.assertIsNotNone(gate.committed_at, "The guarded worker must leave a commit marker")
@@ -1259,7 +1450,10 @@ class DatabaseExecutionTests(TransactionTestCase):
         """Discover an expired attempt without a cache registry or q2 result."""
         config = CoordinatorConfig(enabled=True, key_namespace="tests", database_alias="default")
         manager = CoordinatorAsyncManager(coordination_config=config)
-        identity = TaskIdentity("unreported", manager.get_manager_spec(), config.to_snapshot(), ExecutionRef(id="unreported"))
+        identity = TaskIdentity(
+            "unreported", manager.get_manager_spec(), config.to_snapshot(),
+            ExecutionRef("q2", "unreported", {"cached": True}),
+        )
         deadline = timezone.now() + timedelta(minutes=1)
         execution = prepare_execution(
             "default", namespace="tests", identity=identity, keys={"resource"},
@@ -1269,7 +1463,11 @@ class DatabaseExecutionTests(TransactionTestCase):
         with guarded_attempt("default", execution.pk, attempt.pk):
             Resource.objects.create(pk="effect")
         Attempt.objects.filter(pk=attempt.pk).update(lease_expires_at=timezone.now() - timedelta(seconds=1))
-        result = manager.cleanup_completed_tasks()
+        with patch("task_coordinator.q2.fetch_cached", return_value=None) as cached_result:
+            self.assertEqual(manager._q2_adapter.lookup(identity.execution).kind, "missing")
+            cached_result.assert_called_once()
+            result = manager.cleanup_completed_tasks()
+            cached_result.assert_called_once()
         self.assertIn("unreported", result["cleaned"], "Manager must discover and release the recovered commit")
         self.assertIsNone(Resource.objects.get(pk="resource").execution_id, "Recovery must safely release ownership")
         execution = Execution.objects.get(pk=identity.execution.id)

@@ -129,7 +129,14 @@
             state.unknownSince = null;
             if (state.timer) window.clearTimeout(state.timer);
             state.timer = null;
-            write(element, data.outcome_unknown ? 'Stop requested. Outcome unknown.' : 'Stop requested');
+            write(element, data.outcome_unknown ? 'Stop requested. Outcome unknown.' : (data.message || 'Stop requested. Waiting for the worker to stop.'));
+            return;
+        }
+        if (data.lifecycle_status === 'recovery_pending') {
+            state.unknownSince = null;
+            if (state.timer) window.clearTimeout(state.timer);
+            state.timer = null;
+            write(element, data.message);
             return;
         }
         if (data.lifecycle_status === 'cancelled' || data.lifecycle_status === 'stopped') {

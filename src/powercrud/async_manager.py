@@ -47,12 +47,6 @@ def _powercrud_coordination_config():
             cache_name=get_powercrud_setting("CACHE_NAME", DEFAULTS["CACHE_NAME"]),
             conflict_ttl=get_powercrud_setting("CONFLICT_TTL", DEFAULTS["CONFLICT_TTL"]),
             progress_ttl=get_powercrud_setting("PROGRESS_TTL", DEFAULTS["PROGRESS_TTL"]),
-            cleanup_grace_period=get_powercrud_setting(
-                "CLEANUP_GRACE_PERIOD", DEFAULTS["CLEANUP_GRACE_PERIOD"]
-            ),
-            max_task_duration=get_powercrud_setting(
-                "MAX_TASK_DURATION", DEFAULTS["MAX_TASK_DURATION"]
-            ),
             terminal_result_ttl=get_powercrud_setting(
                 "TERMINAL_RESULT_TTL", DEFAULTS["TERMINAL_RESULT_TTL"]
             ),
@@ -73,9 +67,6 @@ class AsyncManager(TaskCoordinator):
         """Build a public manager with an explicit or translated configuration."""
         require_coordinator()
         try:
-            self.cleanup_schedule_interval = get_powercrud_setting(
-                "CLEANUP_SCHEDULE_INTERVAL", DEFAULTS["CLEANUP_SCHEDULE_INTERVAL"]
-            )
             self._probe_timeout_ms = get_powercrud_setting(
                 "QCLUSTER_PROBE_TIMEOUT_MS", DEFAULTS["QCLUSTER_PROBE_TIMEOUT_MS"]
             )
@@ -197,7 +188,6 @@ class AsyncManager(TaskCoordinator):
             "manager_config": manager_config,
             "_coordinator_config": coordinator_snapshot,
         })
-        from .async_write_protection import APP_NAME, validate_write_protection
         from .tasks import bulk_delete_task, bulk_update_task
 
         if func in (bulk_delete_task, "powercrud.tasks.bulk_delete_task"):
@@ -214,9 +204,6 @@ class AsyncManager(TaskCoordinator):
             except (AttributeError, LookupError, TypeError, ValueError) as exc:
                 raise AsyncConfigurationError("Built-in bulk tasks require a valid model label.") from exc
             subject = {"model": model._meta.label_lower, "operation": operation}
-            if self.get_coordination_config().database_alias is None and apps.is_installed(APP_NAME):
-                validate_write_protection(model)
-                worker_kwargs["_require_write_protection"] = True
         options["task_name"] = key
         return self._launch(
             TaskCall(
@@ -241,23 +228,19 @@ class AsyncManager(TaskCoordinator):
 
     def validate_guarded_callable(self, func, args, kwargs, alias):
         """Allow only built-in workers that take guards on the configured database."""
-        from django.db import connections, router
-        from .async_write_protection import validate_write_protection
+        from django.db import router
         from .tasks import bulk_delete_task, bulk_update_task
 
+        if kwargs.get("bulk_update_persistence_backend_path"):
+            raise AsyncConfigurationError("A custom persistence backend cannot be used for background bulk updates.")
         if func not in (
             bulk_delete_task, bulk_update_task,
             "powercrud.tasks.bulk_delete_task", "powercrud.tasks.bulk_update_task",
-        ) or kwargs.get("bulk_update_persistence_backend_path"):
-            raise AsyncConfigurationError("Guarded handover requires the built-in PowerCRUD bulk write path.")
+        ):
+            raise AsyncConfigurationError("Background bulk operations require a built-in PowerCRUD worker.")
         model = apps.get_model(args[0] if args else kwargs.get("model_path"))
         if router.db_for_write(model) != alias:
-            raise AsyncConfigurationError("Guarded handover requires the configured write alias.")
-        legacy = self.get_coordination_config().database_alias is None
-        if legacy and connections[alias].vendor != "postgresql":
-            raise AsyncConfigurationError("Legacy guarded handover requires a PostgreSQL write alias.")
-        if legacy:
-            validate_write_protection(model, required=True)
+            raise AsyncConfigurationError("Background bulk writes must use the configured coordinator write database.")
 
     @classmethod
     def resolve_manager(cls, manager_class_path, config=None):
@@ -293,13 +276,12 @@ class AsyncManager(TaskCoordinator):
         if config is not None and isinstance(config, dict):
             try:
                 from powercrud.async_dashboard import (
-                    AsyncDashboardConfig,
                     ModelTrackingAsyncManager,
                 )
             except ImportError:
                 return config
             if issubclass(manager_cls, ModelTrackingAsyncManager):
-                return AsyncDashboardConfig(**config)
+                return manager_cls.prepare_manager_config(config)
         return config
 
     def grant_async_task_access(self, request, identity, action):

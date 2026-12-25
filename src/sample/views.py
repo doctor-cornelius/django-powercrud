@@ -15,7 +15,7 @@ from powercrud.actions import PowerAction, PowerButton
 from powercrud.powerfields import PowerField, PowerOverride
 
 from . import filters, forms, models
-from .services import BookBulkUpdateService
+from .backends import BookBulkUpdateBackend
 
 
 OPEN_BOOK_ICON_SVG = (
@@ -259,7 +259,6 @@ class BookCRUDView(SampleCRUDMixin):
     bulk_delete = True
     bulk_async = True
     bulk_min_async_records = 2
-    bulk_update_persistence_backend_path = "sample.backends.BookBulkUpdateBackend"
 
     form_display_fields = ["uneditable_field"]
     form_disabled_fields = ["isbn"]
@@ -507,27 +506,6 @@ class BookCRUDView(SampleCRUDMixin):
             instance=instance,
         )
 
-    def persist_bulk_update(
-        self,
-        *,
-        queryset,
-        fields_to_update,
-        field_data,
-        progress_callback=None,
-    ):
-        """Route sync bulk writes through the sample bulk service."""
-        return BookBulkUpdateService().apply(
-            queryset=queryset,
-            bulk_fields=list(self.bulk_fields),
-            fields_to_update=fields_to_update,
-            field_data=field_data,
-            context=self._build_bulk_update_execution_context(
-                queryset=queryset,
-                mode="sync",
-            ),
-            progress_callback=progress_callback,
-        )
-
     # def get_bulk_choices_for_field(self, field_name, field):
     #     """Example of how to override to further restrict foreign key choices for
     #         dropdown in bulk edit form.
@@ -537,6 +515,32 @@ class BookCRUDView(SampleCRUDMixin):
     #             id=19
     #         )
 #     return super().get_bulk_choices_for_field(field_name, field)
+
+
+class SyncBookCRUDView(BookCRUDView):
+    """Demonstrate custom bulk validation on a synchronous Books screen."""
+
+    url_base = "sync-book"
+    bulk_async = False
+    database_cooperating_bulk_persistence = True
+
+    def persist_bulk_update(
+        self,
+        *,
+        queryset,
+        fields_to_update,
+        field_data,
+        progress_callback=None,
+    ):
+        """Run the sample backend and use this view's guarded writer."""
+        return BookBulkUpdateBackend(write=self._perform_bulk_update).persist_bulk_update(
+            queryset=queryset,
+            bulk_fields=list(self.bulk_fields),
+            fields_to_update=fields_to_update,
+            field_data=field_data,
+            context=self._build_bulk_update_execution_context(queryset=queryset, mode="sync"),
+            progress_callback=progress_callback,
+        )
 
 
 class ManualStaticBookCRUDView(BookCRUDView):
@@ -802,7 +806,6 @@ class PowerFieldBookCRUDView(SampleCRUDMixin):
     bulk_delete = True
     bulk_async = True
     bulk_min_async_records = 2
-    bulk_update_persistence_backend_path = "sample.backends.BookBulkUpdateBackend"
     filterset_fields = [
         "author",
         "title",
@@ -984,27 +987,6 @@ class PowerFieldBookCRUDView(SampleCRUDMixin):
         if not self.can_update_object(obj, request):
             return "Guarded Sample Book demonstrates built-in Edit and inline update guards."
         return None
-
-    def persist_bulk_update(
-        self,
-        *,
-        queryset,
-        fields_to_update,
-        field_data,
-        progress_callback=None,
-    ):
-        """Route sync bulk writes through the sample bulk service."""
-        return BookBulkUpdateService().apply(
-            queryset=queryset,
-            bulk_fields=list(self.bulk_fields),
-            fields_to_update=fields_to_update,
-            field_data=field_data,
-            context=self._build_bulk_update_execution_context(
-                queryset=queryset,
-                mode="sync",
-            ),
-            progress_callback=progress_callback,
-        )
 
 
 class GenreCRUDView(SampleCRUDMixin):

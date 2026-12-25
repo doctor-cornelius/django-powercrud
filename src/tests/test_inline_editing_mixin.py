@@ -1659,7 +1659,12 @@ class LockMetadataView(InlineEditingMixin):
 
 @pytest.mark.django_db
 def test_inline_lock_metadata_includes_user_and_label(sample_book):
-    lock_key = f"pc-lock:sample.book:{sample_book.pk}"
+    from task_coordinator.database_resources import resource_key
+    from task_coordinator.models import Execution, Resource
+
+    lock_key = resource_key("pc-lock:", "sample.book", sample_book.pk)
+    Execution.objects.create(pk="inline-execution", namespace="inline", task_key="task-123", identity={}, state="running")
+    Resource.objects.create(pk=lock_key, execution_id="inline-execution")
     record = SimpleNamespace(
         task_name="task-123",
         status="running",
@@ -1669,6 +1674,7 @@ def test_inline_lock_metadata_includes_user_and_label(sample_book):
         user="Casey",
     )
     manager = DummyAsyncManager(record, lock_key)
+    manager.get_coordination_config = lambda: SimpleNamespace(database_alias="default", key_namespace="inline")
     view = LockMetadataView(manager)
 
     metadata = view._get_inline_lock_metadata(sample_book)

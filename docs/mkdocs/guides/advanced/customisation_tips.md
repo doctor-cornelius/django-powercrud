@@ -273,7 +273,7 @@ If an existing downstream project is overriding internal methods only to take co
 - move standard form-save write logic from `form_valid()` into `persist_single_object(...)`
 - move inline write logic from inline-save internals into the same `persist_single_object(...)`
 - move sync bulk-update write logic from bulk internals into `persist_bulk_update(...)`
-- move async bulk-update write logic out of worker patches and into `BulkUpdatePersistenceBackend` plus `bulk_update_persistence_backend_path`
+- use built-in persistence for coordinated background bulk updates and a [synchronous view](persistence_hooks_async_bulk.md) for custom bulk persistence
 
 Keep the older override only when it also changes validation, response handling, or another non-persistence part of the flow.
 

@@ -1016,14 +1016,22 @@ class InlineEditingMixin:
         except Exception:
             return metadata
 
-        cache = getattr(manager, "cache", None)
-        prefix = getattr(manager, "conflict_model_prefix", None)
-        if not cache or not prefix:
+        try:
+            from task_coordinator.database_resources import resource_key
+            from task_coordinator.models import Execution, Resource
+
+            config = manager.get_coordination_config()
+            alias = config.database_alias
+            if alias is None:
+                return metadata
+            lock_key = resource_key(manager.conflict_model_prefix, self.model._meta.label_lower, obj.pk)
+            owners = Resource.objects.using(alias).filter(pk=lock_key).values("execution_id")
+            task_name = Execution.objects.using(alias).filter(
+                pk__in=owners, namespace=config.key_namespace,
+            ).values_list("task_key", flat=True).first()
+        except Exception:
             return metadata
 
-        model_label = f"{self.model._meta.app_label}.{self.model._meta.model_name}"
-        lock_key = f"{prefix}{model_label}:{obj.pk}"
-        task_name = cache.get(lock_key)
         if not task_name:
             return metadata
 

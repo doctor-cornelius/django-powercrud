@@ -12,10 +12,11 @@
 - ✅ F6 complete. The external reviewer cleared `33adefac` with no blockers. [F6 review](phase_F/phase_F_notes.md#f6-external-review) · [Phase G acceptance](phase_F/phase_F_notes.md#phase-g-acceptance)
 - ✅ G1 guarded-write design approved on 5 December 2026. [Design review and approval](phase_G/phase_G_notes.md#g1-external-review-and-approval)
 - ✅ G2 implementation and independent review complete. The reviewer cleared `849eb0ff` on 7 December 2026. [G2 review closure](phase_G/phase_G_notes.md#independent-g2-review-closure)
+- 🔳 G5 implementation and verification are complete. G5.3.1 and G5.3.2 passed external review. G5.3.3 is ready for external review. [Final verification](phase_G/phase_G_g5_3_3_results.md)
 
 ## Next
 
-- ✅ G3 implement the approved timing and retention policy, verify worker and scheduled recovery and late delivery, and complete the WriteGuard review. [Phase G plan](phase_G/phase_G_plan.md#g3--set-deadlines-and-retention-and-verify-recovery-and-replacement)
+- 🔳 Complete external review of G5.3.3 and close Phase G before moving to Phase H validation and the cutover rehearsal. [Phase G plan](phase_G/phase_G_plan.md#g5--verify-removal-of-the-cache-backed-coordination-store)
 
 ## ✅ Phase A: Define ownership and behavior
 
@@ -80,18 +81,16 @@ Detailed work: [Phase C plan](phase_C/phase_C_plan.md) and [notes](phase_C/phase
 
 1. ✅ Review and approve the portable guarded-write design before implementation. Specify commit and rollback evidence, safe writer handover, and the write alias and isolation boundaries. [Approved G1 design](phase_G/phase_G_g1_design_draft.md)
 2. ✅ Replace authoritative cache records with coordinator-owned database tables. Define and test atomic acquisition, renewal, replacement, release, reconciliation and stale-worker rollback under the same lifecycle contract.
-3. ✅ Set timeout, delivery identity retention and key reuse policies. Verify publication and cleanup recovery. G3.5 records the proven replacement and Michael's approval. G5.1 records the removal disposition and G5.3 executes deletion with the cache fallback.
+3. ✅ Set timeout, delivery identity retention and key reuse policies. Verify publication and cleanup recovery. G3.5 records the proven replacement and Michael's approval. G5.3 removed WriteGuard and the cache-backed fallback.
 4. ✅ G4 measured resource and query costs and completed the approved tuning. [Results and review closeout](phase_G/phase_G_g4_results.md#reviewer-acceptance-and-bind-diagnostics)
-5. 🔳 Verify removal of the cache-backed coordination store against the [F6 inventory and baseline](phase_F/phase_F_notes.md#phase-g-acceptance).
-    1. 🔳 Resolve every inventory item through deletion or retention with a written justification approved by the user.
-    2. 🔳 Publish the measured comparison against the F6 baseline and demonstrate zero cache-dependent correctness paths, including authorisation.
-    3. 🔳 Verify capability-based database validation and the coordinator startup check before deleting the cache-backed fallback. Any exception to fallback removal requires explicit user approval and a stated reason.
+5. 🔳 G5 removed the cache-backed coordination store after verifying database capability and startup checks. The final inventory, server regression and F6 comparison are complete. External review of G5.3.3 remains open. [Final verification](phase_G/phase_G_g5_3_3_results.md)
 
 ## Phase H — Validate, rehearse and release
 
 1. 🔳 Run automated concurrency acceptance (PostgreSQL is the only automated backend), including large overlapping tasks, rollback and timeouts. Benchmark representative workloads against the cache-based baseline and record the PostgreSQL configurations exercised. [Database verification scope](0_async_hardening-notes.md#database-verification-scope)
     1. 🔳 Before release, run the existing race and recovery tests manually against containerized SQL Server with mssql-django. Configure a dedicated test database and adapt PostgreSQL-only fixtures and skips so the required cases actually run. Record the command, versions, settings and results. If the checks pass, mark SQL Server verified and remove its warning. MySQL/MariaDB and Oracle remain supported and unverified.
 2. 🔳 Verify built artifacts, real q2 delivery, the standalone example and PowerCRUD integrations, including authorised progress and stop, synchronous dependency-free use and both template packs.
+    1. 🔳 Resolve the Books custom-backend mismatch for coordinated background bulk updates. Keep the refusal unless a supported contract is separately approved. Verify the corrected Books views, synchronous Book demo, and dependent tests, benchmarks and docs. Include the verified 0.9.18 compatibility change in the draft H3 upgrade guide. [Scope and evidence](0_async_hardening-notes.md#books-custom-backend-and-background-bulk-updates)
 3. 🔳 Rehearse a drained cutover and rollback using a draft downstream upgrade guide. Record the queue, schedule, migration and old-process checks, and carry rehearsal corrections into H4.
 4. 🔳 Update and verify the stable coordinator and PowerCRUD async documentation, including configuration and examples. Finalise the rehearsed upgrade guide and both packages' release notes. Obtain the user's review of the coordinator introduction and upgrade guide before publication. [H4 scope and acceptance](0_async_hardening-notes.md#h4--update-stable-documentation-before-publication)
 5. 🔳 Publish the coordinator as 0.x from the monorepo, then release PowerCRUD against the verified artifact with a single production cutover for coordinated users.

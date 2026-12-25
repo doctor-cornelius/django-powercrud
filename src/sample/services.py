@@ -54,6 +54,10 @@ class BookBulkUpdateService:
     bulk-error path.
     """
 
+    def __init__(self, *, write=None):
+        """Accept the view's guarded writer for synchronous requests."""
+        self.write = write
+
     def _validate_demo_bulk_update(
         self,
         *,
@@ -135,6 +139,15 @@ class BookBulkUpdateService:
         )
         if demo_error is not None:
             return demo_error
+
+        if self.write is not None:
+            return self.write(
+                queryset=queryset,
+                bulk_fields=bulk_fields,
+                fields_to_update=fields_to_update,
+                field_data=field_data,
+                progress_callback=progress_callback,
+            )
 
         backend = DefaultBulkUpdatePersistenceBackend()
         return backend.persist_bulk_update(

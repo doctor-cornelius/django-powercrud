@@ -31,7 +31,6 @@ class TaskCall:
     coordination: dict[str, Any] = field(default_factory=dict)
     execution_options: dict[str, Any] = field(default_factory=dict)
     display_title: str | None = None
-    guarded_alias: str | None = None
     safe_replay: bool = False
     supports_rollback_evidence: bool = False
     subject: dict[str, str] | None = None

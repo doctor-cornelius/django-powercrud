@@ -108,58 +108,9 @@ class ProjectCRUDView(PowerCRUDAsyncMixin, CRUDView):
 
 ---
 
-## 5. Optional: route bulk updates through a worker-safe backend
+## 5. Use built-in persistence for background updates
 
-If your project needs async bulk updates to use the same domain write logic as sync bulk updates, configure a bulk update persistence backend.
-
-If you want the plain-English walkthrough for why this backend exists and how it relates to the sync hook, see [Async Bulk Persistence](advanced/persistence_hooks_async_bulk.md).
-
-```python
-from powercrud.bulk_persistence import BulkUpdatePersistenceBackend
-
-
-class ProjectBulkUpdateBackend(BulkUpdatePersistenceBackend):
-    """Route bulk updates through app-level orchestration."""
-
-    def persist_bulk_update(
-        self,
-        *,
-        queryset,
-        bulk_fields,
-        fields_to_update,
-        field_data,
-        context,
-        progress_callback=None,
-    ):
-        return ProjectBulkUpdateService().apply(
-            queryset=queryset,
-            fields_to_update=fields_to_update,
-            field_data=field_data,
-            mode=context.mode,
-            task_name=context.task_name,
-            progress_callback=progress_callback,
-        )
-```
-
-Then point the CRUD view at it:
-
-```python
-class ProjectCRUDView(PowerCRUDAsyncMixin, CRUDView):
-    # … existing configuration …
-
-    bulk_update_persistence_backend_path = "myapp.backends.ProjectBulkUpdateBackend"
-    bulk_update_persistence_backend_config = {"revalidate_workflows": True}
-```
-
-Notes:
-
-- The backend is an importable class, not a live view instance.
-- The backend receives plain execution context (`mode`, `task_name`, `user_id`, `selected_ids`, `model_path`).
-- When this backend is configured, the default sync bulk path also uses it, so sync and async bulk update can share one persistence contract.
-- Bulk delete still remains separate in the current release.
-- If you previously customized async bulk update by patching worker internals, this backend is the supported replacement hook.
-
-See the [Hooks reference](../reference/hooks.md) for the backend contract and the [configuration reference](../reference/config_options.md) for the new settings.
+Coordinator-backed background bulk updates require PowerCRUD’s built-in persistence. Leave `bulk_update_persistence_backend_path` unset. To demonstrate custom persistence on a synchronous view, follow the [synchronous Books example](advanced/persistence_hooks_async_bulk.md).
 
 ---
 
@@ -186,7 +137,7 @@ The modal polls this endpoint automatically and stops once it receives HTTP 286.
 ## 7. Understand the lifecycle
 
 1. **Launch** – The view reserves locks, creates a progress key, and enqueues `powercrud.tasks.bulk_update_task` or `bulk_delete_task`.
-2. **Worker** – The task runs inside `qcluster`, updates progress (e.g., `updating: 3/20`), and for bulk update resolves the configured persistence backend before performing the write.
+2. **Worker** – The task runs inside `qcluster`, updates progress (e.g., `updating: 3/20`), and performs the write using built-in persistence.
 3. **Completion hook** – `powercrud.async_hooks.task_completion_hook` cleans up locks/progress and fires lifecycle events (which the dashboard manager consumes).
 4. **Cleanup command** – Run `python manage.py pcrud_cleanup_async` to reconcile retained execution evidence. Missing results or a failed lookup leave work uncertain and protected; use `--force-task TASK_KEY --reason "..."` only after reviewing the possible effects of a worker that may still be running.
 
@@ -219,7 +170,7 @@ Full command/reference details live in [configuration reference](../reference/co
 
 Use the configured sample app as **sample-manager** with a running worker. Select two or more disposable books, open **Bulk Edit**, and apply a new **Pages** value. Watch the queued acknowledgement and progress. The completion result stays open until you click **Close**. Confirm the refreshed rows and reopen the same result from **Async**.
 
-To see a validation failure, select **Bulk Validation Sample Book** and another book and set **Bestseller** to true. If the validation book is absent, create one with that exact title and **Bestseller** cleared. The job reports the validation reason and zero changes. Check that neither book's value changed and that the failed outcome is saved in **Async**.
+To see the custom validation example, open `/sample/sync-book/`, select **Bulk Validation Sample Book**, and set **Bestseller** to true. The synchronous form displays the validation reason and leaves the value unchanged.
 
 The sample queues selections of two or more books. Async-enabled views at their configured threshold report a queueing error if global enablement or required setup is missing. Below the threshold, the view runs synchronously. Setting `ASYNC_ENABLED = False` stops new launches while jobs already accepted can still be observed, finish, and release their reservations. Keep the worker and shared cache available while those jobs finish.
 
@@ -234,13 +185,9 @@ The sample queues selections of two or more books. Async-enabled views at their 
 | `bulk_update_persistence_backend_config` | `None` | dict | Optional config payload passed to the backend constructor. |
 | `POWERCRUD_SETTINGS["ASYNC_ENABLED"]` | `False` | bool | Global master switch for async features. |
 
-### Optional write protection
+### Database write protection
 
-Built-in async bulk updates and deletes check the task lease before writing and again before commit. If a check detects lost ownership, the open transaction rolls back. There is an interval between the last cache check and the database commit.
-
-For a database-enforced handover, add `task_coordinator.write_guard` to `INSTALLED_APPS` and apply its migrations on each database where protected bulk writes run. The guard and the write use the same transaction. A replacement worker takes over when it acquires the database guard. An open transaction can delay handover until it commits or rolls back. Once the new attempt takes over, an old attempt cannot commit a protected write.
-
-The optional app covers the built-in bulk persistence path and its declared descendants. Custom code can use `powercrud.async_context.check_task_ownership()` as part of enforcing ownership where it writes. The optional migration applies only to projects that install the app.
+Built-in background bulk updates and deletes use the coordinator database to guard the write transaction and its declared descendants. Ownership is checked before writes and before commit. If the worker loses ownership, the transaction rolls back.
 | `CACHE_NAME` | `'default'` | cache alias | Cache used for locks and progress. |
 | `CONFLICT_TTL`, `PROGRESS_TTL` | `3600`, `7200` | seconds | TTLs for lock/progress entries. |
 | `CLEANUP_GRACE_PERIOD` | `86400` | seconds | How long to keep tasks in the active set. |

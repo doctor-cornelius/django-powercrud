@@ -90,7 +90,7 @@ def test_live_features_follow_databases_argument(settings):
         }
         messages = check_coordinator_database(databases=["writer"])
         assert {message.id for message in messages} == {
-            "task_coordinator.W002", "task_coordinator.W003", "task_coordinator.W004", "task_coordinator.W005",
+            "task_coordinator.W002", "task_coordinator.W003",
         }, "A live connection failure must preserve the settings warnings"
 
 

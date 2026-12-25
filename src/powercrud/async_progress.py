@@ -18,11 +18,6 @@ def requester(user):
     return None
 
 
-def submission_access_key(manager, task_name):
-    """Locate the temporary owner record used before a deferred submission."""
-    return f"{manager.progress_prefix}{task_name}:submission-access"
-
-
 def can_access_task(manager, request, identity, action):
     """Check ownership or an explicit application grant for one action."""
     actor = requester(getattr(request, "user", None))
@@ -36,7 +31,7 @@ def read_pending_task(manager, task_name):
     """Read the owner and exact row identity of an unpromoted submission."""
     config = manager.get_coordination_config()
     if config.database_alias is None:
-        return None, manager.cache.get(submission_access_key(manager, task_name))
+        return None, None
     from task_coordinator.models import PendingAccess
 
     return PendingAccess.objects.using(config.database_alias).filter(
@@ -107,7 +102,7 @@ def progress_view(*, manager_factory, template_name=None):
                 unknown_elapsed = 0
             unknown_elapsed = max(0, min(unknown_elapsed, 30_000))
             lifecycle = observation.get("lifecycle_status")
-            unknown_exhausted = lifecycle != "stop_requested" and observation["status"] == manager.STATUSES.UNKNOWN and unknown_elapsed >= 30_000
+            unknown_exhausted = lifecycle not in {"stop_requested", "recovery_pending"} and observation["status"] == manager.STATUSES.UNKNOWN and unknown_elapsed >= 30_000
             submission_rejected = observation["reason"] == "submission_rejected"
             details = observation["details"] or {}
             safe_details = {
@@ -143,7 +138,11 @@ def progress_view(*, manager_factory, template_name=None):
             }.get(observation["status"])
             if observation["status"] == "in_progress" and starting_message:
                 message = starting_message
-            if lifecycle == "stopped":
+            if lifecycle == "recovery_pending":
+                message = "The background job stopped responding. Checking whether any changes were saved."
+            elif lifecycle == "stop_requested" and not observation.get("outcome_unknown"):
+                message = "Stop requested. Waiting for the worker to stop."
+            elif lifecycle == "stopped":
                 message = "Task stopped."
             elif submission_rejected:
                 message = "The background task was not submitted."

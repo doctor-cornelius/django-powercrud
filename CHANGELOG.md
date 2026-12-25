@@ -8,6 +8,8 @@ Version numbers below correspond to published git tags. The more important relea
 
 ## Unreleased
 
+- **Fix (Books demos)**: background bulk updates use built-in persistence on both Books screens. The custom validation demo runs synchronously at `/sample/sync-book/`. Projects upgrading from 0.9.18 must remove custom persistence backends from coordinator-backed background views or move their custom writes to a synchronous view.
+
 - **Fix (bulk updates)**: synchronous bulk updates reject many-to-many through tables routed to a different database because those writes cannot share the bulk transaction.
 
 - **Documentation (async)**: provide a runnable custom job example and clarify launch enablement, status, and cleanup.
