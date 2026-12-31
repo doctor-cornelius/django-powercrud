@@ -273,3 +273,9 @@ For a full list of settings (including every bulk_* option) see the [configurati
 ## Next steps
 
 Bulk editing is now running synchronously. Continue with [Bulk editing (async)](bulk_edit_async.md) to move long-running operations into the background.
+
+### Selection and update rules
+
+Bulk actions use the view's `get_queryset()` scope. List filters can change while selected records remain eligible. If any requested record is unavailable, PowerCRUD refuses the batch, removes the unavailable entries from the saved selection, and lets you review any remaining records before retrying. If any row permission or workflow rule refuses the operation, PowerCRUD refuses the batch and retains the selection so you can adjust it.
+
+Foreign key and many-to-many values must come from the choices offered for that request. This applies to adding, removing, and replacing many-to-many relationships. A nullable foreign key can still be cleared.

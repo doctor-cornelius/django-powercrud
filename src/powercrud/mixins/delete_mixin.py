@@ -11,6 +11,8 @@ from django.template.loader import get_template
 
 from powercrud.logging import get_logger
 
+from .row_decision import row_refusal_response
+
 log = get_logger(__name__)
 
 
@@ -21,30 +23,32 @@ class DeleteMixin:
 
     def confirm_delete(self, request, *args, **kwargs):
         """Render the delete confirmation only when delete permission allows it."""
+        denial = self._prepare_single_delete(request, kwargs)
+        if denial is not None:
+            return denial
+        return self._render_single_delete_confirmation()
+
+    def _prepare_single_delete(self, request, kwargs):
+        """Load the scoped record and authorize deletion before checking for locks."""
         self.request = request
         self.kwargs = kwargs
         self.object = self.get_object()
-        if not self.has_power_delete_permission(request, self.object):
-            return self.handle_power_permission_denied(
-                request,
-                "delete",
-                obj=self.object,
-            )
+        return row_refusal_response(self, request, self.object, "delete")
+
+    def _render_single_delete_confirmation(self):
+        """Render confirmation after the record passes all checks."""
         context = self.get_context_data()
         return self.render_to_response(context)
 
     def process_deletion(self, request, *args, **kwargs):
         """Delete the current object and gracefully redisplay delete refusals."""
-        self.request = request
-        self.kwargs = kwargs
-        self.object = self.get_object()
-        if not self.has_power_delete_permission(request, self.object):
-            return self.handle_power_permission_denied(
-                request,
-                "delete",
-                obj=self.object,
-            )
+        denial = self._prepare_single_delete(request, kwargs)
+        if denial is not None:
+            return denial
+        return self._delete_single_object(request)
 
+    def _delete_single_object(self, request):
+        """Delete an authorized record and render model validation refusals."""
         try:
             self.object.delete()
         except ValidationError as exc:

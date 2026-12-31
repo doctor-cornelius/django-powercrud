@@ -3,12 +3,13 @@ from typing import Any, Dict, List, Optional
 
 from django.http import HttpResponse, HttpResponseBadRequest, HttpResponseForbidden
 from django.shortcuts import render
-from django.core.exceptions import SuspiciousOperation
+from django.core.exceptions import SuspiciousOperation, ValidationError
 from django.db import models
 
 from powercrud.conf import get_powercrud_setting
 from powercrud.logging import get_logger
 from ..config_mixin import get_template_name, resolve_config
+from ..row_decision import decide_row
 
 log = get_logger(__name__)
 
@@ -260,14 +261,68 @@ class ViewMixin:
             )
 
         # If still no IDs, return an error
+        if not isinstance(selected_ids, (list, tuple)):
+            selected_ids = [selected_ids]
         if not selected_ids:
             return self._render_bulk_edit_error(
                 request,
                 template_errors,
                 "No items selected for bulk edit.",
             )
-        # Get the queryset of selected objects
-        queryset = self.model.objects.filter(pk__in=selected_ids)
+        pk_field = self.model._meta.pk
+        normalized = set()
+        unavailable = set()
+        for value in selected_ids:
+            try:
+                if isinstance(value, (bool, list, dict, float)) or value is None:
+                    raise ValueError("Invalid selection value")
+                normalized.add(pk_field.to_python(value))
+            except (ValidationError, ValueError, TypeError, OverflowError):
+                unavailable.add(str(value))
+
+        scoped = self.get_queryset()
+        rows = {}
+        for obj in scoped.filter(pk__in=normalized):
+            rows.setdefault(obj.pk, obj)
+        missing = normalized.difference(rows)
+        if unavailable or missing:
+            unavailable_count = len(unavailable) + len(missing)
+            unavailable.update(map(str, missing))
+            saved = self.get_selected_ids_from_session(request)
+            retained = []
+            for value in saved:
+                if str(value) in unavailable:
+                    continue
+                try:
+                    if pk_field.to_python(value) in missing:
+                        continue
+                except (ValidationError, ValueError, TypeError, OverflowError):
+                    pass
+                retained.append(value)
+            self.save_selected_ids_to_session(request, retained)
+            total = len(normalized) + unavailable_count - len(missing)
+            message = (
+                f"{unavailable_count} of the {total} selected records are no longer "
+                "available. They have been removed from your selection."
+            )
+            if not rows:
+                message += " No selected records remain."
+            response = render(
+                request,
+                f"{template_errors}#bulk_selection_review",
+                {
+                    "error": message,
+                    "review_ids": list(map(str, rows)),
+                    **self.get_selection_status_context(request, retained),
+                },
+            )
+            response["HX-Trigger-After-Swap"] = '{"refreshTable": true}'
+            return response
+
+        selected_ids = list(rows)
+        # Use the scoped objects for policy and preserve a queryset for persistence.
+        scoped_ids = scoped.filter(pk__in=selected_ids).order_by().values("pk")
+        queryset = self.model._base_manager.using(scoped.db).filter(pk__in=scoped_ids)
 
         # Get bulk fields (fields that can be bulk edited)
         bulk_fields = cfg.bulk_fields or []
@@ -280,6 +335,13 @@ class ViewMixin:
                 "No fields configured for bulk editing.",
             )
 
+        if request.method == "POST" and "bulk_submit" in request.POST:
+            self._bulk_scoped_rows = rows
+            try:
+                return self.bulk_edit_process_post(request, queryset, bulk_fields, selected_ids)
+            finally:
+                self._bulk_scoped_rows = None
+
         enable_bulk_update = self.get_bulk_update_enabled()
         enable_bulk_delete = self.get_bulk_delete_enabled()
         if not enable_bulk_update and not enable_bulk_delete:
@@ -289,22 +351,8 @@ class ViewMixin:
         if self.get_conflict_checking_enabled() and self._check_for_conflicts(
             selected_ids
         ):
-            # Show conflict message instead of form
-            context = {
-                "conflict_detected": True,
-                "conflict_message": f"Another bulk operation is already running on {self.model._meta.verbose_name_plural}. Please try again later.",
-                "selected_count": len(selected_ids),
-                "model_name_plural": self.model._meta.verbose_name_plural,
-                **self.get_bulk_form_component_context(),
-            }
-            return render(request, f"{template_errors}#bulk_edit_conflict", context)
+            return self._render_async_conflict(request, template_errors, selected_ids)
 
-        # Handle form submission
-        if request.method == "POST" and "bulk_submit" in request.POST:
-            # If logic gets too large, move to a helper method
-            return self.bulk_edit_process_post(
-                request, queryset, bulk_fields, selected_ids
-            )
         # Prepare context for the form
         context = {
             "selected_ids": [
@@ -333,6 +381,20 @@ class ViewMixin:
         response = render(request, template_name, context)
         return response
 
+    def _render_async_conflict(self, request, template_errors, selected_ids):
+        """Render the standard bulk conflict notice."""
+        return render(
+            request,
+            f"{template_errors}#bulk_edit_conflict",
+            {
+                "conflict_detected": True,
+                "conflict_message": f"Another bulk operation is already running on {self.model._meta.verbose_name_plural}. Please try again later.",
+                "selected_count": len(selected_ids),
+                "model_name_plural": self.model._meta.verbose_name_plural,
+                **self.get_bulk_form_component_context(),
+            },
+        )
+
     def bulk_edit_process_post(
         self,
         request,
@@ -357,7 +419,6 @@ class ViewMixin:
         """
         self.request = request
         cfg = resolve_config(self)
-        field_info = self._get_bulk_field_info(bulk_fields)
         template_errors = get_template_name(cfg, "partial/bulk_edit_errors.html")
         # extract necessary data from the request
         delete_selected = request.POST.get("delete_selected")
@@ -367,6 +428,22 @@ class ViewMixin:
         elif not self.get_bulk_update_enabled():
             return self._handle_bulk_permission_denied(request, "bulk update")
 
+        operation = "delete" if delete_selected else "update"
+        scoped_rows = getattr(self, "_bulk_scoped_rows", None)
+        objects = scoped_rows.values() if scoped_rows is not None else queryset
+        blocked = [
+            decision
+            for obj in objects
+            if not (decision := decide_row(self, request, obj, operation)).allowed
+        ]
+        if blocked:
+            reasons = dict.fromkeys(str(item.reason) for item in blocked if item.reason)
+            message = f"{len(blocked)} selected records do not allow this action."
+            if reasons:
+                message += " " + " ".join(reasons)
+            return self._render_bulk_edit_error(request, template_errors, message)
+
+        field_info = self._get_bulk_field_info(bulk_fields) if not delete_selected else {}
         fields_to_update = request.POST.getlist("fields_to_update")
         invalid_fields = self._validate_bulk_fields_to_update(
             fields_to_update=fields_to_update,
@@ -396,6 +473,23 @@ class ViewMixin:
                 m2m_action = request.POST.get(f"{field}_action", "replace")
                 m2m_values = request.POST.getlist(field)
 
+            if not delete_selected:
+                model_field = self.model._meta.get_field(field)
+                if model_field.is_relation:
+                    allowed = info.get("allowed_relation_values", set())
+                    if model_field.many_to_many:
+                        valid = bool(info) and all(item in allowed for item in m2m_values)
+                    else:
+                        valid = bool(info) and (
+                            value in allowed
+                            or (model_field.null and value in ("null", ""))
+                        )
+                    if not valid:
+                        return self._render_bulk_edit_error(
+                            request, template_errors,
+                            f"Choose an available value for {model_field.verbose_name}.",
+                        )
+
             field_data.append(
                 {
                     "field": field,
@@ -405,6 +499,9 @@ class ViewMixin:
                     "m2m_values": m2m_values,
                 }
             )
+
+        if self.get_conflict_checking_enabled() and self._check_for_conflicts(selected_ids):
+            return self._render_async_conflict(request, template_errors, selected_ids)
 
         # log.debug(f"Processing bulk edit for {len(selected_ids)} selected records")
         if delete_selected:
@@ -480,7 +577,7 @@ class ViewMixin:
                 return response
 
             else:  # no errors
-                self.clear_selection_from_session(request)
+                self.remove_processed_selection(request, selected_ids)
                 response = HttpResponse("")
                 response["HX-Trigger"] = json.dumps(
                     {"bulkEditSuccess": True, "refreshTable": True}
@@ -573,7 +670,7 @@ class ViewMixin:
             return response
 
         else:  # Success case (no errors)
-            self.clear_selection_from_session(request)
+            self.remove_processed_selection(request, selected_ids)
             response = HttpResponse("")
             response["HX-Trigger"] = json.dumps(
                 {"bulkEditSuccess": True, "refreshTable": True}

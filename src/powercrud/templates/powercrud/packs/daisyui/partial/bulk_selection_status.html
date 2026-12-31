@@ -1,5 +1,5 @@
 <!-- Bulk actions container - show/hide based on selection count -->
-<div id="bulk-actions-container"
+<div id="bulk-actions-container"{% if selection_status_oob %} hx-swap-oob="outerHTML"{% endif %}
      class="join {% if selected_count == 0 %}hidden{% endif %}"
      data-powercrud-bulk-actions="true"
      hx-target="this"

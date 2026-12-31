@@ -16,6 +16,16 @@ from .async_manager import AsyncManager
 log = get_logger(__name__)
 
 
+def _load_task_records(model_class, selected_ids):
+    """Require the worker to load the complete selection before persistence."""
+    pk_field = model_class._meta.pk
+    expected = {pk_field.to_python(value) for value in selected_ids}
+    queryset = model_class.objects.filter(pk__in=expected).distinct()
+    if {obj.pk for obj in queryset} != expected:
+        raise ValueError("The job could not load all selected records. No changes were made.")
+    return queryset
+
+
 def bulk_delete_task(model_path, selected_ids, user_id, **kwargs):
     """
     Async bulk delete worker (django-q2 compatible).
@@ -50,7 +60,7 @@ def bulk_delete_task(model_path, selected_ids, user_id, **kwargs):
             manager.update_progress(task_name, "starting delete")
 
         model_class = apps.get_model(model_path)
-        queryset = model_class.objects.filter(pk__in=selected_ids)
+        queryset = _load_task_records(model_class, selected_ids)
 
         # Use the shared business logic with progress callback
         mixin = BulkMixin()
@@ -128,7 +138,7 @@ def bulk_update_task(
             manager.update_progress(task_name, "starting update")
 
         model_class = apps.get_model(model_path)
-        queryset = model_class.objects.filter(pk__in=selected_ids)
+        queryset = _load_task_records(model_class, selected_ids)
 
         def progress_cb(current, total):
             if task_name:

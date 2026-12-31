@@ -27,6 +27,8 @@ from powercrud.template_packs import (
 from powercrud.widget_policy import apply_widget_presentation, get_model_widget_kind
 from .config_mixin import ConfigMixin, get_template_name, resolve_config
 
+from .row_decision import row_refusal_response
+
 log = get_logger(__name__)
 
 
@@ -884,13 +886,7 @@ class FormMixin:
         if obj is None:
             obj = self.get_object()
         self.object = obj
-        checker = getattr(self, "has_power_update_permission", None)
-        allowed = True if not callable(checker) else bool(checker(request, obj))
-        if not allowed:
-            handler = getattr(self, "handle_power_permission_denied", None)
-            if callable(handler):
-                return handler(request, "update", obj=obj)
-        return None
+        return row_refusal_response(self, request, obj, "update")
 
     def show_form(self, request, *args, **kwargs):
         """Override to check for conflicts before showing edit form"""
@@ -948,7 +944,11 @@ class FormMixin:
         if denial_response is not None:
             return denial_response
 
-        return super().process_form(request, *args, **kwargs)
+        self._form_authorized = True
+        try:
+            return super().process_form(request, *args, **kwargs)
+        finally:
+            self._form_authorized = False
 
     def form_valid(self, form):
         """
@@ -977,12 +977,10 @@ class FormMixin:
         Returns:
             HttpResponse: Either a rendered list view or a redirect
         """
-        denial_response = self._get_form_permission_denial_response(
-            self.request,
-            form=form,
-        )
-        if denial_response is not None:
-            return denial_response
+        if not getattr(self, "_form_authorized", False):
+            denial = self._get_form_permission_denial_response(self.request, form=form)
+            if denial is not None:
+                return denial
 
         if self.role == Role.UPDATE and self.get_conflict_checking_enabled():
             pk = getattr(form.instance, "pk", None) or self.kwargs.get(

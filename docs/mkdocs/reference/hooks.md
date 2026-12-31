@@ -81,7 +81,7 @@ Upgrade notes:
 - Purpose: Use this when you want to change which records the view works with in the first place, such as scoping rows to the current user, tenant, or workflow state.
 - When it is called: During list rendering and any flow that depends on the view queryset.
 - Signature: `def get_queryset(self)`
-- Default behavior: Calls the parent `get_queryset()` first, so the usual Neapolitan behavior still applies. That means an explicit class `queryset` is still respected, otherwise PowerCRUD falls back to `model._default_manager.all()`. PowerCRUD then applies sort handling and adds a stable secondary `pk` sort.
+- Default behavior: Bulk opening and submission use this scope independently of the active list filters. Calls the parent `get_queryset()` first, so the usual Neapolitan behavior still applies. That means an explicit class `queryset` is still respected, otherwise PowerCRUD falls back to `model._default_manager.all()`. PowerCRUD then applies sort handling and adds a stable secondary `pk` sort.
 - Return contract: A queryset for the current view.
 - Important note: If you override this, call `super().get_queryset()` unless you intentionally want to replace PowerCRUD's default sort behavior too.
 - Related docs: [Setup & Core CRUD basics](../guides/setup_core_crud.md), [Customisation tips](../guides/advanced/customisation_tips.md)
@@ -439,10 +439,10 @@ Upgrade notes:
 ### `can_update_object()`
 
 - Purpose: Use this when permitted users should keep the built-in Edit action visible but disabled for row or workflow-state reasons.
-- When it is called: During standard row-action rendering for the built-in Edit action, and while evaluating whether a row may enter inline edit mode.
+- When it is called: During standard row-action rendering for the built-in Edit action, and on the server for single edit, inline edit, and bulk update after the row permission passes.
 - Signature: `def can_update_object(self, obj, request)`
 - Default behavior: Returns `True`, so built-in Edit and inline editing remain available unless a downstream override blocks the row.
-- Return contract: Truthy to allow row updates, falsy to disable the built-in Edit action and block inline editing for that row.
+- Return contract: Truthy to allow the row through this check, falsy to disable its Edit action and refuse the update.
 - Important note: This is the broad row-level update policy hook. It does not replace `inline_edit_fields`, which still controls which fields are inline-editable on the screen, and it does not replace `inline_edit_allowed()`, which remains available as an extra inline-only restriction.
 - Short example:
 
@@ -456,7 +456,7 @@ Upgrade notes:
 ### `get_update_disabled_reason()`
 
 - Purpose: Use this with `can_update_object()` when you want disabled Edit and inline affordances to explain why the row cannot be edited.
-- When it is called: During standard row-action rendering, and while preparing inline blocked-row affordances when `can_update_object()` disables the row.
+- When it is called: During standard row-action rendering, and when a permitted built-in update is refused by the row rule.
 - Signature: `def get_update_disabled_reason(self, obj, request)`
 - Default behavior: Returns `None`.
 - Return contract: A plain string tooltip, or `None` when no explanation should be shown.
@@ -475,11 +475,11 @@ Upgrade notes:
 ### `can_delete_object()`
 
 - Purpose: Use this when permitted users should keep the built-in Delete action visible but disabled for row or workflow-state reasons.
-- When it is called: During standard row-action rendering for the built-in Delete action.
+- When it is called: During standard row-action rendering and on the server for single and bulk delete after the row permission passes.
 - Signature: `def can_delete_object(self, obj, request)`
 - Default behavior: Returns `True`, so the built-in Delete action remains enabled unless a downstream override blocks it.
-- Return contract: Truthy to allow the built-in Delete action, falsy to render it disabled.
-- Important note: This controls the pre-click UI affordance only. It does not replace server-side protection. If `delete()` still raises `ValidationError`, PowerCRUD's handled single-delete refusal flow remains the safety net.
+- Return contract: Truthy to allow the row through this check, falsy to disable its Delete action and refuse deletion.
+- Important note: PowerCRUD also handles a `ValidationError` raised by the model during single delete.
 - Short example:
 
     ```python
@@ -492,7 +492,7 @@ Upgrade notes:
 ### `get_delete_disabled_reason()`
 
 - Purpose: Use this with `can_delete_object()` when you want the disabled built-in Delete action to explain why the row cannot be deleted.
-- When it is called: During standard row-action rendering, only when the built-in Delete action is disabled by `can_delete_object()`.
+- When it is called: During standard row-action rendering, and when a permitted built-in delete is refused by the row rule.
 - Signature: `def get_delete_disabled_reason(self, obj, request)`
 - Default behavior: Returns `None`.
 - Return contract: A plain string tooltip, or `None` when no explanation should be shown.

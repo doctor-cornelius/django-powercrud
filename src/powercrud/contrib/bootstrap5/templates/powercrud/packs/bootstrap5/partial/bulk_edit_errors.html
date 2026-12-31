@@ -15,3 +15,21 @@
     {% include framework_template_path|add:"/partial/bulk_outcomes.html" with bulk_outcome="conflict" %}
 {% endif %}
 {% endpartialdef bulk_edit_conflict %}
+
+{% partialdef bulk_selection_review %}
+<div role="alert">{{ error }}</div>
+{% if review_ids %}
+<form method="post" hx-post="{{ request.path }}" hx-target="#{{ modal_target|default:'powercrudModalContent' }}">
+    {% csrf_token %}
+    {% for id in review_ids %}
+    <input type="hidden" name="selected_ids[]" value="{{ id }}">
+    {% endfor %}
+    <button type="submit">Review remaining selection</button>
+</form>
+{% endif %}
+{% if bulk_selection_status_template_paths %}
+    {% include bulk_selection_status_template_paths with selection_status_oob=True %}
+{% else %}
+    {% include "powercrud/packs/bootstrap5/partial/bulk_selection_status.html" with selection_status_oob=True %}
+{% endif %}
+{% endpartialdef bulk_selection_review %}
