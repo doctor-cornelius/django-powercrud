@@ -9,10 +9,12 @@ from django.apps import apps
 from django.core.exceptions import ImproperlyConfigured
 from django.contrib.staticfiles import finders
 from django.template import TemplateDoesNotExist, TemplateSyntaxError
-from django.template.loader import get_template
+from django.template.loader import get_template, select_template
 
 from powercrud.template_packs import (
     BROWSER_ADAPTER_API_VERSION,
+    BULK_SELECTION_REVIEW_FALLBACK,
+    BULK_SELECTION_REVIEW_FRAGMENT,
     SERVER_ADAPTER_API_VERSION,
     TEMPLATE_PACK_CONTRACT_VERSION,
     TemplatePack,
@@ -186,6 +188,16 @@ def validate_template_pack(template_pack: TemplatePack) -> None:
     if resource_root is not None:
         _validate_resource_paths(resource_root, template_paths, issues)
     _validate_django_templates(template_pack, template_paths, fragment_paths, issues)
+    if "bulk" in template_pack.capabilities:
+        # Existing packs can rely on the shared review notice.
+        review_templates = [
+            f"{template_pack.template_namespace}/{BULK_SELECTION_REVIEW_FRAGMENT}",
+            BULK_SELECTION_REVIEW_FALLBACK,
+        ]
+        try:
+            select_template(review_templates)
+        except (TemplateDoesNotExist, TemplateSyntaxError) as exc:
+            issues.append(f"Django cannot load a bulk selection review template: {exc}.")
     if issues:
         raise TemplatePackValidationError(template_pack, issues)
 

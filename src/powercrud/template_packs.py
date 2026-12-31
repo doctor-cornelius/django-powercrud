@@ -12,6 +12,9 @@ from django.core.exceptions import ImproperlyConfigured
 from powercrud.conf import get_powercrud_setting
 
 
+BULK_SELECTION_REVIEW_FRAGMENT = "partial/bulk_edit_errors.html#bulk_selection_review"
+BULK_SELECTION_REVIEW_FALLBACK = "powercrud/partial/bulk_selection_review.html"
+
 TEMPLATE_PACK_CONTRACT_VERSION = 5
 SERVER_ADAPTER_API_VERSION = 2
 BROWSER_ADAPTER_API_VERSION = 1

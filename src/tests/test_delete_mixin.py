@@ -387,3 +387,26 @@ def test_async_delete_conflict_short_circuits_before_delete(rf, fake_async_rende
     assert obj.delete_calls == 0, (
         "Async delete conflict detection should short-circuit before the shared delete path attempts to delete the object."
     )
+
+
+@pytest.mark.parametrize("view_class", [DeleteHarness, AsyncDeleteHarness])
+@pytest.mark.parametrize("method", ["get", "post"])
+def test_single_delete_workflow_refusal(rf, monkeypatch, view_class, method):
+    """Both delete handlers enforce the row rule in both view variants."""
+    request = attach_session(getattr(rf, method)("/sample/book/1/delete/"))
+    obj = SuccessfulDelete()
+    view = view_class(request, obj)
+    view.can_delete_object = lambda obj, request: False
+    view.get_delete_disabled_reason = lambda obj, request: "Deletion is closed."
+
+    def unexpected(*args, **kwargs):
+        """Fail if a refusal reaches confirmation or persistence."""
+        pytest.fail("The row rule must stop confirmation and deletion")
+
+    monkeypatch.setattr(view, "_render_single_delete_confirmation", unexpected)
+    monkeypatch.setattr(view, "_delete_single_object", unexpected)
+    handler = view.confirm_delete if method == "get" else view.process_deletion
+    response = handler(request, pk=obj.pk)
+    assert response.status_code == 403, "Refuse the single delete"
+    assert b"Deletion is closed." in response.content, "Include the workflow reason"
+    assert obj.delete_calls == 0, "The record must not be deleted"

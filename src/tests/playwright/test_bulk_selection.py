@@ -775,7 +775,9 @@ def test_bulk_modal_reviews_remaining_selection(page, books_url, sample_books):
     expect(form).to_have_count(0)
     expect(toolbar.locator("#selected-items-counter")).to_have_text("1")
 
-    modal.get_by_role("button", name="Review remaining selection").click()
+    review = modal.get_by_role("button", name="Review remaining selection")
+    expect(review).to_have_class("btn btn-sm btn-primary")
+    review.click()
     expect(form.locator('input[name="selected_ids[]"]')).to_have_value(str(remaining.pk))
     form.locator("input.field-toggle[value='author']").check()
     select_single_value(page, form, "author", replacement.name, str(replacement.pk))

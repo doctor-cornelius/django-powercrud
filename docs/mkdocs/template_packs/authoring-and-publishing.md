@@ -430,3 +430,9 @@ This is a public template-pack contract, not a generic frontend build system. Th
 A pack author must ship the Python package resources and document vendor dependencies. The automated manual-static route is supported. Vite users own their entry, aliases, npm dependencies, and manifest because only their project knows that build layout.
 
 Application-owned template copies and asset snapshots are a separate choice from publishing a selectable pack. See [Customising](customising.md) for those override layers and [Testing and acceptance](testing-and-acceptance.md) for the release evidence expected of a supported pack.
+
+### Bulk selection review
+
+The optional `partial/bulk_edit_errors.html#bulk_selection_review` fragment renders the selection notice and review action. PowerCRUD tries the project override, then the selected pack, then a shared notice. Existing bulk error and conflict fragments still use their existing template contract.
+
+A custom review fragment displays `error` and uses `review_ids` for the remaining selection. When records remain, use a CSRF-protected POST to the bulk form URL with the IDs in the request body. Omit `bulk_submit` so the POST opens a fresh form. Use the selection status context to refresh the toolbar.
