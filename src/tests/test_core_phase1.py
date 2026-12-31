@@ -4729,3 +4729,25 @@ def test_book_list_renders_extra_actions_in_dropdown(client):
     assert "Description Preview" in response_text, (
         "Sample book list should keep the configured extra action labels inside the dropdown markup."
     )
+
+
+@pytest.mark.django_db
+def test_daisyui_populated_list_with_crispy_enabled(client, monkeypatch):
+    """The populated daisyUI list still works with Crispy Forms enabled."""
+    from django.apps import apps
+    from sample.views import BookCRUDView
+
+    assert apps.is_installed("crispy_forms"), "Exercise the Crispy-installed configuration"
+    monkeypatch.setattr(BookCRUDView, "use_crispy", True)
+    author = Author.objects.create(name="Crispy list author")
+    Book.objects.create(
+        title="Crispy list record",
+        author=author,
+        published_date=date(2024, 1, 1),
+        isbn="9780132350884",
+        pages=12,
+    )
+    _login_sample_manager(client)
+    response = client.get(reverse("sample:bigbook-list"))
+    assert response.status_code == 200, "The daisyUI list should render with Crispy enabled"
+    assert b"Crispy list record" in response.content, "Render the populated list template"

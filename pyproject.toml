@@ -8,6 +8,8 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "django>=5.2,<7",
+    "neapolitan>=26.1,<27",
     "django-template-partials>=25.3",
     "pydantic>=2.12.5,<3.0",
     "django-htmx>=1.27.0,<2.0",
@@ -21,8 +23,6 @@ tests-core = [
     "pytest-mock>=3.15.1,<4",
     "validators>=0.35.0,<1",
     "faker>=40.11,<41",
-    "django>=5.2,<7",
-    "neapolitan>=26.1,<27",
     "django-crispy-forms>=2.5,<3",
     "crispy-bootstrap5>=2026.3,<2027",
     "crispy-tailwind>=1.0.3,<2",
@@ -81,8 +81,6 @@ tests-core = [
     "pytest-mock>=3.15.1,<4",
     "validators>=0.35.0,<1",
     "faker>=40.11,<41",
-    "django>=5.2,<7",
-    "neapolitan>=26.1,<27",
     "django-crispy-forms>=2.5,<3",
     "crispy-bootstrap5>=2026.3,<2027",
     "crispy-tailwind>=1.0.3,<2",

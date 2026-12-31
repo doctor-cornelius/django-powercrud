@@ -46,8 +46,30 @@ jobs:
               print(f"prerelease={'true' if prerelease else 'false'}", file=fh)
           PY
 
-  release:
+  clean-install:
+    name: Clean Install
     needs: classify-tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.3.2
+
+      - name: Build and test the wheel
+        run: |
+          uv build --wheel --out-dir "$RUNNER_TEMP/powercrud-dist"
+          python scripts/check_clean_install.py "$RUNNER_TEMP/powercrud-dist/"*.whl
+
+  release:
+    needs:
+      - classify-tag
+      - clean-install
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6

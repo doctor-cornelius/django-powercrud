@@ -1218,3 +1218,32 @@ def test_bulk_review_template_compatibility(rf, review_records, settings, mode):
         assert (b'btn-sm btn-primary' in response.content) == (mode == "override"), (
             "Prefer the selected pack before the neutral fallback"
         )
+
+
+def test_bulk_choices_failure_is_logged_and_field_is_omitted(
+    rf, review_records, caplog, capsys, monkeypatch,
+):
+    """Report an unavailable field to the log while rendering the remaining form."""
+    book, _ = review_records
+    request = make_htmx_request(rf, data={"selected_ids[]": [book.pk]})
+    view = HarnessView(request)
+    view.bulk_fields = ["author", "title"]
+
+    def broken_choices(field_name, field):
+        """Simulate a downstream relation choices failure."""
+        raise RuntimeError("Choices are temporarily unavailable")
+
+    monkeypatch.setattr(view, "get_bulk_choices_for_field", broken_choices)
+    response = view.bulk_edit(request)
+    assert response.status_code == 200, "The bulk form should still open"
+    assert b'value="title"' in response.content, "The working field should still be offered"
+    assert b'value="author"' not in response.content, "The broken field should be omitted"
+
+    records = [
+        record for record in caplog.records
+        if record.getMessage() == "Could not build bulk field author for HarnessView"
+    ]
+    assert len(records) == 1 and records[0].exc_info is not None, (
+        "Log the field, view class and exception traceback"
+    )
+    assert capsys.readouterr().out == "", "Bulk field failures should use logging"
