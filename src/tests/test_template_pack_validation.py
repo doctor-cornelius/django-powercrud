@@ -148,3 +148,15 @@ def test_public_author_test_helper_returns_the_validated_declaration():
     )
 
     assert template_pack.identity == "same-adapter-fixture"
+
+
+def test_validator_accepts_bulk_pack_without_review_fragment(monkeypatch):
+    """A pack can rely on the shared selection notice."""
+    from django.template.loader import select_template
+
+    def select_without_pack_review(candidates):
+        """Simulate an older pack with only the shared candidate available."""
+        return select_template(candidates[1:])
+
+    monkeypatch.setattr(validation, "select_template", select_without_pack_review)
+    validate_template_pack(resolve_template_pack("daisyui"))

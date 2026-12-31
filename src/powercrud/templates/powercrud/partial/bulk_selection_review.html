@@ -1,0 +1,11 @@
+<div role="alert">{{ error }}</div>
+{% if review_ids %}
+<form method="post" hx-post="{{ request.path }}" hx-target="#{{ modal_target|default:'powercrudModalContent' }}">
+    {% csrf_token %}
+    {% for id in review_ids %}
+    <input type="hidden" name="selected_ids[]" value="{{ id }}">
+    {% endfor %}
+    <button type="submit">Review remaining selection</button>
+</form>
+{% endif %}
+<span id="selected-items-counter" hx-swap-oob="outerHTML">{{ selected_count }}</span>

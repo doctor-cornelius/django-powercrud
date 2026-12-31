@@ -1055,3 +1055,162 @@ def test_bulk_open_uses_distinct_scoped_selection(rf, fake_render, source):
     assert response.context_data["selected_count"] == 1, (
         "Repeated IDs must count as one selected record"
     )
+
+
+@pytest.fixture
+def review_records(db):
+    """Create two records for view and choice checks."""
+    author = Author.objects.create(name="Primary")
+    other = Author.objects.create(name="Secondary")
+    return [
+        Book.objects.create(
+            title=owner.name, author=owner, published_date=date(2024, 1, 1),
+            isbn=f"551133000000{number}", pages=10,
+        )
+        for number, owner in enumerate((author, other))
+    ]
+
+
+def forbid_bulk_execution(view, monkeypatch):
+    """Make the write and queue boundaries fail immediately if reached."""
+    def unexpected(*args, **kwargs):
+        """Identify an invalid request that passed validation."""
+        pytest.fail("The request reached the execution boundary")
+
+    for method in ("persist_bulk_update", "_perform_bulk_delete", "_handle_async_bulk_operation"):
+        monkeypatch.setattr(view, method, unexpected)
+
+
+@pytest.mark.parametrize("operation", ["update", "delete"])
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("use_worker", [False, True])
+def test_bulk_selection_eligibility(
+    rf, fake_render, review_records, monkeypatch, operation, mixed, use_worker,
+):
+    """The full selection must be eligible before any execution."""
+    eligible, unavailable = review_records
+    ids = [eligible.pk, unavailable.pk] if mixed else [unavailable.pk]
+    data = {"bulk_submit": "1", "selected_ids[]": ids}
+    if operation == "delete":
+        data["delete_selected"] = "1"
+    else:
+        data.update(fields_to_update=["author"], author=eligible.author_id)
+    request = make_htmx_request(rf, method="post", data=data)
+    view = HarnessView(request)
+    view.get_queryset = lambda: Book.objects.filter(pk=eligible.pk)
+    view.should_process_async = lambda count: use_worker
+    forbid_bulk_execution(view, monkeypatch)
+
+    response = view.bulk_edit(request)
+
+    assert "no longer available" in response.context_data["error"], "Explain the selection refusal"
+    assert response.context_data["review_ids"] == ([str(eligible.pk)] if mixed else []), (
+        "Only eligible records may appear in the review form"
+    )
+    for record in review_records:
+        assert Book.objects.get(pk=record.pk).author_id == record.author_id, (
+            "Neither record may be deleted or updated"
+        )
+
+
+@pytest.mark.parametrize("field,action", [
+    ("author", None), ("genres", "add"), ("genres", "remove"), ("genres", "replace"),
+])
+def test_bulk_relation_choices(rf, fake_render, review_records, monkeypatch, field, action):
+    """Only offered choices pass the request validation boundary."""
+    from sample.models import Genre
+
+    book, other = review_records
+    if action is None:
+        offered, excluded = book.author, other.author
+    else:
+        offered = Genre.objects.create(name="Offered")
+        excluded = Genre.objects.create(name="Excluded")
+        if action == "remove":
+            book.genres.add(excluded)
+
+    data = {"bulk_submit": "1", "selected_ids[]": [book.pk], "fields_to_update": [field]}
+    if action is not None:
+        data[f"{field}_action"] = action
+
+    request = make_htmx_request(rf, method="post", data={**data, field: excluded.pk})
+    view = HarnessView(request)
+    view.bulk_fields = [field]
+    view.get_bulk_choices_for_field = lambda field_name, field: [offered]
+    forbid_bulk_execution(view, monkeypatch)
+
+    refused = view.bulk_edit(request)
+    assert "Choose an available value" in refused.context_data["error"], "Show a choice error"
+
+    request = make_htmx_request(rf, method="post", data={**data, field: offered.pk})
+    reached = []
+    def record_execution(**kwargs):
+        """Capture the accepted request without persisting it."""
+        reached.append(kwargs["field_data"])
+        return {"success": True, "success_records": 1, "errors": []}
+
+    monkeypatch.setattr(view, "persist_bulk_update", record_execution)
+    assert view.bulk_edit(request).status_code == 200, "An offered value must succeed"
+    assert len(reached) == 1, "The offered value must reach the persistence boundary"
+
+
+@pytest.mark.parametrize("hook", ["has_power_update_permission", "can_update_object"])
+def test_bulk_policy_exception(rf, fake_render, review_records, monkeypatch, hook):
+    """An exception checking a row prevents the action."""
+    book, _ = review_records
+    request = make_htmx_request(rf, method="post", data={
+        "bulk_submit": "1", "selected_ids[]": [book.pk],
+        "fields_to_update": ["author"], "author": book.author_id,
+    })
+    view = HarnessView(request)
+
+    def broken_rule(*args):
+        """Simulate an application hook failure."""
+        raise RuntimeError("Private hook details")
+
+    setattr(view, hook, broken_rule)
+    forbid_bulk_execution(view, monkeypatch)
+    response = view.bulk_edit(request)
+    assert "do not allow" in response.context_data["error"], "Show a generic refusal"
+    assert "Private hook details" not in response.context_data["error"], "Keep exception details private"
+
+
+@pytest.mark.parametrize("mode", ["override", "legacy_pack", "custom_fragment"])
+def test_bulk_review_template_compatibility(rf, review_records, settings, mode):
+    """Resolve the full fragment through Django's loaders."""
+    from copy import deepcopy
+
+    available, unavailable = review_records
+    templates = deepcopy(settings.TEMPLATES)
+    engine = templates[0]
+    engine["APP_DIRS"] = False
+    custom = {"custom/partial/bulk_edit_errors.html": "Existing error template"}
+    if mode == "custom_fragment":
+        custom["custom/partial/bulk_edit_errors.html"] = (
+            "{% load powercrud_partials %}"
+            "{% partialdef bulk_selection_review %}Custom review {{ error }}{% endpartialdef %}"
+        )
+    engine["OPTIONS"]["loaders"] = [
+        ("django.template.loaders.locmem.Loader", custom),
+        "django.template.loaders.app_directories.Loader",
+    ]
+    settings.TEMPLATES = templates
+    request = make_htmx_request(rf, data={"selected_ids[]": [available.pk, unavailable.pk]})
+    view = HarnessView(request)
+    view.get_queryset = lambda: Book.objects.filter(pk=available.pk)
+    if mode == "legacy_pack":
+        view.templates_path = "custom"
+    else:
+        view.template_override_path = "custom"
+
+    response = view.bulk_edit(request)
+    assert response.status_code == 200, "An older template must still render a notice"
+    assert b"no longer available" in response.content, "The reason must be rendered"
+    if mode == "custom_fragment":
+        assert b"Custom review" in response.content, "The project fragment takes precedence"
+    else:
+        assert b"Review remaining selection" in response.content, "Offer review for the remaining record"
+        assert b'name="bulk_submit"' not in response.content, "Opening a review must not submit a mutation"
+        assert (b'btn-sm btn-primary' in response.content) == (mode == "override"), (
+            "Prefer the selected pack before the neutral fallback"
+        )

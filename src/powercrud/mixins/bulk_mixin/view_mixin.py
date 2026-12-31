@@ -8,7 +8,11 @@ from django.db import models
 
 from powercrud.conf import get_powercrud_setting
 from powercrud.logging import get_logger
-from ..config_mixin import get_template_name, resolve_config
+from powercrud.template_packs import (
+    BULK_SELECTION_REVIEW_FALLBACK,
+    BULK_SELECTION_REVIEW_FRAGMENT,
+)
+from ..config_mixin import get_template_candidates, get_template_name, resolve_config
 from ..row_decision import decide_row
 
 log = get_logger(__name__)
@@ -309,7 +313,10 @@ class ViewMixin:
                 message += " No selected records remain."
             response = render(
                 request,
-                f"{template_errors}#bulk_selection_review",
+                [
+                    *get_template_candidates(cfg, BULK_SELECTION_REVIEW_FRAGMENT),
+                    BULK_SELECTION_REVIEW_FALLBACK,
+                ],
                 {
                     "error": message,
                     "review_ids": list(map(str, rows)),

@@ -235,3 +235,9 @@ Your application owns its base template and any copied override markup. PowerCRU
 For style settings, use classes that belong to the selected framework. Values such as `table_classes` and `action_button_classes` are passed through; they are not translated from DaisyUI to Bootstrap or the other way around.
 
 Template overrides arrange the bound fields and behaviour supplied to them; they do not create a second default widget policy. To publish reusable widget defaults and browser integration with a selectable pack, follow [Authoring and publishing](authoring-and-publishing.md#define-the-server-side-widget-policy).
+
+### Bulk selection review
+
+The optional `partial/bulk_edit_errors.html#bulk_selection_review` fragment renders the selection notice and review action. PowerCRUD tries the project override, then the selected pack, then a shared notice. Existing bulk error and conflict fragments still use their existing template contract.
+
+A custom review fragment displays `error` and uses `review_ids` for the remaining selection. When records remain, use a CSRF-protected POST to the bulk form URL with the IDs in the request body. Omit `bulk_submit` so the POST opens a fresh form. Use the selection status context to refresh the toolbar.

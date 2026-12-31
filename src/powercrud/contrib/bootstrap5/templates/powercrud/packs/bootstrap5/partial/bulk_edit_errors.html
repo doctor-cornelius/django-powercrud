@@ -24,7 +24,7 @@
     {% for id in review_ids %}
     <input type="hidden" name="selected_ids[]" value="{{ id }}">
     {% endfor %}
-    <button type="submit">Review remaining selection</button>
+    <button type="submit" class="btn btn-sm btn-primary">Review remaining selection</button>
 </form>
 {% endif %}
 {% if bulk_selection_status_template_paths %}
