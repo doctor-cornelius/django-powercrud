@@ -4,6 +4,7 @@ import json
 from datetime import date
 from types import SimpleNamespace
 
+import django
 import pytest
 from django.contrib.sessions.middleware import SessionMiddleware
 from django.http import HttpResponse
@@ -1190,10 +1191,13 @@ def test_bulk_review_template_compatibility(rf, review_records, settings, mode):
             "{% load powercrud_partials %}"
             "{% partialdef bulk_selection_review %}Custom review {{ error }}{% endpartialdef %}"
         )
-    engine["OPTIONS"]["loaders"] = [
+    loaders = [
         ("django.template.loaders.locmem.Loader", custom),
         "django.template.loaders.app_directories.Loader",
     ]
+    if django.VERSION < (6, 0):
+        loaders = [("template_partials.loader.Loader", loaders)]
+    engine["OPTIONS"]["loaders"] = loaders
     settings.TEMPLATES = templates
     request = make_htmx_request(rf, data={"selected_ids[]": [available.pk, unavailable.pk]})
     view = HarnessView(request)
