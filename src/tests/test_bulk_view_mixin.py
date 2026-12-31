@@ -1016,3 +1016,42 @@ def test_bulk_selection_review_preserves_other_saved_records(rf, fake_render):
     assert view.get_selected_ids_from_session(request) == [
         str(available.pk), str(other.pk)
     ], "The saved selection must retain unrelated records"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("source", ["query", "post", "json", "session"])
+def test_bulk_open_uses_distinct_scoped_selection(rf, fake_render, source):
+    """All opening transports pass through the view scope before rendering."""
+    from django.db.models import Value
+
+    author = Author.objects.create(name="Available author")
+    book = Book.objects.create(
+        title="Available record", author=author, published_date=date(2024, 1, 1),
+        isbn="9944221100000", pages=10,
+    )
+    ids = [str(book.pk), str(book.pk)]
+    if source == "query":
+        request = make_htmx_request(rf, data={"selected_ids[]": ids})
+    elif source == "post":
+        request = make_htmx_request(rf, method="post", data={"selected_ids[]": ids})
+    elif source == "json":
+        request = rf.post("/", {"selected_ids": ids}, content_type="application/json")
+        request.htmx = True
+        SessionMiddleware(lambda req: None).process_request(request)
+    else:
+        request = make_htmx_request(rf)
+    view = HarnessView(request)
+    if source == "session":
+        view.save_selected_ids_to_session(request, ids)
+    view.get_queryset = lambda: Book.objects.filter(author=author).annotate(
+        workflow_state=Value("open"),
+    )
+
+    response = view.bulk_edit(request)
+
+    assert response.context_data["selected_ids"] == [str(book.pk)], (
+        "The modal must carry the normalized selection for each transport"
+    )
+    assert response.context_data["selected_count"] == 1, (
+        "Repeated IDs must count as one selected record"
+    )
