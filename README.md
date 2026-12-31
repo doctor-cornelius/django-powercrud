@@ -139,7 +139,7 @@ Here async queueing is explicit: you opt in by using `PowerCRUDAsyncMixin`, enab
 
 ## Getting Started
 
-- Install `django-powercrud` and `neapolitan`, add `powercrud`, `neapolitan`, and `django_htmx`, then follow the [Getting Started](https://doctor-cornelius.github.io/django-powercrud/guides/getting_started/) guide for base template requirements.
+- Install `django-powercrud`, add `powercrud`, `neapolitan`, and `django_htmx`, then follow the [Getting Started](https://doctor-cornelius.github.io/django-powercrud/guides/getting_started/) guide for base template requirements.
 - Continue with [Setup & Core CRUD basics](https://doctor-cornelius.github.io/django-powercrud/guides/setup_core_crud/) for the first full view configuration, then use [Filtering](https://doctor-cornelius.github.io/django-powercrud/guides/filtering/) for the dedicated filter guide.
 - Read [PowerCRUD Concepts](https://doctor-cornelius.github.io/django-powercrud/guides/concepts/) for the mental model behind surfaces, field intent, actions, presentation, selection, and bulk work, then [Choosing an API Style](https://doctor-cornelius.github.io/django-powercrud/guides/structured_api/) when repeated configuration starts to obscure that intent.
 - Add [Inline editing](https://doctor-cornelius.github.io/django-powercrud/guides/inline_editing/) and [Bulk editing (synchronous)](https://doctor-cornelius.github.io/django-powercrud/guides/bulk_edit_sync/), then move to [Async Manager](https://doctor-cornelius.github.io/django-powercrud/guides/async_manager/) and [Bulk editing (async)](https://doctor-cornelius.github.io/django-powercrud/guides/bulk_edit_async/) when you need background work.
