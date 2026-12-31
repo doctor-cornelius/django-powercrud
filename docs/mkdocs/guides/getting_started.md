@@ -16,9 +16,10 @@ After that, continue with [Setup & Core CRUD basics](./setup_core_crud.md) to sh
 ### Install Python packages
 
 ```bash
-pip install neapolitan
 pip install django-powercrud
 ```
+
+PowerCRUD installs Django and Neapolitan with its core dependencies. Crispy Forms is optional.
 
 ??? info "Optional saved favourites"
 
@@ -34,7 +35,7 @@ pip install django-powercrud
     - On Django 5.2 only, also add `template_partials`
     - Add to `MIDDLEWARE`: `django_htmx.middleware.HtmxMiddleware`
     - Load the PowerCRUD frontend bundle in your base template, or provide equivalent frontend assets yourself
-    - `pydantic` is installed automatically and needs no extra Django setup
+    - Django, Neapolitan, and `pydantic` are installed automatically. `pydantic` needs no extra Django setup
 
     If `django_htmx.middleware.HtmxMiddleware` is missing, HTMX requests will fail at runtime.
 

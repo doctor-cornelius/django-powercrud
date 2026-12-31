@@ -43,6 +43,16 @@ See the [full documentation](https://doctor-cornelius.github.io/django-powercrud
 - Two supported API styles: the direct Base Configuration API plus structured declarations for reusable field and action intent.
 - Tooling support: Dockerised dev environment, management commands, pytest + Playwright coverage.
 
+## Install
+
+```bash
+pip install django-powercrud
+```
+
+Django and Neapolitan are installed with PowerCRUD. Crispy Forms is optional.
+Add `powercrud`, `neapolitan`, and `django_htmx` to `INSTALLED_APPS` and
+follow the [Django setup instructions](https://doctor-cornelius.github.io/django-powercrud/guides/getting_started/#required-configuration).
+
 ## Quick Examples
 
 ### Core CRUD (synchronous)

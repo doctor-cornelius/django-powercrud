@@ -201,10 +201,12 @@ class MetadataMixin:
                     == "true"
                 )
                 field_info[field_name] = info
-            except Exception as e:
-                # Skip invalid fields
-                print(f"Error processing field {field_name}: {str(e)}")
-                continue
+            except Exception:
+                log.exception(
+                    "Could not build bulk field %s for %s",
+                    field_name,
+                    type(self).__name__,
+                )
 
         return field_info
 
