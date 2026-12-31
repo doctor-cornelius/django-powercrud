@@ -17,6 +17,8 @@ from powercrud.templatetags import powercrud as powercrud_tags
 from powercrud.logging import get_logger
 from .config_mixin import get_template_candidates, get_template_name, resolve_config
 
+from .row_decision import decide_row
+
 log = get_logger(__name__)
 
 
@@ -71,15 +73,16 @@ class InlineEditingMixin:
         if auth_state["status"] != "ok":
             return self._build_inline_guard_response(obj, auth_state)
 
+        if request.method != "POST" or should_render_display:
+            lock_state = self._evaluate_inline_conflict(obj)
+            if lock_state["status"] != "ok":
+                return self._build_inline_guard_response(obj, lock_state)
+
         if should_render_display:
             html = self._render_inline_row_display(obj)
             return HttpResponse(html)
 
         if request.method == "POST":
-            lock_state = self._evaluate_inline_state(obj, request)
-            if lock_state["status"] != "ok":
-                return self._build_inline_guard_response(obj, lock_state)
-
             form = self.build_inline_form(
                 instance=obj, data=request.POST, files=request.FILES
             )
@@ -88,7 +91,7 @@ class InlineEditingMixin:
             self._preserve_inline_raw_data(form, request.POST)
             self._restore_inline_preserved_dataset(form)
             if form.is_valid():
-                post_save_state = self._evaluate_inline_state(obj, request)
+                post_save_state = self._evaluate_inline_conflict(obj)
                 if post_save_state["status"] != "ok":
                     return self._build_inline_guard_response(obj, post_save_state)
 
@@ -714,12 +717,11 @@ class InlineEditingMixin:
         if obj is None:
             return False
 
-        if self.is_inline_row_locked(obj):
-            return False
-
-        update_state = self._get_update_permission_state(obj, request)
-        if not update_state["allowed"]:
-            return False
+        if not getattr(self, "_inline_policy_checked", False):
+            if not self._get_update_permission_state(obj, request)["allowed"]:
+                return False
+            if self.is_inline_row_locked(obj):
+                return False
 
         cfg = resolve_config(self)
         perm = cfg.inline_edit_requires_perm
@@ -739,35 +741,8 @@ class InlineEditingMixin:
         """
         Return whether row-level update affordances are allowed for this object.
         """
-        permission_checker = getattr(self, "has_power_update_permission", None)
-        if callable(permission_checker):
-            try:
-                permission_allowed = bool(permission_checker(request, obj))
-            except Exception:
-                permission_allowed = False
-            if not permission_allowed:
-                return {"allowed": False, "reason": None}
-
-        checker = getattr(self, "can_update_object", None)
-        allowed = True
-        if callable(checker):
-            try:
-                allowed = bool(checker(obj, request))
-            except Exception:
-                allowed = True
-
-        if allowed:
-            return {"allowed": True, "reason": None}
-
-        reason = None
-        reason_getter = getattr(self, "get_update_disabled_reason", None)
-        if callable(reason_getter):
-            try:
-                reason = reason_getter(obj, request)
-            except Exception:
-                reason = None
-
-        return {"allowed": False, "reason": reason}
+        decision = decide_row(self, request, obj, "update")
+        return {"allowed": decision.allowed, "reason": decision.reason}
 
     def is_inline_row_locked(self, obj) -> bool:
         """
@@ -908,14 +883,6 @@ class InlineEditingMixin:
                 "message": _("Inline editing unavailable for this row."),
             }
 
-        locker = getattr(self, "is_inline_row_locked", None)
-        if callable(locker) and locker(obj):
-            return {
-                "status": "locked",
-                "message": _("Inline editing blocked – record is locked."),
-                "lock": self._get_inline_lock_metadata(obj),
-            }
-
         update_state = self._get_update_permission_state(obj, request)
         if not update_state["allowed"]:
             return {
@@ -924,11 +891,25 @@ class InlineEditingMixin:
                 or _("Editing not permitted for this row."),
             }
 
-        checker = getattr(self, "can_inline_edit", None)
-        if callable(checker) and not checker(obj, request):
+        self._inline_policy_checked = True
+        try:
+            if not self.can_inline_edit(obj, request):
+                return {
+                    "status": "forbidden",
+                    "message": _("Inline editing not permitted for this row."),
+                }
+        finally:
+            self._inline_policy_checked = False
+        return {"status": "ok"}
+
+    def _evaluate_inline_conflict(self, obj):
+        """Check for an inline lock after policy and any form validation."""
+        locker = getattr(self, "is_inline_row_locked", None)
+        if callable(locker) and locker(obj):
             return {
-                "status": "forbidden",
-                "message": _("Inline editing not permitted for this row."),
+                "status": "locked",
+                "message": _("Inline editing blocked – record is locked."),
+                "lock": self._get_inline_lock_metadata(obj),
             }
 
         return {"status": "ok"}

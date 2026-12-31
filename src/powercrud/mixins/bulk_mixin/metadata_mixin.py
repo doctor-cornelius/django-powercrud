@@ -43,6 +43,7 @@ class MetadataMixin:
         """Build one policy-owned, initially disabled bulk value widget."""
         choices = list(info.get("bulk_choices") or [])
         choice_pairs = [(str(choice.pk), str(choice)) for choice in choices]
+        info["allowed_relation_values"] = {value for value, _ in choice_pairs}
         field_type = field.get_internal_type()
         is_m2m = info["is_m2m"]
 

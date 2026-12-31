@@ -316,44 +316,21 @@ class AsyncMixin:
 
     def confirm_delete(self, request, *args, **kwargs):
         """Override to check for conflicts before showing delete confirmation"""
-        pk = kwargs.get(getattr(self, "pk_url_kwarg", "pk")) or kwargs.get("id")
-        if pk is None:
-            obj = self.get_object()
-            self.object = obj
-            pk = obj.pk
-        if self.get_conflict_checking_enabled() and self._check_for_conflicts(
-            selected_ids=[pk]
-        ):
-            self.object = getattr(self, "object", None) or self.get_object()
-            context = self.get_context_data(
-                conflict_detected=True,
-                conflict_message=(
-                    f"Cannot delete - bulk operation in progress on "
-                    f"{self.model._meta.verbose_name_plural}. Please try again later."
-                ),
-            )
-            return self.render_to_response(context)
-
-        # No conflict, proceed normally
-        return super().confirm_delete(request, *args, **kwargs)
+        denial = self._prepare_single_delete(request, kwargs)
+        if denial is not None:
+            return denial
+        if self.get_conflict_checking_enabled() and self._check_for_conflicts([self.object.pk]):
+            return self._render_conflict_response(request, self.object.pk, "delete")
+        return self._render_single_delete_confirmation()
 
     def process_deletion(self, request, *args, **kwargs):
-        """Override to check for conflicts before actual deletion"""
-        pk = kwargs.get(getattr(self, "pk_url_kwarg", "pk")) or kwargs.get("id")
-        if (
-            self.get_conflict_checking_enabled()
-            and pk
-            and self._check_for_conflicts(selected_ids=[pk])
-        ):
-            # For HTMX, return conflict response
-            if hasattr(request, "htmx") and request.htmx:
-                return self._render_conflict_response(request, pk, "delete")
-            else:
-                # Redirect back to confirm_delete with conflict
-                return self.confirm_delete(request, *args, **kwargs)
-
-        # No conflict, proceed with deletion
-        return super().process_deletion(request, *args, **kwargs)
+        """Authorize deletion before checking conflicts or calling the model."""
+        denial = self._prepare_single_delete(request, kwargs)
+        if denial is not None:
+            return denial
+        if self.get_conflict_checking_enabled() and self._check_for_conflicts([self.object.pk]):
+            return self._render_conflict_response(request, self.object.pk, "delete")
+        return self._delete_single_object(request)
 
     def _handle_async_bulk_operation(
         self,
@@ -473,7 +450,7 @@ class AsyncMixin:
 
         Can be overridden to customize or extend success handling.
         """
-        self.clear_selection_from_session(request)
+        self.remove_processed_selection(request, selected_ids)
 
         # Return async success response with task_name for progress polling
         template = get_template_name(

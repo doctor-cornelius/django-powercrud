@@ -7,7 +7,7 @@ import pytest
 from django.contrib.sessions.middleware import SessionMiddleware
 from django.http import HttpResponse
 from django.test import RequestFactory
-from neapolitan.views import Role
+from neapolitan.views import CRUDView, Role
 
 from sample.models import Author, Book
 
@@ -56,7 +56,7 @@ def _build_non_async_view_class():
         def show_form(self, request, *args, **kwargs):
             return HttpResponse("show-form-ok")
 
-    class NonAsyncPowerCRUDView(PowerCRUDMixin, _ShowFormTerminal):
+    class NonAsyncPowerCRUDView(PowerCRUDMixin, _ShowFormTerminal, CRUDView):
         model = Book
         fields = ["id", "title", "author", "published_date"]
         form_fields = ["title", "author", "published_date"]

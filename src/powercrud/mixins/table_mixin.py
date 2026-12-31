@@ -143,7 +143,7 @@ class TableMixin:
 
     def can_delete_object(self, obj, request) -> bool:
         """
-        Return whether the built-in Delete action should be enabled for a row.
+        Return whether built-in single and bulk delete may delete this row.
 
         Downstream views can override this to disable the standard Delete action
         for specific objects before the modal opens.
@@ -152,7 +152,7 @@ class TableMixin:
 
     def can_update_object(self, obj, request) -> bool:
         """
-        Return whether the built-in Edit action should be enabled for a row.
+        Return whether built-in form, inline, and bulk updates may edit this row.
 
         Downstream views can override this to disable update affordances for
         specific objects before the edit modal or page is opened.

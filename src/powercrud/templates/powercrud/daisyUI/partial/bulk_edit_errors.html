@@ -2,3 +2,21 @@
 {% partialdef bulk_edit_error %}{% include "powercrud/packs/daisyui/partial/bulk_edit_errors.html#bulk_edit_error" %}{% endpartialdef bulk_edit_error %}
 {% partialdef bulk_edit_conflict %}{% include "powercrud/packs/daisyui/partial/bulk_edit_errors.html#bulk_edit_conflict" %}{% endpartialdef bulk_edit_conflict %}
 {% include "powercrud/packs/daisyui/partial/bulk_edit_errors.html" %}
+
+{% partialdef bulk_selection_review %}
+<div role="alert">{{ error }}</div>
+{% if review_ids %}
+<form method="post" hx-post="{{ request.path }}" hx-target="#{{ modal_target|default:'powercrudModalContent' }}">
+    {% csrf_token %}
+    {% for id in review_ids %}
+    <input type="hidden" name="selected_ids[]" value="{{ id }}">
+    {% endfor %}
+    <button type="submit">Review remaining selection</button>
+</form>
+{% endif %}
+{% if bulk_selection_status_template_paths %}
+    {% include bulk_selection_status_template_paths with selection_status_oob=True %}
+{% else %}
+    {% include "powercrud/packs/daisyui/partial/bulk_selection_status.html" with selection_status_oob=True %}
+{% endif %}
+{% endpartialdef bulk_selection_review %}

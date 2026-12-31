@@ -176,6 +176,14 @@ class SelectionMixin:
         response["HX-Trigger"] = json.dumps({"refreshTable": True})
         return response
 
+    def remove_processed_selection(self, request, selected_ids):
+        """Remove processed IDs while retaining selections outside this operation."""
+        processed = set(map(str, selected_ids))
+        saved = self.get_selected_ids_from_session(request)
+        self.save_selected_ids_to_session(
+            request, [value for value in saved if str(value) not in processed]
+        )
+
     def clear_selection_from_session(self, request: HttpRequest) -> None:
         """
         Clear all selections for the current model from the Django session.

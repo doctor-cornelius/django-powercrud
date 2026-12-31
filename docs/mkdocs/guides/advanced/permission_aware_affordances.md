@@ -244,3 +244,7 @@ On `/sample/bigbook/`:
 - row and selection state can still disable controls after permission passes
 
 The `/sample/powerfield-book/` view mirrors the same behavior through `PowerAction` and `PowerButton`.
+
+### Server-side row decisions
+
+PowerCRUD checks scope and row permission before applying `can_update_object()` on form, inline, and bulk updates or `can_delete_object()` on single and bulk deletes. An exception in either check refuses the operation. Bulk refuses the entire action if any selected row is blocked. Application-owned endpoints attached to `extra_actions` or `extra_buttons` must enforce their own access and workflow rules.

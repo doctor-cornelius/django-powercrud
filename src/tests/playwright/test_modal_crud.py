@@ -306,3 +306,23 @@ def test_portable_per_trigger_modal_presentation_is_applied_and_reset(page, book
     else:
         assert modal_box.evaluate("element => element.style.width") == "100dvw"
         assert modal_box.evaluate("element => element.style.height") == "100dvh"
+
+
+def test_workflow_message_swaps_into_edit_modal(page, books_url, sample_books):
+    """The form target displays the reason when a row becomes read-only."""
+    from django.urls import reverse
+    from neapolitan.views import Role
+
+    book = sample_books[0]
+    page.goto(books_url)
+    edit_url = reverse(
+        f"sample:bigbook-{Role.UPDATE.url_name_component}", kwargs={"pk": book.pk}
+    )
+    edit = page.locator(f'[hx-get="{edit_url}"]').first
+    expect(edit).to_be_visible()
+
+    Book.objects.filter(pk=book.pk).update(title=Book.GUARDED_SAMPLE_TITLE)
+    with page.expect_response(lambda response: response.url.endswith(edit_url)) as result:
+        edit.click()
+    assert result.value.status == 200, "The response should swap into the existing target"
+    expect(page.get_by_role("alert").filter(has_text="Guarded Sample Book demonstrates")).to_be_visible()

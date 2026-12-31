@@ -62,6 +62,10 @@ class HarnessView(
     def __init__(self, request):
         self.request = request
 
+    def get_queryset(self):
+        """Return the records available to the test view."""
+        return self.model.objects.all()
+
 
 class StaticBulkHarnessView(HarnessView):
     field_queryset_dependencies = {
@@ -946,3 +950,69 @@ def test_bulk_choices_override_can_bypass_static_field_queryset_filters(rf):
         "Alpha",
         "Beta",
     ], "Overridden get_bulk_choices_for_field should retain full control over bulk relation choices instead of reapplying declarative static filters."
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("operation", ["update", "delete"])
+@pytest.mark.parametrize("rule", ["permission", "workflow"])
+def test_bulk_row_decision_precedes_conflict(rf, fake_render, operation, rule):
+    """The row decision stops a batch before consulting conflict state."""
+    author = Author.objects.create(name="Selected author")
+    book = Book.objects.create(
+        title="Selected record", author=author, published_date=date(2024, 1, 1),
+        isbn="4433882211000", pages=10,
+    )
+    data = {"bulk_submit": "1", "selected_ids[]": [book.pk]}
+    if operation == "delete":
+        data["delete_selected"] = "1"
+    request = make_htmx_request(rf, method="post", data=data)
+    view = HarnessView(request)
+    view.get_conflict_checking_enabled = lambda: True
+
+    def unexpected_call(*args, **kwargs):
+        """Fail if the request passes the required early refusal."""
+        pytest.fail("The row decision must precede conflict checks and persistence")
+
+    view._check_for_conflicts = unexpected_call
+    view.persist_bulk_update = unexpected_call
+    view._perform_bulk_delete = unexpected_call
+    view._handle_async_bulk_operation = unexpected_call
+    if rule == "permission":
+        setattr(view, f"has_power_{operation}_permission", lambda _request, _obj: False)
+        setattr(view, f"can_{operation}_object", unexpected_call)
+    else:
+        setattr(view, f"can_{operation}_object", lambda _obj, _request: False)
+        setattr(view, f"get_{operation}_disabled_reason", lambda _obj, _request: "Record is closed.")
+
+    response = view.bulk_edit(request)
+    assert "1 selected records" in response.context_data["error"], "Report the blocked count"
+    assert ("Record is closed." in response.context_data["error"]) == (
+        rule == "workflow"
+    ), "Only a permitted row may expose its workflow reason"
+
+
+@pytest.mark.django_db
+def test_bulk_selection_review_preserves_other_saved_records(rf, fake_render):
+    """Reviewing an unavailable selection preserves the independent saved selection."""
+    author = Author.objects.create(name="Selection author")
+    available, other = [
+        Book.objects.create(
+            title=f"Record {number}", author=author, published_date=date(2024, 1, 1),
+            isbn=f"55443322110{number:02d}", pages=10,
+        )
+        for number in range(2)
+    ]
+    request = make_htmx_request(
+        rf, data={"selected_ids[]": [available.pk, "unavailable"]},
+    )
+    view = HarnessView(request)
+    view.save_selected_ids_to_session(request, [available.pk, other.pk, "unavailable"])
+
+    response = view.bulk_edit(request)
+
+    assert response.context_data["review_ids"] == [str(available.pk)], (
+        "Review must use the remaining submitted records"
+    )
+    assert view.get_selected_ids_from_session(request) == [
+        str(available.pk), str(other.pk)
+    ], "The saved selection must retain unrelated records"

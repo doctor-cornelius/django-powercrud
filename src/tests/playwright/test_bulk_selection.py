@@ -744,3 +744,43 @@ def test_filter_single_select_clear_button_clears_selection(
     page.wait_for_load_state("networkidle")
     expect(page.locator("#filter-form select[name='author']")).to_have_value("")
     expect(filtered_results).to_contain_text(other_book.title)
+
+
+def test_bulk_modal_reviews_remaining_selection(page, books_url, sample_books):
+    """A refreshed modal submits only the selection that remains available."""
+    remaining, removed = sample_books
+    replacement = Author.objects.create(name="Review Author")
+    page.goto(books_url)
+
+    with page.expect_response(lambda response: "toggle-all-selection/" in response.url) as selected:
+        page.locator("#select-all-checkbox").check()
+    assert selected.value.ok, "The server must save the initial selection"
+    page.wait_for_load_state("networkidle")
+
+    toolbar = page.locator("#bulk-actions-container").first
+    expect(toolbar.locator("#selected-items-counter")).to_have_text("2")
+    toolbar.get_by_role("link", name=re.compile("bulk edit", re.I)).click()
+    modal = page.locator("#powercrudBaseModal")
+    form = modal.locator("#bulk-edit-form")
+    expect(form).to_be_visible()
+    expect(form.locator('input[name="selected_ids[]"]')).to_have_count(2)
+    removed.delete()
+
+    form.locator("input.field-toggle[value='author']").check()
+    select_single_value(page, form, "author", replacement.name, str(replacement.pk))
+    with page.expect_response(lambda response: "bulk-edit/" in response.url and response.request.method == "POST") as submitted:
+        form.get_by_role("button", name=re.compile("apply changes", re.I)).click()
+    assert "no longer available" in submitted.value.text(), "The request must show the review notice"
+    expect(modal.get_by_role("alert")).to_contain_text("1 of the 2 selected records")
+    expect(form).to_have_count(0)
+    expect(toolbar.locator("#selected-items-counter")).to_have_text("1")
+
+    modal.get_by_role("button", name="Review remaining selection").click()
+    expect(form.locator('input[name="selected_ids[]"]')).to_have_value(str(remaining.pk))
+    form.locator("input.field-toggle[value='author']").check()
+    select_single_value(page, form, "author", replacement.name, str(replacement.pk))
+    form.get_by_role("button", name=re.compile("apply changes", re.I)).click()
+    expect(modal).not_to_be_visible()
+
+    remaining.refresh_from_db()
+    assert remaining.author_id == replacement.pk, "The reviewed selection should be processed"

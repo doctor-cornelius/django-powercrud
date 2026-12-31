@@ -29,6 +29,10 @@ class DummyManagerConfig(DummyAsyncManager):
 
 
 class DummyQueryset(list):
+    def distinct(self):
+        """Return the already distinct test records."""
+        return self
+
     def count(self):
         return len(self)
 
@@ -46,6 +50,8 @@ class DummyModelManager:
 
 
 class DummyModel:
+    _meta = SimpleNamespace(pk=SimpleNamespace(to_python=int))
+
     def __init__(self, items):
         self.objects = DummyModelManager(items)
 

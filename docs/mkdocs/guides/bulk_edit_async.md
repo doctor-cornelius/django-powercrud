@@ -239,3 +239,7 @@ _Details for each option live in the [configuration reference](../reference/conf
 - **Handle nested workflows** – If child objects do extra work during `save()` while a parent task runs async, call `skip_nested_async()` and `register_descendant_conflicts()` (see [Async Manager](./async_manager.md)) so descendant IDs share the same lock instead of spawning new jobs. The sample project’s `Book.save()` illustrates the pattern.
 - Need a refresher on the underlying helpers? Revisit [Async Manager](async_manager.md).
 - Ready to surface lifecycle data? Continue with [Async dashboard add-on](async_dashboard.md).
+
+### Request checks and worker input
+
+The web request checks the selection, row permissions, workflow rules, and relation values before queueing. Access is decided at submission. A record that leaves the request user's scope while the job waits can still be processed. If the worker cannot load every selected record when the job starts, it fails before calling persistence.
