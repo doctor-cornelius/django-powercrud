@@ -5,11 +5,11 @@ ARG PROJECT_DIR=django_powercrud
 ARG USER=devuser
 ARG USERHOME=/home/${USER}
 # renovate: datasource=npm depName=npm versioning=semver
-ARG NPM_VERSION=11.21.2
+ARG NPM_VERSION=11.21.3
 # renovate: datasource=pypi depName=wheel versioning=pep440
 ARG WHEEL_VERSION=0.48.0
 # renovate: datasource=github-releases depName=astral-sh/uv versioning=semver
-ARG UV_VERSION=0.13.8
+ARG UV_VERSION=0.14.0
 ARG PLAYWRIGHT_VERSION
 ARG PROMPT_CODE='\n\[\e[0m\]🐳 \[\e[0m\][\[\e[0;38;5;226m\]$(git branch 2>/dev/null | grep '"'"'^*'"'"' | colrm 1 2)\[\e[0m\]] \[\e[0;91m\]\u\[\e[0m\]: \[\e[0;96m\]\w\n\[\e[0m\]\$\[\e[0m\] '
 
@@ -22,7 +22,7 @@ ENV PYTHONUNBUFFERED=1 \
 # Install git, node.js, nano and clean up. Explicitly request libpcre2 so
 # inherited slim-image packages receive Debian's security update too.
 RUN apt-get update -y && \
-    apt-get install --no-install-recommends -y curl git git-lfs openssh-client bsdmainutils nano libpcre2-8-0 && \
+    apt-get install --no-install-recommends -y curl git git-lfs openssh-client bsdmainutils nano libpcre2-8-0 libatomic1 && \
     apt-get install -y ca-certificates gnupg && \
     mkdir -p /etc/apt/keyrings && \
     curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg && \
