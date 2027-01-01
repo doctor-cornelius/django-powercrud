@@ -1487,15 +1487,28 @@ def test_async_refusal_leaves_no_launch_state(
     elif refusal == "row_rule":
         view.can_update_object = lambda obj, request: False
 
+    def unexpected_launch(*args, **kwargs):
+        """Prevent any unexpected queue write while testing a refusal."""
+        pytest.fail("A refused request must not dispatch a job")
+
+    monkeypatch.setattr(AsyncManager, "launch_async_task", unexpected_launch)
+    callbacks = []
+    on_commit = transaction.on_commit
+
+    def record_on_commit(callback, *args, **kwargs):
+        """Observe registrations even when they are consumed at a real commit."""
+        callbacks.append(callback)
+        return on_commit(callback, *args, **kwargs)
+
+    monkeypatch.setattr(transaction, "on_commit", record_on_commit)
     models = (Execution, PendingAccess, Resource, OrmQ, Task)
     before = [model.objects.using(alias).count() for model in models]
     guard = transaction.atomic(using=alias) if inside_transaction else nullcontext()
-    with TestCase.captureOnCommitCallbacks(using=alias, execute=True) as callbacks:
-        with guard:
-            response = view.bulk_edit(request)
-            assert [model.objects.using(alias).count() for model in models] == before, (
-                "The rejected request must leave no durable launch state inside the transaction"
-            )
+    with guard:
+        response = view.bulk_edit(request)
+        assert [model.objects.using(alias).count() for model in models] == before, (
+            "The rejected request must leave no durable launch state inside the transaction"
+        )
     assert response.status_code == 200, "A validation refusal should render in the bulk modal"
     assert not callbacks, "Refused requests must not register deferred submission"
     assert [model.objects.using(alias).count() for model in models] == before, (
