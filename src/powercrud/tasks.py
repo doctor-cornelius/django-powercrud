@@ -33,7 +33,7 @@ def _load_task_records(model_class, selected_ids):
     expected = {model_class._meta.pk.to_python(value) for value in selected_ids}
     queryset = model_class.objects.filter(pk__in=expected).using(
         router.db_for_write(model_class),
-    ).distinct()
+    ).order_by("pk").distinct()
     if {obj.pk for obj in queryset} != expected:
         raise ValueError("The job could not load all selected records. No changes were made.")
     return queryset

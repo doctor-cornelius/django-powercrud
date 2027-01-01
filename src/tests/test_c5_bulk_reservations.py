@@ -634,6 +634,7 @@ def _exercise_routed_write(path, results, *, sync_view=False):
 
 def _exercise_sync_bulk_views(model, alias, results):
     """Exercise normal synchronous update and delete responses on the routed alias."""
+    from django.contrib.sessions.backends.signed_cookies import SessionStore
     from django.db import connections
     from django.test import RequestFactory
     from tests.test_bulk_view_mixin import DummyResponse, HarnessView
@@ -651,7 +652,7 @@ def _exercise_sync_bulk_views(model, alias, results):
         data = {"bulk_submit": "1", "selected_ids[]": [row.pk for row in rows]}
         data.update({"delete_selected": "1"} if delete else {"fields_to_update": ["name"], "name": "Changed"})
         request = RequestFactory().post("/", data)
-        request.session = {}
+        request.session = SessionStore()
         request.htmx = SimpleNamespace(target=None)
         request._dont_enforce_csrf_checks = True
         view = RoutedView(request)

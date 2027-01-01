@@ -49,6 +49,10 @@ class DummyQueryset(list):
         """Keep the test rows on the requested database alias."""
         return self
 
+    def order_by(self, field):
+        """Return test rows in the worker's primary-key order."""
+        return type(self)(sorted(self, key=lambda obj: getattr(obj, field)))
+
     def distinct(self):
         """Return the already distinct test records."""
         return self
