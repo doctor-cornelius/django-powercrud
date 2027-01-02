@@ -436,3 +436,7 @@ Application-owned template copies and asset snapshots are a separate choice from
 The optional `partial/bulk_edit_errors.html#bulk_selection_review` fragment renders the selection notice and review action. PowerCRUD tries the project override, then the selected pack, then a shared notice. Existing bulk error and conflict fragments still use their existing template contract.
 
 A custom review fragment displays `error` and uses `review_ids` for the remaining selection. When records remain, use a CSRF-protected POST to the bulk form URL with the IDs in the request body. Omit `bulk_submit` so the POST opens a fresh form. Use the selection status context to refresh the toolbar.
+
+### Queued bulk outcomes
+
+Use the [shared queued progress contract](customising.md#queued-bulk-progress) in your pack's bulk outcomes component. Keep the queued wrapper, the pack identifier, progress URL and task key, and include the shared progress handler. The polling endpoint returns JSON; the handler updates the panel and sends the CSRF-protected Stop request when the response permits it. Supply your pack's own close control and presentation classes. Verify a queued, finished, and refused or stopped operation through your pack's actual modal.

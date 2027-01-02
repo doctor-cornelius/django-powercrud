@@ -16,6 +16,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+async = ["django-q2>=1.11.1,<2"]
 tests-core = [
     "pytest>=8.4.2,<9",
     "coverage>=7.13.4,<8",
@@ -27,7 +28,7 @@ tests-core = [
     "crispy-bootstrap5>=2026.3,<2027",
     "crispy-tailwind>=1.0.3,<2",
     "django-vite>=3.1.0,<4",
-    "django-q2>=1.9.0,<2",
+    "django-q2>=1.11.1,<2",
     "psycopg-binary>=3.3.3,<4",
     "psycopg>=3.3.3,<4",
     "django-redis>=7,<8",
@@ -53,7 +54,7 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.sdist]
 include = [
     "src/powercrud/**",
-    "README.md"
+    "/README.md"
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -85,7 +86,7 @@ tests-core = [
     "crispy-bootstrap5>=2026.3,<2027",
     "crispy-tailwind>=1.0.3,<2",
     "django-vite>=3.1.0,<4",
-    "django-q2>=1.9.0,<2",
+    "django-q2>=1.11.1,<2",
     "psycopg-binary>=3.3.3,<4",
     "psycopg>=3.3.3,<4",
     "django-redis>=7,<8",

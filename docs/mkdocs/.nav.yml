@@ -4,4 +4,5 @@ nav:
   - Structured API: guides/structured_api
   - Template Packs: template_packs
   - Advanced Guides: guides/advanced
+  - Task Coordinator: task-coordinator
   - reference

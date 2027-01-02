@@ -881,9 +881,11 @@ def test_changing_favourite_populated_filter_applies_immediately(
     expect(page.locator("#filter-form input[name='title']")).to_have_value(target_book.title)
     expect(page.locator("#filtered_results")).to_contain_text(target_book.title)
     expect(page.locator("#filtered_results")).not_to_contain_text(replacement_book.title)
+    wait_for_htmx_idle(page)
     open_filters_panel(page)
 
     title_filter = page.locator("#filter-form input[name='title']")
+    expect(title_filter).to_be_visible()
     title_filter.click()
     page.keyboard.press("Control+A")
     with page.expect_request(
@@ -992,11 +994,13 @@ def test_filter_reset_marks_selected_favourite_dirty(
     open_favourites_dropdown(page)
     favourites_select = get_open_favourites_panel(page).locator("select[name='favourite_id']")
     favourite_id = select_saved_favourite(page, "Reset me")
-    page.wait_for_load_state("networkidle")
     expect(page.locator("#filter-form input[name='title']")).to_have_value(target_book.title)
+    wait_for_htmx_idle(page)
     open_filters_panel(page)
-    page.get_by_role("link", name="Reset filters").click()
-    page.wait_for_load_state("networkidle")
+    reset_filters = page.get_by_role("link", name="Reset filters")
+    expect(reset_filters).to_be_visible()
+    reset_filters.click()
+    wait_for_htmx_idle(page)
 
     open_filters_panel(page)
     open_favourites_dropdown(page)

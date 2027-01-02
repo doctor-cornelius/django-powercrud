@@ -9,12 +9,12 @@ from unittest.mock import patch
 
 import pytest
 from django.contrib.auth import get_user_model
-from django.core.checks import run_checks
 from django.test import RequestFactory
 from django.test.utils import override_settings
 from django.urls import NoReverseMatch, reverse
 from neapolitan.views import Role
 
+from powercrud.contrib.favourites.checks import check_favourites_url_configuration
 from powercrud.contrib.favourites.models import SavedFilterFavourite
 from powercrud.contrib.favourites.services import (
     build_query_string_from_state,
@@ -417,20 +417,16 @@ def test_book_view_silently_disables_favourites_when_shared_routes_are_unavailab
 
 
 @override_settings(ROOT_URLCONF="tests.urls_without_powercrud")
-@pytest.mark.django_db
 def test_favourites_system_check_warns_when_shared_routes_are_unavailable():
     """Installing favourites without mounting the shared PowerCRUD URLs should emit a warning."""
 
-    favourites_warnings = [
-        check
-        for check in run_checks()
-        if check.id == "powercrud.W001"
-    ]
+    favourites_warnings = check_favourites_url_configuration()
 
     assert len(favourites_warnings) == 1, (
         "Expected exactly one favourites configuration warning when the shared PowerCRUD routes are unavailable."
     )
     warning = favourites_warnings[0]
+    assert warning.id == "powercrud.W001", "The favourites warning must keep its public check ID."
     assert "shared URLs are not mounted" in warning.msg, (
         "The favourites configuration warning should explain that the shared URLs are missing."
     )
@@ -439,15 +435,10 @@ def test_favourites_system_check_warns_when_shared_routes_are_unavailable():
     )
 
 
-@pytest.mark.django_db
 def test_favourites_system_check_is_clean_when_shared_routes_are_available():
     """The favourites configuration warning should disappear when the shared routes are mounted."""
 
-    favourites_warnings = [
-        check
-        for check in run_checks()
-        if check.id == "powercrud.W001"
-    ]
+    favourites_warnings = check_favourites_url_configuration()
 
     assert favourites_warnings == [], (
         "Expected no favourites configuration warning when the shared PowerCRUD routes are mounted."

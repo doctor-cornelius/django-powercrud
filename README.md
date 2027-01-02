@@ -19,10 +19,10 @@ PowerCRUD extends [Neapolitan](https://github.com/carltongibson/neapolitan)’s 
   HTMX responses, modal forms, inline row editing, and filter sidebars are configured through class attributes rather than custom templates.
 
 - **Bulk operations that scale**  
-  Start synchronously with selection persistence and validation controls, then opt into async queueing with conflict locks, progress polling, and an optional dashboard when jobs run longer.
+  Start synchronously with selection persistence and validation controls, then opt into background jobs with database reservations, progress polling, and an optional dashboard when jobs run longer.
 
 - **One async toolkit everywhere**  
-  The async manager, conflict handling, and progress API are reusable from admin actions, management commands, or bespoke launch sites so background work behaves consistently.
+  The async manager is reusable from admin actions and management commands. PowerCRUD uses the standalone Task Coordinator to run and track background bulk jobs.
 
 - **Batteries included**  
   Sample app, Docker dev stack, management commands, Tailwind safelist tooling, and a maintained pytest/Playwright suite keep the project teachable and testable.
@@ -34,7 +34,7 @@ See the [full documentation](https://doctor-cornelius.github.io/django-powercrud
 - HTMX-enabled CRUD views with modal create/edit/delete flows.
 - Inline row editing with dependency-aware widgets, lock checks, and permission guards.
 - Bulk edit/delete with selection persistence and an optional async path.
-- Async infrastructure: conflict locks, progress cache, django-q2 workers, cleanup command, optional dashboard persistence.
+- Background jobs: django-q2 workers, database reservations, live progress and optional dashboard history.
 - Filtering, sorting, and pagination helpers backed by tuned templates.
 - First-party presentation packs: built-in DaisyUI and maintained Bootstrap 5 templates, assets, and widget presentation.
 - Independent template packs: a tested public contract for authors to create and publish another framework integration.
@@ -135,7 +135,7 @@ class ProjectAsyncCRUDView(PowerCRUDAsyncMixin, CRUDView):
     async_manager_class_path = "myapp.async_manager.AppAsyncManager"
 ```
 
-Here async queueing is explicit: you opt in by using `PowerCRUDAsyncMixin`, enabling `bulk_async`, and configuring django-q2 (`django_q` in `INSTALLED_APPS`, `Q_CLUSTER`, and any `POWERCRUD_SETTINGS` overrides you need).
+Install `django-powercrud[async]` and follow the [background setup guide](https://doctor-cornelius.github.io/django-powercrud/guides/bulk_edit_async/) for the coordinator database, Django apps, and q2 worker. Selections below the configured threshold run synchronously.
 
 ## Getting Started
 
@@ -152,7 +152,7 @@ Here async queueing is explicit: you opt in by using `PowerCRUDAsyncMixin`, enab
 - **Sample app** – complete walkthrough of every feature.  
 - **Docker dev environment** – Django, Postgres, Redis, Vite, django-q2.  
 - **Management commands** – template and pack scaffolding, Tailwind safelist extraction, async cleanup.
-- **Testing** – pytest matrix, blocking Playwright smoke tests, and a fuller local browser regression suite.
+- **Testing** – [suite selection, focused commands, coverage, and browser testing](https://doctor-cornelius.github.io/django-powercrud/reference/testing/).
 
 ## Supported Versions
 
@@ -170,7 +170,8 @@ PowerCRUD’s development environment is Docker-first. From the project root:
 
 ```bash
 ./runproj up          # build images, start services, enter the Django container
-./runtests           # run the full local suite, including Playwright and focused Bootstrap coverage
+./runproj exec "./runtests --pytest"  # run both server suites and focused Bootstrap server coverage
+./runproj exec "./runtests"           # run server suites, build assets, and run browser suites
 ```
 
 Dependencies are managed with [`uv`](https://github.com/astral-sh/uv); the Docker image installs them into the system interpreter so you never need to activate a virtual environment inside the container. See the [Dockerised Development Environment guide](https://doctor-cornelius.github.io/django-powercrud/reference/dockerised_dev/) for full details.

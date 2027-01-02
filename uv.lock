@@ -572,6 +572,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+async = [
+    { name = "django-q2" },
+]
 dev = [
     { name = "commitizen" },
     { name = "ipykernel" },
@@ -642,7 +645,8 @@ requires-dist = [
     { name = "django", specifier = ">=5.2,<7" },
     { name = "django-crispy-forms", marker = "extra == 'tests-core'", specifier = ">=2.5,<3" },
     { name = "django-htmx", specifier = ">=1.27.0,<2.0" },
-    { name = "django-q2", marker = "extra == 'tests-core'", specifier = ">=1.9.0,<2" },
+    { name = "django-q2", marker = "extra == 'async'", specifier = ">=1.11.1,<2" },
+    { name = "django-q2", marker = "extra == 'tests-core'", specifier = ">=1.11.1,<2" },
     { name = "django-redis", marker = "extra == 'tests-core'", specifier = ">=7,<8" },
     { name = "django-template-partials", specifier = ">=25.3" },
     { name = "django-vite", marker = "extra == 'tests-core'", specifier = ">=3.1.0,<4" },
@@ -662,7 +666,7 @@ requires-dist = [
     { name = "validators", marker = "extra == 'tests-core'", specifier = ">=0.35.0,<1" },
     { name = "zensical", marker = "extra == 'docs'", specifier = "==0.1.8" },
 ]
-provides-extras = ["tests-core", "tests-ui", "dev", "docs"]
+provides-extras = ["async", "tests-core", "tests-ui", "dev", "docs"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -676,7 +680,7 @@ tests-core = [
     { name = "crispy-bootstrap5", specifier = ">=2026.3,<2027" },
     { name = "crispy-tailwind", specifier = ">=1.0.3,<2" },
     { name = "django-crispy-forms", specifier = ">=2.5,<3" },
-    { name = "django-q2", specifier = ">=1.9.0,<2" },
+    { name = "django-q2", specifier = ">=1.11.1,<2" },
     { name = "django-redis", specifier = ">=7,<8" },
     { name = "django-vite", specifier = ">=3.1.0,<4" },
     { name = "faker", specifier = ">=40.11,<41" },

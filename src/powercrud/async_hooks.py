@@ -6,56 +6,16 @@ The hooks are designed to be simple stubs that delegate to AsyncManager methods
 which can be overridden by downstream projects.
 """
 
-import ast
-import json
-from typing import Optional
-
-from django_q.models import Task
-
 from powercrud.logging import get_logger
+from powercrud.async_context import get_current_task
+from powercrud.task_coordinator.q2 import Q2Adapter
+from functools import wraps
 
 log = get_logger(__name__)
+_q2_adapter = Q2Adapter()
 
 
-def _parse_task_kwargs(task: Task) -> dict:
-    raw_kwargs = getattr(task, "kwargs", None)
-    if not raw_kwargs:
-        return {}
-
-    if isinstance(raw_kwargs, dict):
-        return raw_kwargs
-
-    if isinstance(raw_kwargs, str):
-        for parser in (json.loads, ast.literal_eval):
-            try:
-                parsed_kwargs = parser(raw_kwargs)
-                if isinstance(parsed_kwargs, dict):
-                    return parsed_kwargs
-            except Exception:
-                continue
-
-    log.debug(
-        "task_completion_hook could not parse Task.kwargs for task %s; defaulting to base AsyncManager",
-        getattr(task, "name", "unknown"),
-    )
-    return {}
-
-
-def _extract_manager_class_path(task: Task) -> Optional[str]:
-    """Return stored manager class path from task kwargs (if any)."""
-    kwargs_dict = _parse_task_kwargs(task)
-    return kwargs_dict.get("manager_class")
-
-
-def _extract_manager_config(task: Task) -> Optional[dict]:
-    kwargs_dict = _parse_task_kwargs(task)
-    config = kwargs_dict.get("manager_config")
-    if isinstance(config, dict):
-        return config
-    return None
-
-
-def task_completion_hook(task: Task) -> None:
+def task_completion_hook(task: object) -> None:
     """
     Completion hook function for django-q2 tasks.
 
@@ -71,22 +31,7 @@ def task_completion_hook(task: Task) -> None:
         logic is in AsyncManager.handle_task_completion() which can be overridden.
     """
     try:
-        from powercrud.async_manager import AsyncManager
-
-        # Derive task_key from Task.name (preferred) or fallback to Task.id
-        # task_key = task.name if task.name else str(task.id)
-        task_name = str(task.name)
-
-        log.debug(
-            f"async_hooks.task_completion_hook triggered for task_name: {task_name}"
-        )
-        # Delegate to AsyncManager method (can be overridden by subclasses)
-        manager_class_path = _extract_manager_class_path(task)
-        manager_config = _extract_manager_config(task)
-        manager = AsyncManager.resolve_manager(
-            manager_class_path, config=manager_config
-        )
-        manager.handle_task_completion(task, task_name)
+        _q2_adapter.dispatch_completion(task)
 
     except Exception as e:
         # Never let hook failures break the worker
@@ -121,15 +66,26 @@ def progress_update_decorator(func):
         This is prep work for Task 4 (Progress Tracking).
     """
 
+    @wraps(func)
     def wrapper(*args, **kwargs):
-        task_name = kwargs.get("task_name")
+        context = get_current_task()
+        task_name = (
+            context.task_name if context is not None else
+            kwargs.get("task_key") or kwargs.get("task_name")
+        )
 
         def progress_callback(message: str) -> None:
             if task_name:
                 try:
-                    from powercrud.async_manager import AsyncManager
+                    if context is not None and context.manager is not None:
+                        manager = context.manager
+                    else:
+                        from powercrud.async_manager import AsyncManager
 
-                    manager = AsyncManager()
+                        manager = AsyncManager.resolve_manager(
+                            kwargs.get("manager_class"),
+                            config=kwargs.get("manager_config"),
+                        )
                     manager.update_progress(task_name, message)
                 except Exception as e:
                     log.warning(f"Failed to update progress for task {task_name}: {e}")

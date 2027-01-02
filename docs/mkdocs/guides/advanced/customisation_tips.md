@@ -161,7 +161,7 @@ This creates `myapp/templates/myapp/project_bulk_selection_controls.html`. It is
 
 Use `--component bulk-form` for the modal form shell and `--component bulk-fields` for only the repeated update controls. The shell must keep delegating through `bulk_fields_template_paths` if the focused fields override should remain active. Preserve submitted field names, selected IDs, CSRF, modal targets, update/delete hooks, and many-to-many action names. The legacy `#full_form` façade retains PowerCRUD's functional script, so neither copied component contains JavaScript.
 
-Use `--component bulk-outcomes` to restyle operation errors, generic errors, conflicts, and queued results together. Keep all four `bulk_outcome` modes and their polling, progress, modal, and feedback hooks. Legacy fragments retain PowerCRUD's functional progress behavior, so the copied component remains script-free.
+Use `--component bulk-outcomes` to restyle operation errors, generic errors, conflicts, and queued results together. Keep all four `bulk_outcome` modes and their polling, progress, modal, and feedback hooks. Keep the queued progress contract from [Template pack customising](../../template_packs/customising.md#queued-bulk-progress) so the shared handler can update the modal.
 
 ### Override the modal shell
 
@@ -263,7 +263,7 @@ Notes:
 - `persist_single_object(...)` is used by both the normal form save path and inline row save path.
 - `mode` is currently `"form"` or `"inline"`.
 - If you bypass `form.save()` in `persist_single_object(...)`, your override owns any required `form.save_m2m()` handling.
-- `persist_bulk_update(...)` is sync bulk-update only in this release. Bulk delete and async bulk persistence remain separate follow-up concerns.
+- `persist_bulk_update(...)` handles synchronous bulk updates. A coordinating view must keep its writes inside the guard.
 - The full hook contract now lives in the [Hooks reference](../../reference/hooks.md).
 
 ### Migrating older write overrides
@@ -273,7 +273,7 @@ If an existing downstream project is overriding internal methods only to take co
 - move standard form-save write logic from `form_valid()` into `persist_single_object(...)`
 - move inline write logic from inline-save internals into the same `persist_single_object(...)`
 - move sync bulk-update write logic from bulk internals into `persist_bulk_update(...)`
-- move async bulk-update write logic out of worker patches and into `BulkUpdatePersistenceBackend` plus `bulk_update_persistence_backend_path`
+- use built-in persistence for coordinated background bulk updates and a [synchronous view](persistence_hooks_async_bulk.md) for custom bulk persistence
 
 Keep the older override only when it also changes validation, response handling, or another non-persistence part of the flow.
 
@@ -291,7 +291,7 @@ Use the [Configuration options](../../reference/config_options.md) and [PowerAct
 
 ## 4. Integrate with other workflows
 
-- **Signals or admin** – Import the same async helpers ([Async Manager](../async_manager.md)) to queue work or enforce locks outside PowerCRUD.
+- **Signals or admin** – Use [Async Manager](../async_manager.md) to queue work from an admin action, or use the [coordinator writer guard](../../task-coordinator/running-jobs.md#3-protect-ordinary-writes) in a custom write.
 - **Notifications** – Override `async_task_lifecycle` in your manager to send emails/slack messages on `fail`/`complete`.
 - **Audit logging** – Hook into lifecycle events or override CRUD methods such as `persist_single_object(...)` / `persist_bulk_update(...)` to push entries to your logging system.
 

@@ -531,44 +531,24 @@ See [Styling & Tailwind](../guides/styling_tailwind.md) for more details.
 
 ---
 
-## `pcrud_cleanup_async` - Cleanup Async Artifacts
-
-Remove stale locks, progress keys, and dashboard rows left behind by completed or abandoned async tasks.
-
-### Usage
+## `pcrud_install_recovery_schedule` {#pcrud_install_recovery_schedule}
 
 ```bash
-# Human-readable summary
-python manage.py pcrud_cleanup_async
+python manage.py pcrud_install_recovery_schedule
+```
 
-# Structured output for scripts/monitoring
+Run this after applying q2 migrations. It installs or repairs the PowerCRUD recovery schedule and preserves the next run on an existing row. Enable the q2 scheduler and resolve duplicate schedule rows before running it. If Django reports `powercrud.W002`, check these conditions on the database that stores the q2 schedule.
+
+## `pcrud_cleanup_async` - Cleanup Async Artifacts
+
+```bash
+python manage.py pcrud_cleanup_async
 python manage.py pcrud_cleanup_async --json
 ```
 
-### Behaviour
+Check the results for cleaned, skipped, uncertain and failed work. Use [the recovery guide](../task-coordinator/when-things-go-wrong.md) to investigate a job that still holds records.
 
-- Skips execution when `POWERCRUD_SETTINGS["ASYNC_ENABLED"]` is `False`.
-- Inspects the cache of active tasks, checking `django_q.Task` for completion.
-- Removes conflict locks and progress entries when safe, then calls the configured async manager’s `cleanup_dashboard_data`.
-- Returns a summary dictionary (or JSON) detailing cleaned and skipped tasks.
-
-### Example summary
-
-```
-PowerCRUD Async Cleanup Summary
-Active tasks inspected: 3
-
-Cleaned 2 task(s):
-  - 9f2b... (completed successfully) [locks=5, progress=1, dashboard=1]
-  - 174c... (completed with failure) [locks=3, progress=1, dashboard=1]
-
-Skipped 1 active task(s):
-  - 2cd0...: task still running
-```
-
-Use the JSON mode to feed the data into logging or alerting pipelines.
-
----
+For a reviewed intervention, target one task key with `--force-task` and supply a nonblank `--reason`. The separate audited release requires `--release-despite-unknown-effects` and `--actor`. See [Authorize a release](../task-coordinator/when-things-go-wrong.md#last-resort-force-cleanup) before using the override.
 
 ## `pcrud_help` - Open Documentation
 

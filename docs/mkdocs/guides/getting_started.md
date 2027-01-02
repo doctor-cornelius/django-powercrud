@@ -1,6 +1,6 @@
 # Getting Started
 
-Use this page to add PowerCRUD to an existing Django project and render your first useful list screen. Follow the numbered sections in order. You do not need saved favourites, manual asset loading, Tailwind configuration, or async work to get that first screen running.
+Use this page to add PowerCRUD to an existing Django project and render your first useful list screen. Follow the numbered sections in order. You do not need saved favourites, manual asset loading, Tailwind configuration, or async work to get that first screen running. For background bulk jobs after setup, follow [Bulk Editing (Async)](bulk_edit_async.md).
 
 ???+ tip "Your first pass through this guide"
 

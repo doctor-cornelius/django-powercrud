@@ -1,9 +1,12 @@
 from typing import Any, Callable, Dict, List, Optional
 
-from django.db import models, transaction
+from django.db import models, router, transaction
+from django.conf import settings
 from django.core.exceptions import ValidationError, ObjectDoesNotExist
 
 from powercrud.logging import get_logger
+from powercrud.async_context import get_current_task
+from powercrud.async_write_protection import bulk_write_transaction, check_write_checkpoint
 from powercrud.bulk_persistence import (
     BulkUpdateExecutionContext,
     resolve_bulk_update_persistence_backend,
@@ -15,6 +18,17 @@ log = get_logger(__name__)
 
 class OperationMixin:
     """Mixin for core bulk operations including delete, update, and permission checks."""
+
+    def _database_bulk_manager(self, task):
+        """Select the coordinator for managed or synchronous protected mutations."""
+        if task and task.coordination_config and task.coordination_config.database_alias:
+            return task.manager
+        factory = getattr(self, "get_async_manager", None)
+        if factory and getattr(settings, "TASK_COORDINATOR_DATABASE_ALIAS", None):
+            manager = factory()
+            if manager.get_coordination_config().database_alias:
+                return manager
+        return None
 
     def _get_bulk_update_selected_ids(self, queryset: models.QuerySet) -> tuple[Any, ...]:
         """Extract selected primary keys from a queryset-like object.
@@ -113,6 +127,12 @@ class OperationMixin:
             if callable(backend_path_getter)
             else getattr(self, "bulk_update_persistence_backend_path", None)
         )
+        if self._database_bulk_manager(get_current_task()) is not None:
+            if backend_path:
+                return {"success": False, "success_records": 0, "errors": [
+                    ("general", ["Custom bulk persistence requires a cooperating database write guard."]),
+                ]}
+            return self._perform_bulk_update(queryset, bulk_fields, fields_to_update, field_data, progress_callback)
         backend_config = (
             backend_config_getter()
             if callable(backend_config_getter)
@@ -306,16 +326,35 @@ class OperationMixin:
         Returns:
             Dict with success status, deleted count, and errors.
         """
+        task = get_current_task()
+        protected = task is not None and task.lease is not None
+        alias = router.db_for_write(queryset.model)
+        queryset = queryset.using(alias)
+        manager = self._database_bulk_manager(task)
         total = queryset.count()
         current = 0
         deleted_count = 0
         errors = []
 
         try:
-            with transaction.atomic():
+            write_transaction = (
+                bulk_write_transaction(queryset.model, lambda: self._get_bulk_update_selected_ids(queryset), using=alias)
+                if protected else transaction.atomic(using=alias)
+            )
+            with write_transaction:
+                if manager is not None:
+                    from powercrud.task_coordinator.relationships import RelationshipGuard
+
+                    guard = RelationshipGuard(manager, protect=task.protect_resources if protected else None)
+                    check_write_checkpoint()
+                    deleted_count = guard.delete(queryset.model, self._get_bulk_update_selected_ids(queryset))
+                    if progress_callback and deleted_count:
+                        progress_callback(deleted_count, total)
+                    return {"success": True, "success_records": deleted_count, "errors": []}
                 for obj in queryset:
                     try:
-                        obj.delete()
+                        check_write_checkpoint()
+                        obj.delete(using=alias)
                         deleted_count += 1
                         current += 1
                         if progress_callback:
@@ -333,8 +372,12 @@ class OperationMixin:
                         raise
 
         except Exception as e:
+            if task and task.database_write is not None:
+                raise
             log.error(f"Error during bulk delete: {e}")
             errors.append((None, [str(e)]))
+            # The atomic block rolled back every deletion, so none are committed.
+            deleted_count = 0
 
         return {
             "success": len(errors) == 0,
@@ -363,6 +406,11 @@ class OperationMixin:
         Returns:
             Dict with success status, updated count, and errors.
         """
+        task = get_current_task()
+        protected = task is not None and task.lease is not None
+        alias = router.db_for_write(queryset.model)
+        queryset = queryset.using(alias)
+        manager = self._database_bulk_manager(task)
         total = queryset.count()
         current = 0
         errors = []
@@ -380,57 +428,121 @@ class OperationMixin:
                 "errors": [("general", list(getattr(e, "messages", [str(e)])))],
             }
 
-        # Bulk update - collect all changes first, then apply in transaction
-        updates_to_apply = []
-
-        # First pass: collect all changes without saving
-        for obj in queryset:
-            # log.debug(f"Preparing bulk edit for object {obj.pk}")
-            obj_changes = {"object": obj, "changes": {}}
-
-            for field_dict in field_data:
-                field = field_dict["field"]
-                value = field_dict["value"]
-                info = field_dict["info"]
-                m2m_action = field_dict.get("m2m_action")
-                m2m_values = field_dict.get("m2m_values", [])
-
-                # Process value based on field type
-                if info.get("type") == "BooleanField":
-                    if value == "true":
-                        value = True
-                    elif value == "false":
-                        value = False
-                    elif value in (None, "", "null"):
-                        value = None
-                elif (
-                    value == "null"
-                    and info.get("choices")
-                    and not info.get("is_relation")
-                ):
-                    if info.get("null"):
-                        value = None
-                    elif info.get("blank"):
-                        value = ""
-
-                # Store the change to apply later
-                obj_changes["changes"][field] = {
-                    "value": value,
-                    "info": info,
-                    "m2m_action": m2m_action,
-                    "m2m_values": m2m_values,
-                }
-
-            updates_to_apply.append(obj_changes)
-
-        # Second pass: apply all changes in a transaction
         error_occurred = False
         error_message = None
+        locked_source_ids = ()
+
+        def select_write_ids():
+            """Retain the exact source IDs passed to the initial guarded lock."""
+            nonlocal locked_source_ids
+            locked_source_ids = self._get_bulk_update_selected_ids(queryset)
+            return locked_source_ids
 
         try:
-            with transaction.atomic():
+            write_transaction = (
+                bulk_write_transaction(queryset.model, select_write_ids, using=alias)
+                if protected else transaction.atomic(using=alias)
+            )
+            with write_transaction:
+                reusable_source_ids = set(locked_source_ids) if task and task.database_write is not None else set()
+                guard = None
+                if manager is not None:
+                    from powercrud.task_coordinator.relationships import RelationshipGuard
+
+                    guard = RelationshipGuard(manager, protect=task.protect_resources if protected else None)
+                    guard.lock(queryset.model, self._get_bulk_update_selected_ids(queryset))
+                # Bulk update - collect all changes first, then apply in transaction
+                updates_to_apply = []
+
+                # First pass: collect all changes without saving
+                for obj in queryset:
+                    # log.debug(f"Preparing bulk edit for object {obj.pk}")
+                    obj_changes = {"object": obj, "changes": {}}
+
+                    for field_dict in field_data:
+                        field = field_dict["field"]
+                        value = field_dict["value"]
+                        info = field_dict["info"]
+                        m2m_action = field_dict.get("m2m_action")
+                        m2m_values = field_dict.get("m2m_values", [])
+
+                        # Process value based on field type
+                        if info.get("type") == "BooleanField":
+                            if value == "true":
+                                value = True
+                            elif value == "false":
+                                value = False
+                            elif value in (None, "", "null"):
+                                value = None
+                        elif (
+                            value == "null"
+                            and info.get("choices")
+                            and not info.get("is_relation")
+                        ):
+                            if info.get("null"):
+                                value = None
+                            elif info.get("blank"):
+                                value = ""
+
+                        # Store the change to apply later
+                        obj_changes["changes"][field] = {
+                            "value": value,
+                            "info": info,
+                            "m2m_action": m2m_action,
+                            "m2m_values": m2m_values,
+                        }
+
+                    updates_to_apply.append(obj_changes)
+
+                batch_protected = False
+                if guard is not None and protected and updates_to_apply:
+                    changes = updates_to_apply[0]["changes"]
+                    many_to_many = {field: change["m2m_values"] or () for field, change in changes.items()
+                                    if change["info"].get("is_m2m")}
+                    foreign_keys = {
+                        field: None if change["value"] in (None, "", "null") else change["value"]
+                        for field, change in changes.items()
+                        if change["info"].get("is_relation") and not change["info"].get("is_m2m")
+                    }
+                    if many_to_many and not foreign_keys:
+                        batch_protected = guard.protect_many_to_many_batch(
+                            queryset.model, [update["object"] for update in updates_to_apply], many_to_many,
+                            checkpoint=check_write_checkpoint,
+                        )
+                    elif foreign_keys:
+                        batch_protected = guard.protect_foreign_keys_batch(
+                            queryset.model, [update["object"] for update in updates_to_apply], foreign_keys,
+                            checkpoint=check_write_checkpoint,
+                            many_to_many=many_to_many,
+                        )
+                if guard is not None and not batch_protected:
+                    reused_scalar_rows = 0
+                    for update in updates_to_apply:
+                        obj = update["object"]
+                        foreign_keys = {}
+                        many_to_many = {}
+                        for field, change in update["changes"].items():
+                            if change["info"].get("is_m2m"):
+                                many_to_many[field] = change["m2m_values"] or ()
+                            elif change["info"].get("is_relation"):
+                                value = change["value"]
+                                foreign_keys[field] = None if value in (None, "", "null") else value
+                        if not foreign_keys and not many_to_many and obj.pk in reusable_source_ids:
+                            from powercrud.task_coordinator.database_execution import check_attempt
+
+                            guard.check_route(type(obj), instance=obj)
+                            reservation = task.lease.reservations
+                            if reused_scalar_rows % 500 == 0:
+                                check_attempt(reservation.alias, reservation.execution_id, task.lease.attempt)
+                            reused_scalar_rows += 1
+                        else:
+                            guard.protect_changes(obj, foreign_keys=foreign_keys, many_to_many=many_to_many)
+
                 for update in updates_to_apply:
+                    check_write_checkpoint()
                     obj = update["object"]
+                    if task and task.database_write is not None and router.db_for_write(type(obj), instance=obj) != alias:
+                        raise ValidationError("Bulk writes must use a single database.")
                     changes = update["changes"]
 
                     # log.debug(f"_perform_bulk_update on {obj}")
@@ -445,6 +557,8 @@ class OperationMixin:
                             m2m_action = change_info.get("m2m_action")
                             m2m_values = change_info.get("m2m_values", [])
                             m2m_manager = getattr(obj, field)
+                            if router.db_for_write(m2m_manager.through, instance=obj) != alias:
+                                raise ValidationError("Bulk writes must use a single database.")
 
                             if m2m_action == "add":
                                 m2m_manager.add(*m2m_values)
@@ -459,10 +573,13 @@ class OperationMixin:
                             else:
                                 try:
                                     # Get the related model
-                                    related_model = info["field"].related_model
+                                    related_model = obj._meta.get_field(
+                                        field
+                                    ).related_model
 
                                     # Fetch the actual instance
-                                    instance = related_model.objects.get(pk=int(value))
+                                    related = related_model.objects.using(alias)
+                                    instance = related.get(pk=int(value))
 
                                     # Set the field to the instance
                                     setattr(obj, field, instance)
@@ -479,13 +596,15 @@ class OperationMixin:
                         # log.debug("running full_clean()")
                         obj.full_clean()  # This will raise ValidationError if validation fails
                     # log.debug("running save()")
-                    obj.save()
+                    obj.save(using=alias)
                     updated_count += 1
                     current += 1
                     if progress_callback:
                         progress_callback(current, total)
 
         except Exception as e:
+            if task and task.database_write is not None:
+                raise
             # If any exception occurs, the transaction is rolled back
             error_occurred = True
             error_message = str(e)

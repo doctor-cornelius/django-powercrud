@@ -934,6 +934,13 @@ class FormMixin:
         return super().show_form(request, *args, **kwargs)
 
     def process_form(self, request, *args, **kwargs):
+        """Validate form submissions on the write route before locking."""
+        route = getattr(self, "_with_database_post_route", None)
+        if route is not None:
+            return route(lambda: self._process_form_post(request, *args, **kwargs))
+        return self._process_form_post(request, *args, **kwargs)
+
+    def _process_form_post(self, request, *args, **kwargs):
         """
         Reject denied create/update POSTs before form construction or persistence.
         """
@@ -990,6 +997,16 @@ class FormMixin:
                 self.object = form.instance
                 return self._render_conflict_response(self.request, pk, "update")
 
+        if getattr(self, "_database_post_alias", None) is not None and not getattr(self, "_database_post_guard_active", False):
+            return self._with_database_post_guard(
+                lambda: self._process_form_post(self.request, *self.args, **self.kwargs),
+                on_conflict=lambda: self._render_conflict_response(self.request, form.instance.pk, "update"),
+                creating=self.role == Role.CREATE,
+            )
+
+        protect = getattr(self, "_protect_database_form", None)
+        if protect is not None:
+            protect(form)
         self.object = self.persist_single_object(
             form=form,
             mode="form",

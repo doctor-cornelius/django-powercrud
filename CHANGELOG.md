@@ -15,6 +15,7 @@ Version numbers below correspond to published git tags. The more important relea
 
 
 Maintenance release with internal-only or tooling-only changes; no curated user-facing changelog entries.
+
 ## 0.9.17 (2026-11-03)
 
 - **Fix (templates)**: try all override candidates when rendering (fix for Issue #256)

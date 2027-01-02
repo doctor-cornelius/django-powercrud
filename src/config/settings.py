@@ -2,6 +2,7 @@ from pathlib import Path
 import os
 
 import django
+from psycopg import IsolationLevel
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 
@@ -62,6 +63,7 @@ INSTALLED_APPS = [
     "crispy_tailwind",
     # for async
     "django_q",
+    "powercrud.task_coordinator",
     "django_redis",
     # project apps
     "powercrud",
@@ -194,11 +196,26 @@ DATABASES = {
         "PASSWORD": os.environ.get("POSTGRES_PASSWORD"),
         "HOST": os.environ.get("DATABASE_HOST"),
         "PORT": "5433",
+        "OPTIONS": {"isolation_level": IsolationLevel.READ_COMMITTED},
     }
 }
 
 
 # django-q2 settings
+TASK_COORDINATOR_DATABASE_ALIAS = "default"
+TASK_COORDINATOR_TIMING = {"QUEUE_WAIT": 3600}  # 1 hour
+TASK_COORDINATOR_PROTECTED_RELATIONSHIPS = {
+    "powercrud": (
+        ("sample.Book", "author"),
+        ("sample.Profile", "author"),
+        ("sample.Profile", "favorite_genre"),
+        ("sample.Author_genres", "author"),
+        ("sample.Author_genres", "genre"),
+        ("sample.Book_genres", "book"),
+        ("sample.Book_genres", "genre"),
+    ),
+}
+
 Q_CLUSTER = {
     "name": "powercrud",
     "workers": 4,
@@ -219,12 +236,8 @@ POWERCRUD_SETTINGS = {
     "TAILWIND_SAFELIST_JSON_LOC": "sample/templates/sample/",
     # async settings
     "ASYNC_ENABLED": True,
-    "CONFLICT_TTL": 3600,  # 1 hour
     "PROGRESS_TTL": 7200,  # 2 hours
-    "CLEANUP_GRACE_PERIOD": 86400,  # 24 hours
-    "MAX_TASK_DURATION": 3600,  # For detecting stuck tasks
-    "CLEANUP_SCHEDULE_INTERVAL": 300,  # 5 minutes for scheduled cleanup
-    "CACHE_NAME": "default",  # Which cache from CACHES to use for async conflict/progress
+    "CACHE_NAME": "default",  # Cache alias for async progress and results
 }
 
 CACHES = {

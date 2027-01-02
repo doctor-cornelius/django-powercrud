@@ -95,7 +95,7 @@ Bulk configuration should stay explicit because bulk work has validation, permis
 
 ### Does that work need the background? — “Async Operation”
 
-An **Async Operation** covers long-running work: queueing, conflict checks, progress, lifecycle cleanup, and optional dashboard persistence.
+An **Async Operation** covers long-running work: queueing, database reservations, live progress, and optional dashboard history. See [Bulk Editing (Async)](bulk_edit_async.md) to configure the view.
 
 Async options include `bulk_async`, `bulk_async_conflict_checking`, `bulk_min_async_records`, `bulk_async_backend`, `bulk_async_notification`, `async_manager_class_path`, and `async_manager_config`.
 

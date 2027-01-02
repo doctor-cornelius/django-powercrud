@@ -1,7 +1,9 @@
 from typing import Any
 
 from django.core.exceptions import FieldDoesNotExist
-from django.http import Http404
+from django.http import Http404, HttpResponseRedirect
+
+from powercrud.query_params import build_navigation_query_string
 
 from .config_mixin import ConfigMixin
 
@@ -281,6 +283,7 @@ class CoreMixin(ConfigMixin):
                     list_options_url = self.safe_reverse(endpoint_name_getter())
 
         paginate_by = self.get_paginate_by()
+        corrected_url = None
         if paginate_by is None:
             # Unpaginated response
             self.object_list = queryset
@@ -304,6 +307,13 @@ class CoreMixin(ConfigMixin):
         else:
             # Paginated response
             page = self.paginate_queryset(queryset, paginate_by)
+            corrected_page = getattr(self, "_corrected_page_number", None)
+            if corrected_page is not None:
+                query = request.GET.copy()
+                query[self.page_kwarg] = str(corrected_page)
+                corrected_url = f"{request.path}?{build_navigation_query_string(query)}"
+                if not request.htmx:
+                    return HttpResponseRedirect(corrected_url)
             self.object_list = page.object_list
             record_count_context = self.get_record_count_context(
                 queryset=queryset,
@@ -325,4 +335,9 @@ class CoreMixin(ConfigMixin):
                 **record_count_context,
             )
 
-        return self.render_to_response(context)
+        response = self.render_to_response(context)
+        if corrected_url is not None:
+            # HTMX gives the push header priority over the replace header.
+            del response["HX-Push-Url"]
+            response["HX-Replace-Url"] = corrected_url
+        return response

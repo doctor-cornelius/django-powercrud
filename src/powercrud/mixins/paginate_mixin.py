@@ -1,3 +1,7 @@
+from django.core.paginator import InvalidPage
+from django.http import Http404
+from django.utils.translation import gettext as _
+
 from .config_mixin import resolve_config
 
 
@@ -64,27 +68,34 @@ class PaginateMixin:
         return options
 
     def paginate_queryset(self, queryset, page_size):
-        """
-        Override paginate_queryset to reset to page 1 when filters are applied.
-        """
-        # If filters were applied, modify the GET request temporarily to force page 1
-        original_GET = None
-        if hasattr(self, "_reset_pagination") and self._reset_pagination:
-            # Store original GET
-            original_GET = self.request.GET
-            # Create a copy we can modify
-            modified_GET = self.request.GET.copy()
-            # Set page to 1
-            modified_GET["page"] = "1"
-            # Replace with our modified version temporarily
-            self.request.GET = modified_GET
-            # Clean up flag
+        """Reset for filter changes and recover stale query-string pages."""
+        self._corrected_page_number = None
+        if getattr(self, "_reset_pagination", False):
+            original_query = self.request.GET
+            self.request.GET = original_query.copy()
+            self.request.GET["page"] = "1"
             delattr(self, "_reset_pagination")
+            try:
+                return super().paginate_queryset(queryset, page_size)
+            finally:
+                self.request.GET = original_query
 
-        # Call parent implementation
-        try:
+        if self.kwargs.get(self.page_kwarg):
             return super().paginate_queryset(queryset, page_size)
-        finally:
-            # Restore original GET if we modified it
-            if original_GET is not None:
-                self.request.GET = original_GET
+        try:
+            requested_page = int(self.request.GET.get(self.page_kwarg))
+        except (TypeError, ValueError):
+            return super().paginate_queryset(queryset, page_size)
+        if requested_page < 1:
+            return super().paginate_queryset(queryset, page_size)
+
+        paginator = self.get_paginator(queryset, page_size)
+        last_page = paginator.num_pages
+        page_number = min(requested_page, last_page) if last_page else requested_page
+        try:
+            page = paginator.page(page_number)
+        except InvalidPage as exc:
+            raise Http404(_("Invalid page (%s): %s") % (page_number, str(exc))) from exc
+        if page_number != requested_page:
+            self._corrected_page_number = page_number
+        return page

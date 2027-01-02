@@ -43,11 +43,20 @@ def test_extract_tailwind_requires_config_or_output(monkeypatch):
             call_command("pcrud_extract_tailwind_classes")
 
 
-def test_cleanup_async_warns_when_disabled(monkeypatch, capsys):
+def test_cleanup_async_runs_when_launches_are_disabled(monkeypatch, capsys):
+    calls = []
+
+    class DummyManager:
+        def cleanup_completed_tasks(self):
+            calls.append("cleanup")
+            return {"active_tasks": 0, "cleaned": {}, "skipped": {}}
+
+    monkeypatch.setattr(cleanup_cmd, "AsyncManager", lambda: DummyManager())
     with override_settings(POWERCRUD_SETTINGS={"ASYNC_ENABLED": False}):
         call_command("pcrud_cleanup_async")
     out = capsys.readouterr().out
-    assert "async features are disabled" in out
+    assert calls == ["cleanup"], "Cleanup must remain available when new launches are disabled"
+    assert "PowerCRUD Async Cleanup Summary" in out
 
 
 def test_cleanup_async_json_output(monkeypatch, capsys):
@@ -64,6 +73,51 @@ def test_cleanup_async_json_output(monkeypatch, capsys):
 
     out = capsys.readouterr().out.strip()
     assert json.loads(out) == fake_summary
+
+
+def test_cleanup_async_force_forwards_task_and_reason(monkeypatch, capsys):
+    calls = []
+
+    class DummyManager:
+        def force_cleanup_task(self, task_key, *, reason):
+            calls.append((task_key, reason))
+            return {"status": "cleaned", "reason": reason, "execution_unknown": True}
+
+    monkeypatch.setattr(cleanup_cmd, "AsyncManager", lambda: DummyManager())
+    call_command(
+        "pcrud_cleanup_async", "--force-task", "import-17", "--reason", "worker stopped"
+    )
+
+    assert calls == [("import-17", "worker stopped")], "The command should pass the requested task and reason to AsyncManager"
+    output = capsys.readouterr().out
+    assert "import-17" in output, "Human output should identify the force-cleaned task"
+    assert "may still be running" in output, "Human output should report unresolved execution risk"
+
+
+def test_cleanup_async_force_requires_reason():
+    with pytest.raises(CommandError, match="--reason is required"):
+        call_command("pcrud_cleanup_async", "--force-task", "import-17")
+
+
+def test_cleanup_async_force_rejects_blank_task_key():
+    with pytest.raises(CommandError, match="nonblank task key"):
+        call_command("pcrud_cleanup_async", "--force-task", " ", "--reason", "reviewed")
+
+
+def test_cleanup_async_force_reports_resumed_status_in_text_and_json(monkeypatch, capsys):
+    class DummyManager:
+        def force_cleanup_task(self, task_key, *, reason):
+            return {"status": "resumed", "reason": "first reason", "execution_unknown": True}
+
+    monkeypatch.setattr(cleanup_cmd, "AsyncManager", lambda: DummyManager())
+    with override_settings(POWERCRUD_SETTINGS={"ASYNC_ENABLED": False}):
+        call_command("pcrud_cleanup_async", "--force-task", "import-18", "--reason", "retry", "--json")
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["cleaned"]["import-18"]["status"] == "resumed", "JSON should expose resumed cleanup explicitly"
+
+    call_command("pcrud_cleanup_async", "--force-task", "import-18", "--reason", "retry")
+    output = capsys.readouterr().out
+    assert "[resumed]" in output, "Human output should expose resumed cleanup explicitly"
 
 
 def test_mktemplate_plain_app_defaults_to_core_project_copy(monkeypatch, tmp_path):
@@ -1025,6 +1079,35 @@ def test_cleanup_async_plain_output(monkeypatch, capsys):
     assert "PowerCRUD Async Cleanup Summary" in out
     assert "Cleaned 1 task(s)" in out
     assert "Skipped 1 active task(s)" in out
+    assert "No tasks were cleaned." not in out
+
+
+@pytest.mark.django_db
+def test_cleanup_async_reports_no_tasks_cleaned_and_preserves_details(monkeypatch, capsys):
+    """Show the outstanding outcomes even when nothing was cleaned."""
+    class DummyManager:
+        """Return a sweep with no successful cleanup."""
+
+        def cleanup_completed_tasks(self):
+            """Report the three reasons work can remain after this sweep."""
+            return {
+                "active_tasks": 3,
+                "cleaned": {},
+                "skipped": {"task-running": "still running"},
+                "uncertain": {"task-uncertain": "result evidence missing"},
+                "failed": {"task-failed": "cache unavailable"},
+            }
+
+    monkeypatch.setattr(cleanup_cmd, "AsyncManager", lambda: DummyManager())
+    with override_settings(POWERCRUD_SETTINGS={"ASYNC_ENABLED": True}):
+        call_command("pcrud_cleanup_async")
+
+    output = capsys.readouterr().out
+    assert "No tasks were cleaned." in output, "Report what the sweep actually did."
+    assert "task-running: still running" in output, "Keep the skipped task detail."
+    assert "task-uncertain: result evidence missing" in output, "Keep the uncertainty reason."
+    assert "task-failed: cache unavailable" in output, "Keep the cleanup error."
+    assert "No stale tasks were found." not in output, "Avoid claiming absence of stale tasks."
 
 
 def test_mktemplate_plain_app_core_copies_four_root_templates(

@@ -25,6 +25,13 @@ class Author(models.Model):
     an_integer_with_long_heading_text = models.IntegerField(default=0)
     genres = models.ManyToManyField("Genre", related_name="authors", blank=True)
 
+    def save(self, *args, **kwargs):
+        """Slow sample background saves enough to try cooperative stop."""
+        context = get_current_task()
+        if context and context.lease is not None:
+            time.sleep(0.1)
+        return super().save(*args, **kwargs)
+
     @property
     def has_bio(self):
         return bool(self.bio)
@@ -85,12 +92,16 @@ class Genre(models.Model):
         if self.numeric_string and not self.numeric_string.isnumeric():
             raise ValidationError("Numeric string must be numeric")
 
-    def delete(self, *args, **kwargs):
+    def before_protected_delete(self):
         """Refuse deletion for the protected demo row used by the sample app."""
         if self.name == self.PROTECTED_SAMPLE_NAME:
             raise ValidationError(
                 "Protected Sample Genre exists to demonstrate handled delete refusals."
             )
+
+    def delete(self, *args, **kwargs):
+        """Apply the same refusal to a direct sample deletion."""
+        self.before_protected_delete()
         return super().delete(*args, **kwargs)
 
     def __str__(self):
@@ -173,26 +184,32 @@ class Book(models.Model):
             if descendant_ids:
                 register_descendant_conflicts("sample.Genre", descendant_ids)
 
-            manager = AsyncManager()
-            total = len(descendant_ids) if descendant_ids else 5
-
-            for idx in range(1, total + 1):
-                time.sleep(0.2)
-                manager.update_progress(
-                    context.task_name,
-                    f"Saving book {self.pk}: processed child {idx}/{total}",
-                )
+            # Keep the artificial delay and child messages in the standalone
+            # demo. The coordinated bulk writer owns the job's row counter.
+            if context.database_write is None:
+                manager = context.manager if context.manager is not None else AsyncManager()
+                total = len(descendant_ids) if descendant_ids else 5
+                for idx in range(1, total + 1):
+                    time.sleep(0.2)
+                    manager.update_progress(
+                        context.task_name,
+                        f"Saving book {self.pk}: processed child {idx}/{total}",
+                    )
         else:
             # Preserve the original artificial delay for synchronous saves.
             time.sleep(0)
 
         return response
 
-    def delete(self, *args, **kwargs):
+    def before_protected_delete(self):
         """insert a delay for testing async processing"""
         log.debug(f"Delete book: {self.title}: about to start sleep")
         time.sleep(2)
         log.debug(f"Delete book: {self.title}: completed operation")
+
+    def delete(self, *args, **kwargs):
+        """Apply the sample delay to a direct deletion."""
+        self.before_protected_delete()
         return super().delete(*args, **kwargs)
 
     def __str__(self):
@@ -205,9 +222,11 @@ class AsyncTaskRecord(models.Model):
         IN_PROGRESS = "in_progress", "In progress"
         SUCCESS = "success", "Success"
         FAILED = "failed", "Failed"
+        STOPPED = "stopped", "Stopped"
         UNKNOWN = "unknown", "Unknown"
 
     task_name = models.CharField(max_length=64, unique=True)
+    display_title = models.TextField(blank=True)
     status = models.CharField(
         max_length=32, choices=STATUS.choices, default=STATUS.PENDING
     )
@@ -233,6 +252,16 @@ class AsyncTaskRecord(models.Model):
 
     def __str__(self):
         return f"{self.task_name} ({self.status})"
+
+    @property
+    def job_title(self):
+        """Return the title or a short reference for an older task."""
+        return self.display_title or f"Job #{self.pk}"
+
+    @property
+    def finished_at(self):
+        """Return the finish time for success or failure."""
+        return self.completed_at or self.failed_at
 
     def mark_completed(self, timestamp=None):
         self.status = self.STATUS.SUCCESS

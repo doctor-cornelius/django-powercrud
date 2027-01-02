@@ -40,7 +40,7 @@ The sample app includes four interconnected models that showcase different relat
     - `isbn_empty` GeneratedField for complex database expressions
     - `uneditable_field` for testing non-editable fields
     - Custom `clean()` and `save()` methods
-    - Delayed `delete()` method for async testing
+    - Guarded delete validation via `before_protected_delete()`
     - Properties with custom display names
     - Unique constraint on `title` + `author`
 
@@ -283,7 +283,7 @@ The sample `BookCRUDView` now also demonstrates both custom action enhancements 
 - declarative list-cell linking on `pages` (`current`), visible `isbn` (`new`), and the non-inline `Really Long Title` property column (`modal`)
 - an active sample app-level tooltip theme override through `--pc-tooltip-bg` / `--pc-tooltip-fg`
 - a guarded row (`Guarded Sample Book`) that disables the built-in Edit action and inline editing before the user can start an update
-- a bulk-validation demo row (`Bulk Validation Sample Book`) that re-renders the bulk edit modal for sync bulk updates and fails the async task for queued bulk updates when a sample bulk rule is violated
+- a bulk-validation demo row (`Bulk Validation Sample Book`) that re-renders the bulk edit modal on the synchronous Books screen when a sample bulk rule is violated
 
 These examples are intentionally simple so package users can inspect both the view config and the matching sample endpoints/templates.
 
@@ -439,13 +439,7 @@ The real sample view is more complete than this excerpt. It mirrors the base `Bo
 
 See [Choosing an API Style](../guides/structured_api/index.md), [PowerField](../guides/structured_api/powerfields.md), and [PowerField Reference](powerfields.md) for the constructor and validation contract.
 
-The sample `BookCRUDView` also includes illustrative persistence-hook wiring:
-
-- `persist_single_object(...)`
-- `persist_bulk_update(...)`
-- `bulk_update_persistence_backend_path = "sample.backends.BookBulkUpdateBackend"`
-
-The single-object hook stays intentionally thin. For bulk updates, the sync hook and the async backend both route through `BookBulkUpdateService`, so the same sample validation rule applies in either execution mode.
+Both background Books screens use built-in bulk persistence. The separate `SyncBookCRUDView` at `/sample/sync-book/` demonstrates `persist_bulk_update(...)` with `BookBulkUpdateBackend`. The service checks the demo validation rule before delegating to the view's guarded writer. `BookCRUDView` also demonstrates the single-object `persist_single_object(...)` hook.
 
 The sample app also now includes tutorial-oriented helper classes in `sample.services` and `sample.backends`:
 
@@ -453,7 +447,7 @@ The sample app also now includes tutorial-oriented helper classes in `sample.ser
 - `BookBulkUpdateService`
 - `BookBulkUpdateBackend`
 
-These are deliberately small examples used by the advanced persistence-hook guides. They are there to make the documentation more inspectable, and `BookBulkUpdateBackend` is now also wired into the sample `BookCRUDView` so the async bulk example is real rather than purely illustrative.
+These examples are covered in the [bulk persistence guide](../guides/advanced/persistence_hooks_async_bulk.md).
 
 ### Inline dependency demo
 
@@ -523,12 +517,7 @@ The `Book` sample includes a separate update-guard demo on the busier inline-edi
 - The built-in Edit action renders disabled with a tooltip reason.
 - Inline-editable cells stay visible but render as disabled affordances with the same reason, so the sample shows both update surfaces together on a screen that already exercises inline editing.
 
-The same `Book` screen now also includes a bulk-validation demo:
-
-- If a selected row is titled `Bulk Validation Sample Book`, `BookBulkUpdateService` rejects a sample bulk `bestseller=true` update.
-- If the selection stays below `bulk_min_async_records`, PowerCRUD re-renders the bulk edit modal with the handled error payload instead of treating the result as a server failure.
-- If the selection reaches the async threshold, the queued task fails instead and the sample async dashboard shows the failure state.
-- That makes `BookCRUDView` the sample app reference for shared sync/async bulk persistence wiring plus the current difference between sync modal errors and async task-level failures.
+Open `/sample/sync-book/` for the custom bulk-validation example. Select **Bulk Validation Sample Book** and try to set **Bestseller** to true. The view displays the rejection in the modal without writing or queuing a job. Both background Books views use the built-in writer.
 
 ### ProfileCRUDView alignment and queryset demo
 
@@ -695,7 +684,7 @@ The top-left sample login menu includes a viewer and manager:
 ### Feature Testing
 
 - **Bulk Operations**: Test edit/delete on multiple books with validation
-- **Async Processing**: Book deletion includes artificial delay for async testing  
+- **Background Processing**: the Books views can queue built-in bulk edits and deletes
 - **Complex Relationships**: M2M genres, ForeignKey authors, OneToOne profiles
 - **Field Types**: Generated fields, boolean displays, date formatting
 
@@ -803,3 +792,7 @@ The sample app is designed to be:
 - **Extensible**: Easy to add new models or features for testing
 
 When developing new powercrud features, add corresponding examples to the sample app to ensure comprehensive testing coverage.
+
+## Background job history
+
+As **sample-manager**, submit a bulk edit for at least two Books rows and open **Async**. Select the job title to see its progress or saved outcome. Existing rows without titles appear as “Job #…” using their row ID. To demonstrate the custom validation rule, open `/sample/sync-book/` and try to set **Bestseller** to true on `Bulk Validation Sample Book`.

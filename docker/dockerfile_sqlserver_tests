@@ -1,0 +1,17 @@
+FROM python:3.14-slim-bookworm@sha256:4d84f2ac464feeb211ba2fdc3e8766446938404b01ab71b16171404119d20b85
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl libgssapi-krb5-2 \
+    && curl -fsSL https://packages.microsoft.com/config/debian/12/packages-microsoft-prod.deb -o /tmp/microsoft.deb \
+    && dpkg -i /tmp/microsoft.deb \
+    && apt-get update \
+    && ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql18=18.7.2.1-1 \
+    && rm -rf /var/lib/apt/lists/* /tmp/microsoft.deb
+
+COPY pyproject.toml uv.lock /deps/
+WORKDIR /deps
+COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /usr/local/bin/uv
+ENV UV_PROJECT_ENVIRONMENT=/usr/local
+# This runner uses the pinned pyodbc path rather than the alternative bundled driver.
+RUN uv sync --frozen --extra tests-core --extra tests-ui --no-install-project \
+    && uv pip install --system --no-deps mssql-django==2.0.0 pyodbc==5.3.0

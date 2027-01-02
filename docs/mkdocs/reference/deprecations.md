@@ -106,3 +106,20 @@ PowerField(
 ```
 
 Do not mix the list form and mapping form in one `list_cell_tooltip_fields` declaration. Mixed shapes are invalid configuration.
+
+## Async settings and manager methods
+
+| Legacy or retired name | Use instead |
+| --- | --- |
+| `CONFLICT_TTL` | Set `TASK_COORDINATOR_TIMING["QUEUE_WAIT"]` for the queue wait. |
+| `CLEANUP_GRACE_PERIOD`, `MAX_TASK_DURATION` | Use the coordinator's separate queue, running and unresolved timing settings. |
+| `CLEANUP_SCHEDULE_INTERVAL` | Set `TASK_COORDINATOR_TIMING["RECOVERY_INTERVAL"]` and configure the recovery schedule. |
+| `add_conflict_ids`, `remove_conflict_ids` | Pass `conflict_ids` when launching and allow completion or recovery to release resources. |
+| `add_active_task`, `remove_active_task`, `get_active_tasks`, `is_active_task` | Launch through the manager, retain the task key and read `get_task_observation()`. |
+| `clear_expired_progress_keys`, `validate_cache_backend` | Let progress entries expire and use `validate_async_cache()` to check the display cache. |
+| `get_task_status_cache_only`, `is_task_complete_cache_only` | Use `get_task_observation()`; status depends on the database job record. |
+| `cleanup_active_tasks` | Use `cleanup_completed_tasks()` for the recovery summary. |
+| `AsyncManager.resolve_manager` | In worker code, use `get_current_task().manager`. |
+| Final positional UUID in `launch_async_task` | Pass `task_key=` explicitly. |
+
+See [Task Coordinator Settings](../task-coordinator/settings.md) for option details and [Bulk Editing (Async)](../guides/bulk_edit_async.md) for setup.

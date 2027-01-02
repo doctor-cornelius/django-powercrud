@@ -176,7 +176,7 @@ Inline editing piggybacks on the same hooks the bulk/async flows use:
 - `has_power_update_permission(request, obj)` – broad update permission for PowerCRUD-owned update operations.
 - `inline_edit_requires_perm` – e.g. `"sample.change_book"`.
 - `inline_edit_allowed(obj, request)` – custom per-row checks.
-- `is_inline_row_locked(self, obj)` / `get_inline_lock_details(self, obj)` – pair with `AsyncManager` to keep rows read-only while background jobs run.
+- `is_inline_row_locked(self, obj)` / `get_inline_lock_details(self, obj)` – expose the row reservation and a user-facing reason. A coordinated save also checks protection again before writing.
 
 PowerCRUD checks the broad update permission before inline-specific checks. Use `inline_edit_allowed` for inline-only restrictions after the user is otherwise allowed to update the row.
 
@@ -184,7 +184,7 @@ See the [Hooks reference](../reference/hooks.md#inline-editing-hooks) for the ca
 
 When a guard fails:
 
-- The row swaps back to read-only and emits `inline-row-locked` or `inline-row-forbidden`.
+- The response renders the read-only row. A reserved row returns HTTP 423 with `inline-row-locked`; a denied edit returns HTTP 403 with `inline-row-forbidden`. The built-in client closes the editor and refreshes the row when the response includes refresh data.
 - Action buttons and extra per-row actions marked `lock_sensitive` are disabled automatically.
 - The list payload exposes `_blocked_reason` / `_blocked_label` so you can show tooltips or badges even before a user clicks.
 

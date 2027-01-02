@@ -1,5 +1,8 @@
+import json
+
 from django.contrib.auth import get_user_model, login, logout
-from django.db.models import BooleanField, Case, Value, When
+from django.db.models import BooleanField, Case, CharField, Value, When
+from django.db.models.functions import Cast, Coalesce, Concat, NullIf
 from django.http import HttpResponseBadRequest, HttpResponseForbidden
 from django.shortcuts import render, get_object_or_404, redirect
 from django.urls import reverse
@@ -12,7 +15,7 @@ from powercrud.actions import PowerAction, PowerButton
 from powercrud.powerfields import PowerField, PowerOverride
 
 from . import filters, forms, models
-from .services import BookBulkUpdateService
+from .backends import BookBulkUpdateBackend
 
 
 OPEN_BOOK_ICON_SVG = (
@@ -256,7 +259,6 @@ class BookCRUDView(SampleCRUDMixin):
     bulk_delete = True
     bulk_async = True
     bulk_min_async_records = 2
-    bulk_update_persistence_backend_path = "sample.backends.BookBulkUpdateBackend"
 
     form_display_fields = ["uneditable_field"]
     form_disabled_fields = ["isbn"]
@@ -494,33 +496,14 @@ class BookCRUDView(SampleCRUDMixin):
             return "Guarded Sample Book demonstrates built-in Edit and inline update guards."
         return None
 
+    database_cooperating_form_persistence = True
+
     def persist_single_object(self, *, form, mode, instance=None):
         """Sample override showing where downstream form/inline writes can hook in."""
         return super().persist_single_object(
             form=form,
             mode=mode,
             instance=instance,
-        )
-
-    def persist_bulk_update(
-        self,
-        *,
-        queryset,
-        fields_to_update,
-        field_data,
-        progress_callback=None,
-    ):
-        """Route sync bulk writes through the sample bulk service."""
-        return BookBulkUpdateService().apply(
-            queryset=queryset,
-            bulk_fields=list(self.bulk_fields),
-            fields_to_update=fields_to_update,
-            field_data=field_data,
-            context=self._build_bulk_update_execution_context(
-                queryset=queryset,
-                mode="sync",
-            ),
-            progress_callback=progress_callback,
         )
 
     # def get_bulk_choices_for_field(self, field_name, field):
@@ -532,6 +515,32 @@ class BookCRUDView(SampleCRUDMixin):
     #             id=19
     #         )
 #     return super().get_bulk_choices_for_field(field_name, field)
+
+
+class SyncBookCRUDView(BookCRUDView):
+    """Demonstrate custom bulk validation on a synchronous Books screen."""
+
+    url_base = "sync-book"
+    bulk_async = False
+    database_cooperating_bulk_persistence = True
+
+    def persist_bulk_update(
+        self,
+        *,
+        queryset,
+        fields_to_update,
+        field_data,
+        progress_callback=None,
+    ):
+        """Run the sample backend and use this view's guarded writer."""
+        return BookBulkUpdateBackend(write=self._perform_bulk_update).persist_bulk_update(
+            queryset=queryset,
+            bulk_fields=list(self.bulk_fields),
+            fields_to_update=fields_to_update,
+            field_data=field_data,
+            context=self._build_bulk_update_execution_context(queryset=queryset, mode="sync"),
+            progress_callback=progress_callback,
+        )
 
 
 class ManualStaticBookCRUDView(BookCRUDView):
@@ -797,7 +806,6 @@ class PowerFieldBookCRUDView(SampleCRUDMixin):
     bulk_delete = True
     bulk_async = True
     bulk_min_async_records = 2
-    bulk_update_persistence_backend_path = "sample.backends.BookBulkUpdateBackend"
     filterset_fields = [
         "author",
         "title",
@@ -980,27 +988,6 @@ class PowerFieldBookCRUDView(SampleCRUDMixin):
             return "Guarded Sample Book demonstrates built-in Edit and inline update guards."
         return None
 
-    def persist_bulk_update(
-        self,
-        *,
-        queryset,
-        fields_to_update,
-        field_data,
-        progress_callback=None,
-    ):
-        """Route sync bulk writes through the sample bulk service."""
-        return BookBulkUpdateService().apply(
-            queryset=queryset,
-            bulk_fields=list(self.bulk_fields),
-            fields_to_update=fields_to_update,
-            field_data=field_data,
-            context=self._build_bulk_update_execution_context(
-                queryset=queryset,
-                mode="sync",
-            ),
-            progress_callback=progress_callback,
-        )
-
 
 class GenreCRUDView(SampleCRUDMixin):
     model = models.Genre
@@ -1125,6 +1112,9 @@ class AuthorCRUDView(SampleCRUDMixin):
             "properties, filters, inline editing, and bulk genre updates. Use the "
             "horizontal scrollbar to move across the data columns."
             "\n\n"
+            "To try Request stop, select 10 or more authors and use Bulk Edit to add "
+            "a genre. Select Request stop in the progress dialog while the edit is running."
+            "\n\n"
             "The selection checkbox and the adjacent three-dot row-action button remain "
             "pinned at the left while the data scrolls. When logged in as sample-manager, "
             "open the three-dot button to find View, Edit, Home, View Again, and Delete "
@@ -1190,6 +1180,8 @@ class AuthorCRUDView(SampleCRUDMixin):
     bulk_fields = [
         "genres",
     ]
+    bulk_async = True
+    bulk_min_async_records = 2
 
     extra_actions = [
         {
@@ -1212,6 +1204,14 @@ class AuthorCRUDView(SampleCRUDMixin):
 
 class AsyncTaskRecordCRUDView(SampleCRUDMixin):
     model = models.AsyncTaskRecord
+    queryset = models.AsyncTaskRecord.objects.annotate(
+        job_label=Coalesce(
+            NullIf("display_title", Value("")),
+            Concat(Value("Job #"), Cast("pk", CharField())),
+            output_field=CharField(),
+        ),
+        job_finished=Coalesce("completed_at", "failed_at"),
+    )
     namespace = "sample"
     base_template_path = "sample/base.html"
     use_htmx = True
@@ -1227,38 +1227,33 @@ class AsyncTaskRecordCRUDView(SampleCRUDMixin):
             "Bulk Edit. Then return here or refresh this page to see the task record and "
             "its current status."
             "\n\n"
-            "The time columns intentionally use different formats: Updated at shows only "
-            "the time, Completed at shows both date and time, and Created at and Failed at "
-            "use the default date-only format."
-            "\n\n"
-            "The default filters include an inclusive Completed from/to range so the "
-            "sample also demonstrates the selected template pack's native "
-            "datetime-local controls at minute precision without relying on exact "
-            "timestamp matches."
-            "\n\n"
-            "This list does not use PowerCRUD's normal View page. Open the three-dot menu "
-            "at the right of a task and choose View Progress to inspect its status in a "
-            "modal window."
+            "Select a job title to see the outcome and any validation messages. "
+            "The Actions menu also offers View Progress."
         ),
         "color": "info",
     }
     bulk_delete = True
-    column_value_formats = {
-        "updated_at": "time",
-        "completed_at": "datetime",
+    field_labels = {
+        "id": "Job number",
+        "job_label": "Job",
+        "user_label": "Requested by",
+        "created_at": "Submitted",
+        "job_finished": "Finished",
+    }
+    column_value_formats = {"created_at": "datetime", "job_finished": "datetime"}
+    link_fields = {
+        "job_label": {"view_name": "sample:async-dashboard-detail", "open_in": "modal"},
     }
 
-    fields = [
-        "id",
-        "task_name",
-        "user_label",
+    list_options_enabled = True
+    default_list_fields = [
+        "job_label",
         "status",
-        "cleaned_up",
+        "user_label",
         "created_at",
-        "updated_at",
-        "completed_at",
-        "failed_at",
+        "job_finished",
     ]
+    fields = [*default_list_fields, "id", "cleaned_up"]
     filterset_class = filters.AsyncTaskRecordFilterSet
     default_filterset_fields = [
         "task_name",
@@ -1291,9 +1286,41 @@ def async_task_detail(request, pk):
     if request.htmx:
         template += "#pcrud_content"
     progress_url = reverse("powercrud:async_progress")
+    try:
+        outcome = json.loads(record.result_payload)
+    except ValueError:
+        outcome = {}
+    if not isinstance(outcome, dict):
+        outcome = {}
+    errors = []
+    outcome_errors = outcome.get("errors")
+    for error in outcome_errors if isinstance(outcome_errors, list) else []:
+        if isinstance(error, (list, tuple)) and len(error) == 2:
+            field, messages = error
+            if isinstance(messages, (list, tuple)):
+                for message in messages:
+                    if not isinstance(message, str):
+                        continue
+                    if field == "bestseller" and message == (
+                        "Bulk Validation Sample Book refuses bulk bestseller "
+                        "promotion to demonstrate handled validation errors."
+                    ):
+                        errors.append(
+                            "Bulk Validation Sample Book cannot be marked as a bestseller in a bulk edit."
+                        )
+                    else:
+                        errors.append(f"{str(field).capitalize()}: {message}" if field else message)
+        elif isinstance(error, str):
+            errors.append(error)
     context = {
         "record": record,
         "progress_url": progress_url,
+        "active": record.status in {record.STATUS.PENDING, record.STATUS.IN_PROGRESS},
+        "outcome": outcome,
+        "errors": errors,
+        "no_changes": (
+            record.status == record.STATUS.FAILED and outcome.get("processed_count") == 0
+        ),
     }
     return render(request, template, context)
 

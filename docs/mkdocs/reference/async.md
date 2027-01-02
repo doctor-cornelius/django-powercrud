@@ -1,221 +1,101 @@
 # Async Architecture & Reference
 
-This page collects the deeper details behind PowerCRUD’s async infrastructure so you can understand how it works under the hood, reuse it outside PowerCRUD views, or extend it for future backends.
+PowerCRUD submits background bulk jobs to django-q2 through the Task Coordinator. Start with [Bulk Editing (Async)](../guides/bulk_edit_async.md). The coordinator's [Running jobs](../task-coordinator/running-jobs.md), [Settings](../task-coordinator/settings.md), and [recovery guide](../task-coordinator/when-things-go-wrong.md) cover the shared behavior.
 
----
+## From form submit to result
 
-!!! info "Sync by default, async opt-in"
+PowerCRUD checks the selected records and requested operation before it submits a job. If the view is inside a transaction, the job waits for that transaction to commit before it is submitted to the queue. The worker uses the write database for the update or delete and reports progress. The optional [dashboard](../guides/async_dashboard.md) stores history.
 
-    PowerCRUD does **not** enable async automatically. Async behaviour is only active when:
+The progress cache provides live messages. Optional q2 result lookup can supplement those messages. The job record and protection for the selected records are kept in the database.
 
-    - You have installed and configured `django-q2` (`django_q` in `INSTALLED_APPS`, `Q_CLUSTER`, shared cache).
-    - Async is enabled in `POWERCRUD_SETTINGS["ASYNC_ENABLED"]` (or you deliberately call the async helpers).
-    - Your views or launch sites opt in via `AsyncMixin`, `PowerCRUDAsyncMixin`, or direct use of `AsyncManager`.
+## Access to task progress
 
-## Overview
+Include `powercrud.urls` and reverse `powercrud:async_progress`. The default route uses the base `AsyncManager`. A job's authenticated launch user can read its progress. Staff and superusers need an explicit grant to see someone else's job, and jobs without a launch user need a host access rule.
 
-PowerCRUD’s async support consists of five cooperating pieces:
+A custom `grant_async_task_access(request, identity, action)` must grant `view_progress` and `request_stop` separately. Return `True` for the exact action and task the user may access. If your manager overrides the rule, mount that manager's progress view at the route used by your bulk view. Check tenant and object access in the hook. A task key does not authorize the requester.
 
-| Layer | Responsibility | You customise by… |
-|-------|----------------|-------------------|
-| `AsyncMixin` | Decides when to queue work, runs conflict checks, and forwards metadata (manager path/config) to the worker. | Enabling `bulk_async`, setting thresholds, overriding helper methods. |
-| `AsyncManager` | Reserves & releases locks, stores progress, raises lifecycle events, exposes the HTMX polling view, performs cleanup. | Supplying a different manager class/config or overriding lifecycle hooks. |
-| Worker functions (`powercrud.tasks`) | Execute the bulk update/delete in the background, calling `update_progress` and returning a result payload. Bulk update workers can resolve a configured persistence backend before applying writes. | Writing your own worker functions or adding custom behavior. |
-| `BulkUpdatePersistenceBackend` | Owns the actual async bulk update write contract without depending on a live CRUD view instance. | Supplying `bulk_update_persistence_backend_path` and a backend class that subclasses `BulkUpdatePersistenceBackend`. |
-| Dashboard / lifecycle consumers | Persist task status, show progress, notify users. | Using `ModelTrackingAsyncManager`, building your own manager, or wiring lifecycle events elsewhere. |
+The default response uses a bounded summary rather than raw worker data. Use `get_async_progress_details(request, identity, observation)` to expose additional approved fields under `outcome.extra`. See [Hooks](./hooks.md#async-hooks-and-extension-points).
 
-The guides (Async Manager → Bulk editing (async) → Async dashboard add-on) explain how to configure these layers in your project. This reference dives into the architecture, cache layout, lifecycle flow, and troubleshooting patterns.
+## Progress and Stop
 
-## Scope boundaries
+The progress endpoint accepts GET and CSRF-protected POST. Polling returns JSON with status, progress and outcome information. The built-in panel handles the response and stops polling on HTTP 286. If it cannot determine a status within its viewing window, it offers a refresh. An unknown status does not imply that a job finished.
 
-PowerCRUD's async layer provides:
+**Request stop** sends a CSRF-protected POST for the matching job and worker attempt. The same job can show Completed if the write finished before the request took effect. Use the built-in control rather than sending a GET or assuming a task key alone authorizes Stop.
 
-- queue launch helpers
-- conflict locks
-- progress tracking
-- lifecycle events
-- cleanup of stale locks, progress entries, and dashboard records
-- a worker-safe bulk update persistence backend contract
+## Cleanup
 
-PowerCRUD's async layer does **not** provide, as built-in features:
+Install the [PowerCRUD recovery schedule](./mgmt_commands.md#pcrud_install_recovery_schedule) to check interrupted jobs. Run [manual cleanup](./mgmt_commands.md#pcrud_cleanup_async-cleanup-async-artifacts) when investigating a specific problem. For records that remain protected or a worker that did not finish, follow [When things go wrong](../task-coordinator/when-things-go-wrong.md).
 
-- a PowerCRUD-level retry framework for failed tasks
-- dead-letter queue storage or replay tooling
-- outbound webhook delivery infrastructure
-- webhook retry, backoff, signing, or authentication policy
-
-If you need those capabilities:
-
-- Use your queue/backend configuration or worker wrapper for retry behaviour.
-- Use your own storage or messaging infrastructure for dead-letter handling.
-- Use `AsyncManager.async_task_lifecycle(...)` as the place to trigger webhooks or other notifications, while keeping delivery semantics in your application code.
-
-This distinction is intentional: PowerCRUD owns task coordination, progress, and cleanup; downstream projects own higher-level operational policy around retries and external integrations.
-
----
-
-## Architecture
-
-### Lifecycle
-
-1. **Launch** – The view (via `AsyncMixin`) generates a UUID, optionally reserves locks (`add_conflict_ids`), seeds a progress key, and enqueues a worker via `django_q.tasks.async_task`. The manager class path/config is stored with the task.
-2. **Worker execution** – The worker rehydrates the same manager (`AsyncManager.resolve_manager`), resolves any configured bulk update persistence backend, updates progress (`update_progress`), and returns a serialisable result.
-3. **Completion hook** – `powercrud.async_hooks.task_completion_hook` resolves the manager again, removes locks/progress, emits lifecycle events (`complete`, `fail`, always followed by `cleanup`), and persists any dashboard data.
-4. **Cleanup** – `AsyncManager.cleanup_completed_tasks()` (and the `pcrud_cleanup_async` command) reconcile the “active task” cache with `django_q.Task`, removing stale locks/progress/dashboard records if a worker died mid-flight.
-
-### Cache design
-
-PowerCRUD uses a “dual key” cache strategy so locks and cleanup are reliable:
-
-- **Lock keys**: `powercrud:conflict:model:{app_label.Model}:{pk}` → `task_name`. Created with `cache.add` for atomicity—if another task holds the lock, reservation fails.
-- **Tracking set**: `powercrud:async:conflict:{task_name}` → set of lock keys held by this task. Used during cleanup to delete all locks for a task without scanning the cache blindly.
-- **Progress key**: `powercrud:async:progress:{task_name}` → latest status/progress string (or `pending`). Polled by HTMX.
-- **Active tasks**: `powercrud:async:active_tasks` → set of task names still considered active. Cleaned by `cleanup_completed_tasks`.
-
-Always configure a **shared** cache (Redis, Memcached, DatabaseCache). LocMem/Dummy caches will break conflict detection and progress because the worker and web processes maintain separate memory.
-
----
-
-## Key settings
-
-| Setting | Default | Purpose |
-|---------|---------|---------|
-| `ASYNC_ENABLED` | `False` | Global master switch for async features. |
-| `CACHE_NAME` | `'default'` | Cache alias used for locks/progress. |
-| `CONFLICT_TTL` | `3600` | TTL (seconds) for conflict lock entries. |
-| `PROGRESS_TTL` | `7200` | TTL (seconds) for progress entries. |
-| `CLEANUP_GRACE_PERIOD` | `86400` | Grace period before scheduled cleanup reclaims tasks. |
-| `MAX_TASK_DURATION` | `3600` | Consider tasks “stuck” after this duration (can trigger cleanup). |
-| `CLEANUP_SCHEDULE_INTERVAL` | `300` | Suggested interval (seconds) when scheduling cleanup via django-q2. |
-| `ASYNC_MANAGER_DEFAULT` | `AsyncManager` | Manager class/config used by views and workers when no per-view override is supplied. |
-
-These live inside `POWERCRUD_SETTINGS`. Override them in your project’s `settings.py`.
-
-Per-view async bulk persistence can also be customized with:
-
-- `bulk_update_persistence_backend_path`
-- `bulk_update_persistence_backend_config`
-
-These are view attributes rather than global `POWERCRUD_SETTINGS` entries because they control bulk update behavior for a specific CRUD surface.
-
----
-
-## Health checks
-
-Use the lightweight validation helpers before launching tasks (or in a readiness probe):
+### Grant access using model permissions
 
 ```python
 from powercrud.async_manager import AsyncManager
 
-manager = AsyncManager()
 
-manager.validate_async_cache()     # returns bool
-manager.validate_async_qcluster()  # returns bool
-manager.validate_async_system()    # cache + qcluster
+class ModelPermissionAsyncManager(AsyncManager):
+    def grant_async_task_access(self, request, identity, action):
+        subject = identity.execution.locator.get("subject") or {}
+        model = subject.get("model")
+        operation = subject.get("operation")
+        if not model or operation not in {"update", "delete"}:
+            return False
+        if action == "view_progress":
+            permission = "view"
+        elif action == "request_stop":
+            permission = "delete" if operation == "delete" else "change"
+        else:
+            return False
+        app_label, model_name = model.lower().split(".", 1)
+        return request.user.has_perm(f"{app_label}.{permission}_{model_name}")
+
+
+# Inside the URLconf mounted with the powercrud namespace:
+urlpatterns = [
+    ModelPermissionAsyncManager.get_url(name="async_progress"),
+]
 ```
 
-- `validate_async_cache()` ensures the configured cache alias exists and supports multi-process access.
-- `validate_async_qcluster()` enqueues a quick job and waits briefly to confirm the worker is running.
-- `validate_async_system()` runs both checks; you can gate async launch on its result.
+Configure this same class in `ASYNC_MANAGER_DEFAULT["manager_class"]` or on the launching view. Replace the default progress route in the URLconf you mount under the `powercrud` namespace, preserving any other routes you use. Keep `powercrud:async_progress` as the reverse name. The example is appropriate only when model permissions permit access to every relevant record. Add object or tenant checks where access is narrower.
 
----
+### JSON response and Stop outcomes
 
-## Progress & HTMX endpoint
-
-The polling endpoint uses `AsyncManager.as_view()` (exposed via `AsyncManager.get_url()` or the namespaced `get_urlpatterns()`). Polling stops when the manager returns HTTP 286 with a final status:
+A normal poll returns a response like this:
 
 ```json
 {
-  "task_name": "...",
-  "status": "success",
-  "progress": "Completed successfully!"
+  "task_name": "example-job",
+  "status": "in_progress",
+  "terminal": false,
+  "reason": null,
+  "progress": "updating: 3/10",
+  "message": "Background task in progress.",
+  "execution_outcome": null,
+  "business_outcome": null,
+  "outcome": {},
+  "finished_at": null,
+  "expires_at": null,
+  "poll_interval": 1000,
+  "polling_stopped": false
 }
 ```
 
-If you need to integrate the progress API elsewhere, import the view and mount it under your own URL. The modal markup in PowerCRUD’s templates is an example you can copy.
+`outcome` contains approved result details when available. A response can also include `lifecycle_status` and `outcome_unknown`. A permitted Stop target includes the execution and attempt in `stop_target`. The Stop response carries `stop_disposition`; a user with Stop-only access receives a limited response without progress details.
 
-!!! important
-    Add `AsyncManager.get_urlpatterns()` once in your **project-level** `urlpatterns` so Django registers the `powercrud` namespace. Only fall back to `get_url()` if you also wire the namespace yourself.
+| What users see | What happened |
+| --- | --- |
+| Cancelled | The request prevented the job from starting. |
+| Stopped | The worker acted on the request and the protected changes rolled back. |
+| Completed | The write committed before the request took effect. |
+| Failed | The operation failed independently of Stop. |
 
----
+### Health checks
 
-## Cleanup utilities
+Use `validate_async_system()` for the manager's combined readiness check. Use `validate_async_configuration()` for the configured launch requirements, `validate_async_qcluster()` to probe the worker, and `validate_async_cache()` to check live progress storage separately.
 
-- **Manual command**: `python manage.py pcrud_cleanup_async` (pass `--json` for structured output).
-- **Programmatic**: `AsyncManager().cleanup_completed_tasks()` returns a summary dict you can log or inspect.
-- **Scheduled cleanup**: add `powercrud.schedules.cleanup_async_artifacts` to `Q_CLUSTER["schedule"]` using `CLEANUP_SCHEDULE_INTERVAL` as a guideline.
-
-Cleanup works even if a worker died mid-task—it cross-references the cache and `django_q.Task` to reclaim locks and progress safely.
-
----
-
-## Reusing async helpers outside PowerCRUD
-
-To launch tasks from admin actions, management commands, signals, or custom views:
-
-```python
-from powercrud.async_manager import AsyncManager
-
-def launch_custom_task(user, affected_objects):
-    manager = AsyncManager()
-    conflict_ids = {"myapp.Project": {obj.pk for obj in affected_objects}}
-
-    if not manager.add_conflict_ids("custom-task", conflict_ids):
-        raise RuntimeError("Another task already processes these projects")
-
-    manager.launch_async_task(
-        func="myapp.tasks.rebuild_project",
-        conflict_ids=conflict_ids,
-        user=user,
-        affected_objects=[str(obj) for obj in affected_objects],
-        task_kwargs={"extra": "info"},
-    )
-```
-
-Workers should accept `task_key` and call `update_progress`:
-
-```python
-def rebuild_project(project_id, *, task_key=None, manager_class=None, **kwargs):
-    from powercrud.async_manager import AsyncManager
-    manager = AsyncManager.resolve_manager(manager_class)
-    # do work…
-    manager.update_progress(task_key, "Step 2/3")
-    return {"project": project_id}
-```
-
-All launch sites (PowerCRUD views, custom code) end up sharing the same lifecycle behaviour because the manager class is resolved each time.
-
----
-
-## Dashboard & lifecycle integration
-
-- `ModelTrackingAsyncManager` persists lifecycle events to your dashboard model automatically. Override `format_user`, `format_affected`, `format_payload`, or `async_task_lifecycle` for custom behaviour.
-- If your dashboard schema differs, supply `record_model_path` and (optionally) `field_map` so payload keys map cleanly to columns.
-- Lifecycle events you can handle: `create`, `progress`, `complete`, `fail`, `cleanup`.
-- For a working reference, inspect the sample app (`sample/async_manager.py`, `sample/models.py`, `sample/views.py`, `sample/tests.py`).
-
-See also the [Hooks reference](./hooks.md) for the summary contract of `async_task_lifecycle(...)` and other public override points.
-
----
-
-## Troubleshooting
-
-| Symptom | Checks / Fixes |
-|---------|----------------|
-| Modal keeps polling forever | Inspect qcluster logs; if the worker crashed, run `pcrud_cleanup_async`. |
-| “Conflict detected” | Another task holds locks on those objects; inspect the dashboard or cleanup if stale. |
-| Cache errors | Ensure `CACHE_NAME` points to a shared backend (not LocMem/Dummy). |
-| Manager import errors | Verify `async_manager_class_path` or `ASYNC_MANAGER_DEFAULT` is importable and subclasses `AsyncManager`. |
-| Long-running tasks accumulate | Schedule cleanup or adjust `MAX_TASK_DURATION` and `CLEANUP_GRACE_PERIOD`. |
-
-When in doubt, rerun the health checks (`validate_async_system`) to make sure both cache and qcluster are healthy.
-
----
-
-## Further reading
-
-- [Bulk editing (async)](../guides/bulk_edit_async.md) – end-to-end setup in a PowerCRUD view.
-- [Async Manager](../guides/async_manager.md) – using the helpers in custom code.
-- [Async dashboard add-on](../guides/async_dashboard.md) – persisting lifecycle data.
-- [Management commands](../reference/mgmt_commands.md) – cleanup and template utilities.
-- [Configuration options](../reference/config_options.md) – full list of async-related settings and defaults.
+| Symptom | What to check |
+| --- | --- |
+| `powercrud` namespace is not registered | Include the PowerCRUD URLconf under that namespace and install the async apps so the progress route exists. |
+| The form reports a conflict | Another job protects a selected or related record, or a cooperating write is in progress. Inspect the other job and wait for it to finish before submitting again. |
+| Cannot import the async manager | Check the dotted class path and install the same application code in the web process and worker. |
+| Progress stays unknown | Check the worker log, queue, job key, task access, and configured database. Use recovery for an interrupted job. A missing progress message does not establish its result. |
+| The worker still uses old code or settings | Restart `qcluster` after deploying changes and check that both processes use the same settings. |

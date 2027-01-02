@@ -1,6 +1,6 @@
 # Bulk Editing (Synchronous)
 
-Let users edit or delete multiple records at once without bringing async into the picture yet. This chapter shows the minimum configuration, common tweaks, and guardrails. Async queuing, progress, and conflict locks arrive in the next chapter.
+Let users edit or delete multiple records at once without bringing async into the picture yet. This chapter shows the minimum configuration, common tweaks, and guardrails. The [background guide](bulk_edit_async.md) covers queueing, progress, and Stop.
 
 Use this path when the selected records can be updated within a normal request. If the work is long-running or needs conflict tracking, keep this configuration and add the async layer later.
 
@@ -88,7 +88,7 @@ Notes:
 - `fields_to_update` is the normalized list of selected bulk-edit fields.
 - `field_data` contains the normalized field payload PowerCRUD built from the request, including relation and many-to-many metadata.
 - The hook returns the standard PowerCRUD bulk result dict with `success`, `success_records`, and `errors`.
-- This hook is sync bulk-update only in this release. Bulk delete and async bulk persistence are follow-up concerns.
+- This hook handles synchronous bulk updates. When database coordination is enabled, use the [cooperating persistence example](advanced/persistence_hooks_sync.md#9-wire-a-cooperating-synchronous-view) before overriding it.
 
 ### Handling validation errors in `persist_bulk_update()`
 
@@ -234,7 +234,7 @@ POWERCRUD_SETTINGS = {
 
 This cap is a PowerCRUD product limit for the current bulk-selection pipeline. It is separate from Django's lower-level `DATA_UPLOAD_MAX_NUMBER_FIELDS` safeguard.
 
-In practice, `BULK_MAX_SELECTED_RECORDS` should usually be at or below `DATA_UPLOAD_MAX_NUMBER_FIELDS`. If you raise the PowerCRUD cap, you will often also need to raise Django's field-count limit. Keep in mind the safe usable limit is slightly lower than `DATA_UPLOAD_MAX_NUMBER_FIELDS`, because bulk edit submissions also include CSRF, field toggles, and edited values.
+Set Django's `DATA_UPLOAD_MAX_NUMBER_FIELDS` above `BULK_MAX_SELECTED_RECORDS`. The form submits one field per selected record plus fields for CSRF, operation controls and edited values. With both defaults at 1,000, Django rejects a full-cap submission before PowerCRUD can run it. For a cap of 1,000 records, `DATA_UPLOAD_MAX_NUMBER_FIELDS = 1100` is an example. Allow more headroom if the form can submit many values for many-to-many fields.
 
 ??? note "Table of Illustrative Record Selection States"
 
@@ -255,8 +255,8 @@ In practice, `BULK_MAX_SELECTED_RECORDS` should usually be at or below `DATA_UPL
 
     | Requirement | Why it matters |
     |-------------|----------------|
-    | `DATA_UPLOAD_MAX_NUMBER_FIELDS` | If users select thousands of rows, raise this Django setting to avoid request truncation. Keep it aligned with your PowerCRUD bulk-selection cap. |
-    | `POWERCRUD_SETTINGS["BULK_MAX_SELECTED_RECORDS"]` | Caps how many records PowerCRUD will allow in the persisted selection for the current bulk-selection flow. Default is `1000`, and it should usually be at or below Django's `DATA_UPLOAD_MAX_NUMBER_FIELDS`. |
+    | `DATA_UPLOAD_MAX_NUMBER_FIELDS` | Set this above the PowerCRUD selection cap with enough room for all other submitted fields. Django rejects requests that exceed the field-count limit. |
+    | `POWERCRUD_SETTINGS["BULK_MAX_SELECTED_RECORDS"]` | Caps persisted bulk selections at 1,000 records by default. Leave headroom for the rest of the form in Django's `DATA_UPLOAD_MAX_NUMBER_FIELDS`. |
     | Clear feedback | Bulk operations run immediately; add success/error messages or redirect logic in your view if needed. |
     | Template tweaks | Copy the bulk modal template with `pcrud_mktemplate` if you want to change layout or copy. |
 
@@ -279,3 +279,24 @@ Bulk editing is now running synchronously. Continue with [Bulk editing (async)](
 Bulk actions use the view's `get_queryset()` scope. List filters can change while selected records remain eligible. If any requested record is unavailable, PowerCRUD refuses the batch, removes the unavailable entries from the saved selection, and lets you review any remaining records before retrying. If any row permission or workflow rule refuses the operation, PowerCRUD refuses the batch and retains the selection so you can adjust it.
 
 Foreign key and many-to-many values must come from the choices offered for that request. This applies to adding, removing, and replacing many-to-many relationships. A nullable foreign key can still be cleared.
+
+
+## Guarded deletes
+
+When you configure Task Coordinator, PowerCRUD checks the selected records and declared related records before deleting. This protection applies to single and bulk deletes on coordinated views, including synchronous requests. Declare the [protected relationships](../task-coordinator/settings.md#django-settings) your delete may follow.
+
+Custom model `delete()` bodies do not run on the guarded path. For validation, place the check in `before_protected_delete()`. The sample Genre model uses this pattern:
+
+```python
+from django.core.exceptions import ValidationError
+
+
+# Inside Genre
+def before_protected_delete(self):
+    if self.name == self.PROTECTED_SAMPLE_NAME:
+        raise ValidationError(
+            "Protected Sample Genre exists to demonstrate handled delete refusals."
+        )
+```
+
+Call the same method from your custom `delete()` if you also use it outside the guarded path. The guarded path supports CASCADE, SET_NULL, PROTECT, RESTRICT, and DO_NOTHING. An unsupported or undeclared relationship can cause the delete to be refused before changes are made.

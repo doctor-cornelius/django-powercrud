@@ -27,6 +27,8 @@ else:
         }
     }
 
+DATABASES["g2_read"] = {**DATABASES["default"], "TEST": {"MIRROR": "default"}}
+
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
@@ -48,7 +50,7 @@ SESSION_EXPIRE_AT_BROWSER_CLOSE = True  # Sessions expire when browser closes
 SESSION_SAVE_EVERY_REQUEST = True  # Update session expiry on every request
 
 STATIC_URL = "/static/"
-STATIC_ROOT = os.path.join(os.path.dirname(__file__), "staticfiles")
+STATIC_ROOT = os.environ.get("POWERCRUD_TEST_STATIC_ROOT", os.path.join(os.path.dirname(__file__), "staticfiles"))
 os.makedirs(STATIC_ROOT, exist_ok=True)
 STATICFILES_DIRS = [
     os.path.join(BASE_DIR, "powercrud", "assets"),
@@ -96,6 +98,7 @@ INSTALLED_APPS = [
     "django_filters",
     # for async
     "django_q",
+    "powercrud.task_coordinator.apps.CoordinatorConfig",
     "django_redis",
     "django_vite",
     "neapolitan",
@@ -109,7 +112,7 @@ CRISPY_ALLOWED_TEMPLATE_PACKS = ["tailwind"]
 CRISPY_TEMPLATE_PACK = "tailwind"
 
 
-TEST_CACHE_DIR = os.path.join(os.path.dirname(__file__), "cache")
+TEST_CACHE_DIR = os.environ.get("POWERCRUD_TEST_CACHE_DIR", os.path.join(os.path.dirname(__file__), "cache"))
 os.makedirs(TEST_CACHE_DIR, exist_ok=True)
 os.makedirs(os.path.join(TEST_CACHE_DIR, "default"), exist_ok=True)
 os.makedirs(os.path.join(TEST_CACHE_DIR, "async"), exist_ok=True)
@@ -137,9 +140,6 @@ POWERCRUD_SETTINGS = {
     "ASYNC_ENABLED": True,
     "CONFLICT_TTL": 3600,  # 1 hour
     "PROGRESS_TTL": 7200,  # 2 hours
-    "CLEANUP_GRACE_PERIOD": 86400,  # 24 hours
-    "MAX_TASK_DURATION": 3600,  # For detecting stuck tasks
-    "CLEANUP_SCHEDULE_INTERVAL": 300,  # 5 minutes for scheduled cleanup
     "CACHE_NAME": "powercrud_async",  # Which cache from CACHES to use for conflict/progress
     "QCLUSTER_PROBE_TIMEOUT_MS": 1500,
 }

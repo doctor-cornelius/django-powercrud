@@ -1,0 +1,4 @@
+[run]
+data_file = .test-artifacts/coverage/coordinator/.coverage
+include =
+    */src/powercrud/task_coordinator/*
