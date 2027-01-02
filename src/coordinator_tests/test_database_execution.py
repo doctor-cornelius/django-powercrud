@@ -943,7 +943,10 @@ class DatabaseExecutionTests(TransactionTestCase):
             fail_second = False
             with transaction.atomic(), connection.execute_wrapper(capture):
                 release_resources("default", keys, execution.pk, generation)
-            self.assertEqual([len(params) for params in updates], [4, 4, 4], "Release must budget the two null ownership values")
+            # Django can emit the null ownership values as SQL literals or bind them.
+            released_keys = [tuple(value for value in params if value is not None) for params in updates]
+            self.assertEqual(released_keys, [("a", "b"), ("c", "d"), ("e", "f")], "Release must clear two ordered keys per chunk")
+            self.assertTrue(all(len(params) <= 4 for params in updates), "Release must fit the statement bind budget")
             self.assertFalse(Resource.objects.filter(execution_id=execution.pk).exists(), "Release must clear all exact ownership")
 
     def test_chunked_ownership_excludes_override_during_guarded_checks(self):
