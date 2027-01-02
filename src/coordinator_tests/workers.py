@@ -197,6 +197,13 @@ def run_q2_receipt_worker(
     result.put(completed.get(timeout=1))
 
 
+def receipt_test_redis_settings():
+    """Connect receipt tests to the Compose or CI Redis service."""
+    from os import environ
+
+    return {"host": environ.get("REDIS_HOST", "redis"), "db": 15, "password": environ.get("REDIS_PASSWORD")}
+
+
 def run_q2_receipt_monitor(task, database_name, *, stop_after_callback_claim=False, redis_queue=None):
     """Persist one worker result through q2 in a separate process."""
     from queue import Queue
@@ -221,14 +228,11 @@ def run_q2_receipt_monitor(task, database_name, *, stop_after_callback_claim=Fal
             callback.side_effect = lambda: _exit(79)
             monitor(completed)
     elif redis_queue is not None:
-        from os import environ
         from django_q.brokers.redis_broker import Redis
         from django_q.conf import Conf
 
         with (
-            patch.multiple(Conf, DJANGO_REDIS=None, REDIS={
-                "host": "redis", "db": 15, "password": environ["REDIS_PASSWORD"],
-            }),
+            patch.multiple(Conf, DJANGO_REDIS=None, REDIS=receipt_test_redis_settings()),
             patch("django_q.monitor.save_cached", side_effect=ConnectionError("Optional result cache unavailable")),
         ):
             monitor(completed, broker=Redis(list_key=redis_queue))

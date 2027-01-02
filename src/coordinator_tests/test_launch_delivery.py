@@ -1,6 +1,5 @@
 """Exercise launch ordering across an isolated q2 ORM queue and worker process."""
 
-import os
 import subprocess
 import sys
 import uuid
@@ -20,7 +19,7 @@ from django.utils import timezone
 
 from coordinator_tests.managers import CoordinatorAsyncManager, CoordinatorTrackingManager, ReceiptRecordingManager
 from coordinator_tests.testapp.models import AsyncTaskRecord, Book
-from coordinator_tests.workers import run_q2_receipt_monitor, run_q2_receipt_worker
+from coordinator_tests.workers import receipt_test_redis_settings, run_q2_receipt_monitor, run_q2_receipt_worker
 from powercrud.task_coordinator.tracking import AsyncDashboardConfig
 
 
@@ -273,8 +272,7 @@ class TestLaunchDelivery(TransactionTestCase):
                 ), key)
                 return
 
-            password = os.environ["REDIS_PASSWORD"]
-            with patch.multiple(Conf, DJANGO_REDIS=None, REDIS={"host": "redis", "db": 15, "password": password}):
+            with patch.multiple(Conf, DJANGO_REDIS=None, REDIS=receipt_test_redis_settings()):
                 redis_queue = f"retirement-{uuid.uuid4().hex}"
                 redis = Redis(list_key=redis_queue)
                 try:
