@@ -269,12 +269,12 @@ def test_request_stop_reports_the_transaction_result(page, books_url, sample_boo
 
     from powercrud.async_manager import AsyncManager
     from powercrud.async_progress import requester
-    from task_coordinator.config import database_timing
-    from task_coordinator.database_execution import StopRequested, claim_execution, guarded_attempt, prepare_execution
-    from task_coordinator.database_resources import resource_key
-    from task_coordinator.models import Attempt, CoordinationLock
-    from task_coordinator.q2 import _finish_database_attempt
-    from task_coordinator.types import BusinessOutcome, ExecutionRef, TaskIdentity
+    from powercrud.task_coordinator.config import database_timing
+    from powercrud.task_coordinator.database_execution import StopRequested, claim_execution, guarded_attempt, prepare_execution
+    from powercrud.task_coordinator.database_resources import resource_key
+    from powercrud.task_coordinator.models import Attempt, CoordinationLock
+    from powercrud.task_coordinator.q2 import _finish_database_attempt
+    from powercrud.task_coordinator.types import BusinessOutcome, ExecutionRef, TaskIdentity
 
     alias = DEFAULT_DB_ALIAS
     if connections[alias].vendor != "postgresql":

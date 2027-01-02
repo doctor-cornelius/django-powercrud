@@ -1659,8 +1659,8 @@ class LockMetadataView(InlineEditingMixin):
 
 @pytest.mark.django_db
 def test_inline_lock_metadata_includes_user_and_label(sample_book):
-    from task_coordinator.database_resources import resource_key
-    from task_coordinator.models import Execution, Resource
+    from powercrud.task_coordinator.database_resources import resource_key
+    from powercrud.task_coordinator.models import Execution, Resource
 
     lock_key = resource_key("pc-lock:", "sample.book", sample_book.pk)
     Execution.objects.create(pk="inline-execution", namespace="inline", task_key="task-123", identity={}, state="running")

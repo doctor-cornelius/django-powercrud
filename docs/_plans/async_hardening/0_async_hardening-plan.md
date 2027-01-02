@@ -12,11 +12,11 @@
 - ✅ F6 complete. The external reviewer cleared `33adefac` with no blockers. [F6 review](phase_F/phase_F_notes.md#f6-external-review) · [Phase G acceptance](phase_F/phase_F_notes.md#phase-g-acceptance)
 - ✅ G1 guarded-write design approved on 5 December 2026. [Design review and approval](phase_G/phase_G_notes.md#g1-external-review-and-approval)
 - ✅ G2 implementation and independent review complete. The reviewer cleared `849eb0ff` on 7 December 2026. [G2 review closure](phase_G/phase_G_notes.md#independent-g2-review-closure)
-- 🔳 G5 implementation and verification are complete. G5.3.1 and G5.3.2 passed external review. G5.3.3 is ready for external review. [Final verification](phase_G/phase_G_g5_3_3_results.md)
+- ✅ Phase G implementation, verification and external review are complete. The reviewer accepted the paired G4/G5 benchmark and both G5.4 recovery follow-ups. [Paired benchmark](phase_G/phase_G_g5_3_3_results.md#paired-g4-and-g5-benchmark) · [G5.4.1](phase_G/phase_G_g5_4_1_results.md) · [G5.4.2](phase_G/phase_G_g5_4_2_results.md)
 
 ## Next
 
-- 🔳 Complete external review of G5.3.3 and close Phase G before moving to Phase H validation and the cutover rehearsal. [Phase G plan](phase_G/phase_G_plan.md#g5--verify-removal-of-the-cache-backed-coordination-store)
+- 🔳 H1, H2, H3.1, H3.2 and H4.A–B are accepted. Michael’s reading of the coordinator Overview remains open. [Phase H plan](phase_H/phase_H_plan.md)
 
 ## ✅ Phase A: Define ownership and behavior
 
@@ -77,20 +77,23 @@ Detailed work: [Phase C plan](phase_C/phase_C_plan.md) and [notes](phase_C/phase
 5. ✅ **F5 — Verify authorised Request stop.** Block retries after an accepted stop and prove rollback, commit precedence and safe release on supported bulk writes. [Stop-request acceptance](0_async_hardening-notes.md#stop-request-acceptance)
 6. ✅ **F6 — Document the lifecycle and storage handoff.** Map cache recovery and external obligations, reconcile the specification and diagram with test evidence, and record the Phase G proof requirements.
 
-## Phase G — Replace authoritative cache storage
+## ✅ Phase G — Replace authoritative cache storage
 
 1. ✅ Review and approve the portable guarded-write design before implementation. Specify commit and rollback evidence, safe writer handover, and the write alias and isolation boundaries. [Approved G1 design](phase_G/phase_G_g1_design_draft.md)
 2. ✅ Replace authoritative cache records with coordinator-owned database tables. Define and test atomic acquisition, renewal, replacement, release, reconciliation and stale-worker rollback under the same lifecycle contract.
 3. ✅ Set timeout, delivery identity retention and key reuse policies. Verify publication and cleanup recovery. G3.5 records the proven replacement and Michael's approval. G5.3 removed WriteGuard and the cache-backed fallback.
 4. ✅ G4 measured resource and query costs and completed the approved tuning. [Results and review closeout](phase_G/phase_G_g4_results.md#reviewer-acceptance-and-bind-diagnostics)
-5. 🔳 G5 removed the cache-backed coordination store after verifying database capability and startup checks. The final inventory, server regression and F6 comparison are complete. External review of G5.3.3 remains open. [Final verification](phase_G/phase_G_g5_3_3_results.md)
+5. ✅ G5 removed the cache-backed coordination store and verified database capability and startup checks, the F6 comparison, and PostgreSQL hard-timeout recovery. The manual SQL Server gate carries forward to H1. [Final verification](phase_G/phase_G_g5_3_3_results.md) · [Hard-timeout evidence](phase_G/phase_G_g5_4_2_results.md)
 
-## Phase H — Validate, rehearse and release
+## Phase H — Validate and release
 
-1. 🔳 Run automated concurrency acceptance (PostgreSQL is the only automated backend), including large overlapping tasks, rollback and timeouts. Benchmark representative workloads against the cache-based baseline and record the PostgreSQL configurations exercised. [Database verification scope](0_async_hardening-notes.md#database-verification-scope)
-    1. 🔳 Before release, run the existing race and recovery tests manually against containerized SQL Server with mssql-django. Configure a dedicated test database and adapt PostgreSQL-only fixtures and skips so the required cases actually run. Record the command, versions, settings and results. If the checks pass, mark SQL Server verified and remove its warning. MySQL/MariaDB and Oracle remain supported and unverified.
-2. 🔳 Verify built artifacts, real q2 delivery, the standalone example and PowerCRUD integrations, including authorised progress and stop, synchronous dependency-free use and both template packs.
-    1. 🔳 Resolve the Books custom-backend mismatch for coordinated background bulk updates. Keep the refusal unless a supported contract is separately approved. Verify the corrected Books views, synchronous Book demo, and dependent tests, benchmarks and docs. Include the verified 0.9.18 compatibility change in the draft H3 upgrade guide. [Scope and evidence](0_async_hardening-notes.md#books-custom-backend-and-background-bulk-updates)
-3. 🔳 Rehearse a drained cutover and rollback using a draft downstream upgrade guide. Record the queue, schedule, migration and old-process checks, and carry rehearsal corrections into H4.
-4. 🔳 Update and verify the stable coordinator and PowerCRUD async documentation, including configuration and examples. Finalise the rehearsed upgrade guide and both packages' release notes. Obtain the user's review of the coordinator introduction and upgrade guide before publication. [H4 scope and acceptance](0_async_hardening-notes.md#h4--update-stable-documentation-before-publication)
-5. 🔳 Publish the coordinator as 0.x from the monorepo, then release PowerCRUD against the verified artifact with a single production cutover for coordinated users.
+Detailed work in the [Phase H plan](phase_H/phase_H_plan.md) and [notes](phase_H/phase_H_notes.md).
+
+1. ✅ Pass PostgreSQL concurrency, rollback and timeout acceptance and the manual SQL Server matrix. Meet the paired benchmark thresholds against the cache-based baseline. [Database verification scope](0_async_hardening-notes.md#database-verification-scope) · [Paired benchmark](phase_H/phase_H_h1_4_results.md)
+    1. ✅ After external review, complete the reusable manual SQL Server race, recovery, retirement and deletion checks. The opt-in command and verified configuration are recorded in the [Phase H notes](phase_H/phase_H_notes.md#phase-h1--verify-concurrency-recovery-and-performance). MySQL/MariaDB and Oracle remain supported and unverified.
+2. ✅ Verify built artifacts, real q2 delivery, the standalone example and PowerCRUD integrations, including authorised progress and stop, synchronous dependency-free use and both template packs.
+    1. ✅ Both background Books views use built-in persistence. The synchronous Books view demonstrates custom validation, and the sample reference describes both paths.
+    2. ✅ Verify all Books paths against the release artifacts, including the mixed 1,000-Book update. Audit dependent tests, benchmarks and docs. Record the 0.9.18 compatibility change for the H3 upgrade note. Retain the refusal of custom persistence for coordinated background updates. [Scope and evidence](0_async_hardening-notes.md#books-custom-backend-and-background-bulk-updates)
+    3. ✅ Verify the upgrade from released 0.9.19, including migrations, intact application data and one completed background job. Follow the documented downgrade to 0.9.19, verify the app runs and data is intact, and record the exact schema steps for H3.
+3. 🔳 Verify the coordinator and PowerCRUD documentation and the single PowerCRUD release draft with upgrade instructions. Michael reviews the coordinator Overview before release. [H3 scope and acceptance](0_async_hardening-notes.md#h3--update-stable-documentation-before-publication)
+4. 🔳 Bundle Task Coordinator in PowerCRUD 0.10.0 and verify the branch and trial artifacts. Michael merges to main and releases. Verify the published package only on Michael's request. [H4 checklist](phase_H/phase_H_plan.md#h4--bundle-task-coordinator-in-powercrud-0100)

@@ -1,17 +1,9 @@
 # Bulk Update Persistence
 
-Coordinator-backed background bulk updates use PowerCRUD’s built-in persistence. The coordinator refuses a configured custom persistence backend at launch and worker admission so writes stay inside the verified transaction boundary.
+Use PowerCRUD's built-in saving for background bulk updates. If you need to run your own validation or saving logic for a bulk update, use a separate synchronous view.
 
 ## Try the synchronous Books example
 
-Open `/sample/sync-book/` in the running sample app as **sample-manager**. Select **Bulk Validation Sample Book** and try to set **Bestseller** to true. The form displays the validation error and keeps the original value.
+Open `/sample/sync-book/`, select **Bulk Validation Sample Book**, and try to set **Bestseller** to true. The form displays the validation reason and leaves the saved value unchanged.
 
-The example uses three parts.
-
-- `SyncBookCRUDView` disables background bulk operations and calls `BookBulkUpdateBackend` from its synchronous `persist_bulk_update(...)` hook.
-- `BookBulkUpdateBackend` forwards the request to `BookBulkUpdateService`.
-- `BookBulkUpdateService` applies the demo rule before calling the view’s built-in writer. The view supplies that writer so successful updates use the coordinator’s synchronous write protection when configured.
-
-In 0.9.18, background updates could pass a custom backend to the worker. When upgrading to coordinator-backed background updates, remove `bulk_update_persistence_backend_path` from those views. Use a synchronous view for custom persistence. If a synchronous view participates in database coordination, its writes must cooperate with the coordinator’s write guard.
-
-See the [Hooks reference](../../reference/hooks.md) and the [Books sample reference](../../reference/sample_app.md) for the relevant hooks and sample configuration.
+The view calls its validation service before delegating the actual write to PowerCRUD. See [Synchronous Persistence Hooks](./persistence_hooks_sync.md) to adapt that pattern and [Bulk Editing (Async)](../bulk_edit_async.md) for the background setup.

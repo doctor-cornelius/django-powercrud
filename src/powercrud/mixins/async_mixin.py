@@ -11,21 +11,19 @@ from django.urls import reverse
 from ..async_manager import AsyncManager
 from ..async_manager import AsyncConfigurationError
 from ..async_manager import AsyncDisabledError
-from powercrud._async_dependency import coordinator_available, require_coordinator
+from powercrud._async_dependency import require_q2
 from powercrud.conf import DEFAULTS, get_powercrud_setting
 from powercrud.logging import get_logger
+from powercrud.task_coordinator.q2 import Q2Adapter
 from .config_mixin import get_template_candidates, get_template_name, resolve_config
-
-if coordinator_available:
-    from task_coordinator.q2 import Q2Adapter
 
 log = get_logger(__name__)
 
 
 def _has_held_bulk_resources(alias, keys):
     """Check selected resource keys within the coordinator's bind budget."""
-    from task_coordinator.database_resources import resource_key_batches
-    from task_coordinator.models import Resource
+    from powercrud.task_coordinator.database_resources import resource_key_batches
+    from powercrud.task_coordinator.models import Resource
 
     held = Resource.objects.using(alias).filter(execution_id__isnull=False)
     return any(
@@ -103,7 +101,7 @@ class AsyncMixin:
         backend = self.get_bulk_async_backend()
 
         if backend == "q2":
-            return coordinator_available and Q2Adapter.is_available()
+            return Q2Adapter.is_available()
 
         # Future backends (celery, etc.) would be checked here
         return False
@@ -120,7 +118,7 @@ class AsyncMixin:
 
     def _validate_async_manager(self, async_manager):
         """Run explicit-use checks and retain an actionable backend boundary."""
-        require_coordinator()
+        require_q2()
         try:
             enabled = get_powercrud_setting("ASYNC_ENABLED", DEFAULTS["ASYNC_ENABLED"])
         except ImproperlyConfigured as exc:
@@ -168,8 +166,8 @@ class AsyncMixin:
         if alias is None or getattr(self, "_database_post_guard_active", False):
             return action()
         manager = self.get_async_manager()
-        from task_coordinator.database_resources import ResourceContention, ordinary_write, resource_key
-        from task_coordinator.config import database_timing
+        from powercrud.task_coordinator.database_resources import ResourceContention, ordinary_write, resource_key
+        from powercrud.task_coordinator.config import database_timing
 
         pk = self.kwargs.get(getattr(self, "pk_url_kwarg", "pk")) or self.kwargs.get("id")
         if (pk is None and not creating) or router.db_for_write(self.model) != alias:
@@ -203,7 +201,7 @@ class AsyncMixin:
         if getattr(self, "_database_post_alias", None) is None:
             return
         from django.db import models
-        from task_coordinator.relationships import RelationshipGuard
+        from powercrud.task_coordinator.relationships import RelationshipGuard
         from .form_mixin import FormMixin
         from .inline_editing_mixin import InlineEditingMixin
 
@@ -531,7 +529,7 @@ class AsyncMixin:
             log.error(f"Failed to initialize AsyncManager: {e}")
             return HttpResponseServerError("Async system unavailable")
 
-        from task_coordinator.exceptions import SubmissionRejected, SubmissionUncertain
+        from powercrud.task_coordinator.exceptions import SubmissionRejected, SubmissionUncertain
         coordinator = getattr(async_manager, "get_coordination_config", lambda: None)()
         coordinator_alias = getattr(coordinator, "database_alias", None)
         if coordinator_alias is None:
@@ -602,7 +600,7 @@ class AsyncMixin:
 
             def record_deferred_issue(issue):
                 """Retain a callback failure if preparation has not consumed the grant."""
-                from task_coordinator.database_execution import record_submission_issue
+                from powercrud.task_coordinator.database_execution import record_submission_issue
 
                 try:
                     record_submission_issue(
@@ -614,9 +612,9 @@ class AsyncMixin:
             database_alias = router.db_for_read(self.model)
             if coordinator_alias is not None:
                 from django.db import connections
-                from task_coordinator.config import q2_cluster_for_queue, validate_orm_timing
-                from task_coordinator.database_execution import validate_database_alias
-                from task_coordinator.database_resources import resource_key
+                from powercrud.task_coordinator.config import q2_cluster_for_queue, validate_orm_timing
+                from powercrud.task_coordinator.database_execution import validate_database_alias
+                from powercrud.task_coordinator.database_resources import resource_key
 
                 write_alias = router.db_for_write(self.model)
                 foreign_transaction = any(
@@ -640,7 +638,7 @@ class AsyncMixin:
                 raise AsyncConfigurationError("Deferred submission requires a Django atomic block.")
             if connection.in_atomic_block:
                 from powercrud.async_progress import requester
-                from task_coordinator.database_execution import reserve_pending_access
+                from powercrud.task_coordinator.database_execution import reserve_pending_access
 
                 actor = requester(user)
                 pending_id = reserve_pending_access(database_alias, coordinator.key_namespace, task_name, actor).pk

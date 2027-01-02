@@ -15,11 +15,11 @@ from powercrud.bulk_persistence import (
 
 from .mixins.bulk_mixin import BulkMixin
 from .async_manager import AsyncManager
-from task_coordinator.config import CoordinatorConfig
-from task_coordinator.reconstruction import construction_scope
-from task_coordinator.q2 import Q2Adapter
+from powercrud.task_coordinator.config import CoordinatorConfig
+from powercrud.task_coordinator.reconstruction import construction_scope
+from powercrud.task_coordinator.q2 import Q2Adapter
 from powercrud.async_outcomes import BusinessOutcome
-from task_coordinator.context import (
+from powercrud.task_coordinator.context import (
     bind_task_context,
     get_current_task,
     reset_task_context,

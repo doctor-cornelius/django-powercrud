@@ -241,3 +241,28 @@ Template overrides arrange the bound fields and behaviour supplied to them; they
 The optional `partial/bulk_edit_errors.html#bulk_selection_review` fragment renders the selection notice and review action. PowerCRUD tries the project override, then the selected pack, then a shared notice. Existing bulk error and conflict fragments still use their existing template contract.
 
 A custom review fragment displays `error` and uses `review_ids` for the remaining selection. When records remain, use a CSRF-protected POST to the bulk form URL with the IDs in the request body. Omit `bulk_submit` so the POST opens a fresh form. Use the selection status context to refresh the toolbar.
+
+## Queued bulk progress
+
+Copy the pack's bulk outcome component and keep its `operation_errors`, `error`, `conflict`, and `queued` branches. In the queued branch, keep the job key and progress URL supplied by the view. The shared handler reads JSON and updates the panel in place.
+
+```html
+<div data-powercrud-bulk-outcome="queued">
+    <h2 id="async-status-heading">Background job</h2>
+    <p data-powercrud-queued-note>{{ message }}</p>
+    <div hx-get="{{ progress_url }}"
+         hx-vals='{"task_name": "{{ task_name }}"}'
+         hx-trigger="every 1s"
+         hx-target="this"
+         hx-swap="none"
+         hx-request='{"timeout": 5000}'
+         data-powercrud-async-progress="bulk"
+         data-powercrud-pack="daisyui">
+        {{ submission_message|default:"Starting..." }}
+    </div>
+    <!-- Keep the selected pack's close control here. -->
+</div>
+{% include "powercrud/async_progress_handler.html" %}
+```
+
+For Bootstrap, retain its `data-powercrud-pack="bootstrap5"` value and modal close control. The included handler supplies the CSRF token and the Stop request for an authorized job. Keep the queued wrapper, heading, note and progress attributes so it can update and close the right panel.

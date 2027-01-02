@@ -7,15 +7,12 @@ which can be overridden by downstream projects.
 """
 
 from powercrud.logging import get_logger
-from powercrud._async_dependency import coordinator_available, require_coordinator
 from powercrud.async_context import get_current_task
+from powercrud.task_coordinator.q2 import Q2Adapter
 from functools import wraps
 
 log = get_logger(__name__)
-if coordinator_available:
-    from task_coordinator.q2 import Q2Adapter
-
-    _q2_adapter = Q2Adapter()
+_q2_adapter = Q2Adapter()
 
 
 def task_completion_hook(task: object) -> None:
@@ -34,8 +31,6 @@ def task_completion_hook(task: object) -> None:
         logic is in AsyncManager.handle_task_completion() which can be overridden.
     """
     try:
-        require_coordinator()
-
         _q2_adapter.dispatch_completion(task)
 
     except Exception as e:

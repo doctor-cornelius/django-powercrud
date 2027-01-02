@@ -1,214 +1,140 @@
 # Bulk Editing (Async)
 
-When bulk updates take too long for a request/response cycle, move them to the background with django-q2. This chapter builds on [Bulk editing (synchronous)](./bulk_edit_sync.md) by adding async queueing, conflict locks, progress polling, and cleanup.
+Move a bulk edit or delete to a background worker when it may take too long for a web request. Start with a working [synchronous bulk view](./bulk_edit_sync.md).
 
-This is an opt-in production layer, not the next required step after synchronous bulk editing. Use it when a normal bulk request may take too long, needs visible progress, or must prevent overlapping work on the same records.
-
-The tested and supported PowerCRUD bulk-selection size is up to 1,000 selected records. Raising `POWERCRUD_SETTINGS["BULK_MAX_SELECTED_RECORDS"]` above 1,000 is untested. A selected record can require protection for additional related rows, so the selection cap does not define a TaskCoordinator resource limit. A bulk edit stays in one job and one write transaction, holds its write locks until the transaction settles, and rolls back as a unit.
-
----
-
-## Prerequisites
-
-- [Bulk editing (synchronous)](./bulk_edit_sync.md) completed.
-- [Async Manager](./async_manager.md) reviewed so you understand the infrastructure.
-- The PowerCRUD `async` extra installed and a django-q2 worker process ready (`python manage.py qcluster`).
-- Redis or Django `DatabaseCache` configured as the shared cache for async coordination.
-
-If you need a refresher on cache setup, see the checklist in the [async architecture reference](../reference/async.md#cache-design).
-
----
-
-## 1. Ensure django-q2 is running
+## 1. Configure the application
 
 ```bash
-pip install 'django-powercrud[async]'
-python manage.py migrate django_q
-python manage.py qcluster   # run this in a separate process
+pip install "django-powercrud[async]" "psycopg[binary]"
 ```
 
-Add `django_q` to `INSTALLED_APPS` and keep `qcluster` running alongside your web server. You can sanity-check the setup at any time with `AsyncManager().validate_async_system()` (or call `validate_async_cache` / `validate_async_qcluster` individually).
-
----
-
-## 2. Configure a shared cache
-
-```python title="settings.py"
-CACHES = {
-    "default": {...},
-    "powercrud_async": {
-        "BACKEND": "django.core.cache.backends.db.DatabaseCache",
-        "LOCATION": "powercrud_async_cache",
-        "KEY_PREFIX": "powercrud",
-        "TIMEOUT": None,
-    },
-}
-
-POWERCRUD_SETTINGS = {
-    "ASYNC_ENABLED": True,
-    "CACHE_NAME": "powercrud_async",
-    "PROGRESS_TTL": 7200,
-    "CONFLICT_TTL": 3600,
-    "CLEANUP_GRACE_PERIOD": 86400,
-}
-```
-
-Create the cache table if you use the database backend:
-
-```bash
-python manage.py createcachetable powercrud_async_cache
-```
-
-See the [async architecture reference](../reference/async.md#cache-design) for deeper background on how PowerCRUD uses the cache.
-
-??? note "Redis backend"
-
-    Prefer a Redis (or other network) backend once you move beyond local demos. For example:
-
-    ```python title="settings.py"
-    CACHES = {
-        "powercrud_async": {
-            "BACKEND": "django_redis.cache.RedisCache",
-            "LOCATION": f"redis://:{REDIS_PASSWORD}@redis.example.com:6379/3",
-            "OPTIONS": {
-                "CLIENT_CLASS": "django_redis.client.DefaultClient",
-                "SERIALIZER": "django_redis.serializers.json.JSONSerializer",
-            },
-            "KEY_PREFIX": "powercrud",
-            "TIMEOUT": None,
-        },
-    }
-    ```
-
----
-
-## 3. Optional: configure dashboard persistence
-
-You can add dashboard tracking later—async queueing works without it. When you are ready, point `ASYNC_MANAGER_DEFAULT` at `ModelTrackingAsyncManager` and follow [Async dashboard add-on](async_dashboard.md) to create the dashboard model. For per-view overrides use `async_manager_class_path` / `async_manager_config`.
-
----
-
-## 4. Update the view
+This PostgreSQL example uses one database for application writes, coordinator records and the q2 ORM queue. Keep your existing Django apps and middleware. Set the PostgreSQL connection variables in both web and worker processes.
 
 ```python
+# settings.py
+import os
+from pathlib import Path
+
+from psycopg import IsolationLevel
+
+INSTALLED_APPS += ["django_q", "powercrud.task_coordinator"]
+
+DATABASES = {
+    "default": {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": os.environ["PGDATABASE"],
+        "USER": os.environ["PGUSER"],
+        "HOST": os.environ["PGHOST"],
+        "OPTIONS": {"isolation_level": IsolationLevel.READ_COMMITTED},
+    }
+}
+
+TASK_COORDINATOR_DATABASE_ALIAS = "default"
+
+CACHES = {
+    "default": {
+        "BACKEND": "django.core.cache.backends.filebased.FileBasedCache",
+        "LOCATION": Path.home() / ".powercrud-progress",
+    }
+}
+POWERCRUD_SETTINGS = {"ASYNC_ENABLED": True, "CACHE_NAME": "default"}
+
+Q_CLUSTER = {
+    "name": "powercrud",
+    "orm": "default",
+    "timeout": 250,
+    "retry": 300,
+    "max_attempts": 0,
+}
+DATA_UPLOAD_MAX_NUMBER_FIELDS = 1100
+```
+
+Measure the largest job you allow, including related writes, and set q2's `timeout` above its expected duration with room for normal variation. Keep q2's `retry` higher than that timeout. The example allows input headroom for the default 1,000 selected rows. Allow more fields if users submit many related values.
+
+Use a shared cache if your web and worker processes need to exchange live progress. The file cache shown here is for processes sharing one account and filesystem. See [Task Coordinator Settings](../task-coordinator/settings.md) for database options, timing and recovery.
+
+```bash
+python manage.py migrate
+python manage.py pcrud_install_recovery_schedule
+python manage.py qcluster
+```
+
+Keep the worker running separately from Django's web server. The command installs PowerCRUD's recurring recovery job in the q2 schedule.
+
+## 2. Enable background work on the view
+
+```python
+from django.urls import include, path
+from neapolitan.views import CRUDView
 from powercrud.mixins import PowerCRUDAsyncMixin
 
+from .models import Book
 
-class ProjectCRUDView(PowerCRUDAsyncMixin, CRUDView):
-    # … existing configuration …
 
-    bulk_async = True                    # turn async on
-    bulk_min_async_records = 20          # threshold before queueing
-    bulk_async_conflict_checking = True  # enable lock checks
-```
+class BookView(PowerCRUDAsyncMixin, CRUDView):
+    model = Book
+    base_template_path = "catalogue/base.html"
+    use_htmx = True
+    use_modal = True
+    fields = ["title", "pages"]
+    bulk_fields = ["pages"]
+    bulk_async = True
+    bulk_min_async_records = 2
 
-- When a user selects >= `bulk_min_async_records`, the job is queued via django-q2.
-- Conflict checking prevents overlapping operations on the same objects.
-- Async is opt-in: inherit from `PowerCRUDAsyncMixin` (or add `AsyncMixin` yourself) and ensure `ASYNC_ENABLED=True` plus django-q2/Q_CLUSTER are configured.
-
----
-
-## 5. Use built-in persistence for background updates
-
-Coordinator-backed background bulk updates require PowerCRUD’s built-in persistence. Leave `bulk_update_persistence_backend_path` unset. To demonstrate custom persistence on a synchronous view, follow the [synchronous Books example](advanced/persistence_hooks_async_bulk.md).
-
----
-
-## 6. Expose the progress endpoint in project-level `urls.py`
-
-```python
-# urls.py
-from powercrud.async_manager import AsyncManager
 
 urlpatterns = [
-    AsyncManager.get_urlpatterns(),  # registers /powercrud/async/progress/ under powercrud namespace
-    # …
+    path("books/", include(BookView.get_urls())),
+    path("powercrud/", include("powercrud.urls")),
 ]
 ```
 
-The modal polls this endpoint automatically and stops once it receives HTTP 286.
+Leave `bulk_update_persistence_backend_path` unset for background updates. Use a [synchronous view](./advanced/persistence_hooks_async_bulk.md) when a bulk update needs custom persistence. If enabling background deletes, declare the affected [relationships](../task-coordinator/settings.md#django-settings) and follow the [guarded delete rules](../task-coordinator/running-jobs.md#4-delete-through-the-guard).
 
-!!! warning "Project Level Not App Level"
+## 3. Submit a job
 
-    Add this once in your **project-level** `urlpatterns` so Django registers the `powercrud` namespace. Do not also call `get_url()` separately; the include already exposes `/powercrud/async/progress/`.
+Select at least two rows and submit a Pages edit. Smaller selections run in the request. A queued edit opens a progress panel; completed jobs show the outcome there. The [optional dashboard](./async_dashboard.md) keeps application history after the panel closes.
 
----
+A user who may stop the job can choose **Request stop**. If the worker stops before committing, the panel reports **Stopped** and the protected writes roll back. If the write has already committed, it reports **Completed**. A request to stop is not a promise that the operation has stopped. See the [async reference](../reference/async.md) for access and polling.
 
-## 7. Understand the lifecycle
+To customize the job title in the progress panel and dashboard, override [`get_bulk_task_title()`](../reference/hooks.md#async-hooks-and-extension-points).
 
-1. **Launch** – The view reserves locks, creates a progress key, and enqueues `powercrud.tasks.bulk_update_task` or `bulk_delete_task`.
-2. **Worker** – The task runs inside `qcluster`, updates progress (e.g., `updating: 3/20`), and performs the write using built-in persistence.
-3. **Completion hook** – `powercrud.async_hooks.task_completion_hook` cleans up locks/progress and fires lifecycle events (which the dashboard manager consumes).
-4. **Cleanup command** – Run `python manage.py pcrud_cleanup_async` to reconcile retained execution evidence. Missing results or a failed lookup leave work uncertain and protected; use `--force-task TASK_KEY --reason "..."` only after reviewing the possible effects of a worker that may still be running.
+PowerCRUD checks access and row rules when the user submits the form. Before writing, the worker loads every selected record on the write database. If a record is missing, the whole job fails without changing the remaining records. Turning off `ASYNC_ENABLED` prevents new background submissions; it does not cancel jobs already queued. Leave the worker and coordinator configured while those jobs finish.
 
-You can run the cleanup manually or add `powercrud.schedules.cleanup_async_artifacts` to the qcluster schedule.
+??? example "Update related records from the model's save method"
 
----
+    If a background Pages edit also updates the book's genres, add the related records to the job before writing them. This example assumes a `Book.genres` relation and a `Genre.name` field. Adapt the update to your application's rules.
 
-## 8. Monitoring & troubleshooting
+    ```python
+    from django.conf import settings
+    from django.db import router, transaction
+    from powercrud.async_context import get_current_task, register_descendant_conflicts
 
-| Symptom | Likely fix |
-|---------|------------|
-| Modal keeps polling forever | Check qcluster logs; if the worker crashed, run `pcrud_cleanup_async`. |
-| “Conflict detected” message | Another async job holds locks on the same records; the dashboard shows the culprit. |
-| `ImproperlyConfigured` about cache | Ensure `CACHE_NAME` points to a shared backend (not LocMem/Dummy). |
-| Manager class errors | Confirm the manager path is importable and subclasses `AsyncManager`. |
-| `'powercrud' is not a registered namespace` | Include `AsyncManager.get_urlpatterns()` (or `powercrud.urls`) once in the project-level `urlpatterns`. |
-| `bulk_update_task() got an unexpected keyword argument 'manager_class'` | The worker is running an older PowerCRUD version—upgrade the package in the worker environment and restart `qcluster`. |
+    # Inside the Book model, with Genre imported from the same app.
+    def save(self, *args, using=None, **kwargs):
+        alias = using or router.db_for_write(type(self), instance=self)
+        with transaction.atomic(using=alias):
+            existing = self.pk is not None and not self._state.adding
+            guard = None
+            if existing and get_current_task() is None and getattr(
+                settings, "TASK_COORDINATOR_DATABASE_ALIAS", None
+            ):
+                from powercrud.async_manager import AsyncManager
+                from powercrud.task_coordinator.relationships import RelationshipGuard
 
-Whenever you change async settings, update PowerCRUD, or adjust cache configuration, restart the `qcluster` worker so it reloads the latest code and settings.
+                guard = RelationshipGuard(AsyncManager())
+                guard.lock(type(self), [self.pk])
+            genres = (
+                list(self.genres.using(alias).values_list("pk", flat=True))
+                if existing else []
+            )
+            if genres and get_current_task() is not None:
+                register_descendant_conflicts(Genre._meta.label, genres)
+            elif guard is not None:
+                guard.lock(Genre, genres)
+            super().save(*args, using=alias, **kwargs)
+            Genre.objects.using(alias).filter(pk__in=genres).update(
+                name=f"Updated with book {self.pk}"
+            )
+    ```
 
----
-
-## 9. Optional async task dashboard
-
-If you configured `ModelTrackingAsyncManager`, you already have basic dashboard persistence—[Async dashboard add-on](async_dashboard.md) dives into customising it. If you rolled your own manager, make sure lifecycle events (`create`, `progress`, `complete`, `fail`, `cleanup`) are handled or at least logged.
-
-Full command/reference details live in [configuration reference](../reference/config_options.md) and [management commands](../reference/mgmt_commands.md).
-
-### Try the sample Books workflow
-
-Use the configured sample app as **sample-manager** with a running worker. Select two or more disposable books, open **Bulk Edit**, and apply a new **Pages** value. Watch the queued acknowledgement and progress. The completion result stays open until you click **Close**. Confirm the refreshed rows and reopen the same result from **Async**.
-
-To see the custom validation example, open `/sample/sync-book/`, select **Bulk Validation Sample Book**, and set **Bestseller** to true. The synchronous form displays the validation reason and leaves the value unchanged.
-
-The sample queues selections of two or more books. Async-enabled views at their configured threshold report a queueing error if global enablement or required setup is missing. Below the threshold, the view runs synchronously. Setting `ASYNC_ENABLED = False` stops new launches while jobs already accepted can still be observed, finish, and release their reservations. Keep the worker and shared cache available while those jobs finish.
-
-## Key options
-
-| Setting | Default | Typical values | Purpose |
-|---------|---------|----------------|---------|
-| `bulk_async` | `False` | bool | Enable async queueing for bulk operations. |
-| `bulk_min_async_records` | `20` | int | Threshold before a job is queued instead of run synchronously. |
-| `bulk_async_conflict_checking` | `True` | bool | Guard against overlapping operations. |
-| `bulk_update_persistence_backend_path` | `None` | import path string | Optional: route bulk update persistence through a worker-safe backend. |
-| `bulk_update_persistence_backend_config` | `None` | dict | Optional config payload passed to the backend constructor. |
-| `POWERCRUD_SETTINGS["ASYNC_ENABLED"]` | `False` | bool | Global master switch for async features. |
-
-### Database write protection
-
-Built-in background bulk updates and deletes use the coordinator database to guard the write transaction and its declared descendants. Ownership is checked before writes and before commit. If the worker loses ownership, the transaction rolls back.
-| `CACHE_NAME` | `'default'` | cache alias | Cache used for locks and progress. |
-| `CONFLICT_TTL`, `PROGRESS_TTL` | `3600`, `7200` | seconds | TTLs for lock/progress entries. |
-| `CLEANUP_GRACE_PERIOD` | `86400` | seconds | How long to keep tasks in the active set. |
-| `MAX_TASK_DURATION` | `3600` | seconds | Consider tasks “stuck” after this time. |
-| `CLEANUP_SCHEDULE_INTERVAL` | `300` | seconds | Suggested interval when scheduling cleanup jobs. |
-| `ASYNC_MANAGER_DEFAULT` / `async_manager_class_path` | manager path | string | Optional: point at `ModelTrackingAsyncManager` (or a subclass) when you add dashboard persistence. |
-
-_Details for each option live in the [configuration reference](../reference/config_options.md)._ 
-
----
-
-## Next steps
-
-- **Handle nested workflows** – If child objects do extra work during `save()` while a parent task runs async, call `skip_nested_async()` and `register_descendant_conflicts()` (see [Async Manager](./async_manager.md)) so descendant IDs share the same lock instead of spawning new jobs. The sample project’s `Book.save()` illustrates the pattern.
-- Need a refresher on the underlying helpers? Revisit [Async Manager](async_manager.md).
-- Ready to surface lifecycle data? Continue with [Async dashboard add-on](async_dashboard.md).
-
-### Request checks and worker input
-
-The web request checks the selection, row permissions, workflow rules, and relation values before queueing. Access is decided at submission. A record that leaves the request user's scope while the job waits can still be processed. If the worker cannot load every selected record when the job starts, it fails before calling persistence.
-
-## Job titles
-
-PowerCRUD describes new bulk jobs with the operation, field labels and selected count, for example “Bulk edit genres and pages on 1,000 books.” Override `get_bulk_task_title(*, operation, selected_count, field_labels)` on the view to supply application wording. The same title is available in the queue acknowledgement and optional [task history](async_dashboard.md).
+    For a Pages edit on an existing book, each path updates the same genres. The background writer passes its alias and adds the genres to the job's reservation. An ordinary save resolves the alias through Django when needed and uses the same PowerCRUD coordinator namespace as the job. If your project uses a custom manager or namespace, use that same manager for the ordinary guard. Keep the parent and related updates in one transaction; a failure rolls both back.

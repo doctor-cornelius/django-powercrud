@@ -32,7 +32,7 @@ def read_pending_task(manager, task_name):
     config = manager.get_coordination_config()
     if config.database_alias is None:
         return None, None
-    from task_coordinator.models import PendingAccess
+    from powercrud.task_coordinator.models import PendingAccess
 
     return PendingAccess.objects.using(config.database_alias).filter(
         namespace=config.key_namespace, task_key=task_name,

@@ -10,14 +10,14 @@ def protected_relationships(settings, monkeypatch, client, record_property):
     """Enable the normal PowerCRUD factory and the sample relationship graph."""
     from django.apps import apps
     from django.db.backends.postgresql.psycopg_any import IsolationLevel
-    from task_coordinator.models import CoordinationLock
+    from powercrud.task_coordinator.models import CoordinationLock
 
     if connection.vendor != "postgresql":
         pytest.skip("Database coordination requires PostgreSQL")
     record_property("postgresql_version", connection.pg_version)
     record_property("database_driver", f"{connection.Database.__name__} {connection.Database.__version__}")
     monkeypatch.setitem(connection.settings_dict, "OPTIONS", {"isolation_level": IsolationLevel.READ_COMMITTED})
-    assert not apps.is_installed("task_coordinator.write_guard"), "Replacement coverage must run with WriteGuard absent"
+    assert not apps.is_installed("powercrud.task_coordinator.write_guard"), "Replacement coverage must run with WriteGuard absent"
     with connection.cursor() as cursor:
         cursor.execute("SHOW transaction_isolation")
         isolation, = cursor.fetchone()
@@ -56,10 +56,10 @@ def test_scalar_source_lock_reuse(protected_relationships, client, monkeypatch, 
     from powercrud.mixins.bulk_mixin.operation_mixin import OperationMixin
     from sample.models import Author, Book
     from sample.views import BookCRUDView
-    from task_coordinator.context import get_current_task
-    from task_coordinator.database_execution import request_stop
-    from task_coordinator.models import AttemptGate, Execution
-    from task_coordinator.relationships import RelationshipGuard
+    from powercrud.task_coordinator.context import get_current_task
+    from powercrud.task_coordinator.database_execution import request_stop
+    from powercrud.task_coordinator.models import AttemptGate, Execution
+    from powercrud.task_coordinator.relationships import RelationshipGuard
 
     monkeypatch.setattr("sample.models.time", SimpleNamespace(sleep=lambda _: None))
     monkeypatch.setattr(BookCRUDView, "bulk_update_persistence_backend_path", None)
@@ -191,15 +191,221 @@ def test_protected_ordinary_delete_cascades_through_and_set_null(protected_relat
 
 
 @pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("fail_later_batch", [False, True])
+def test_protected_delete_batches_exact_links(protected_relationships, client, fail_later_batch):
+    """Exercise actual Collector batches, signals and transaction rollback."""
+    from datetime import date
+
+    from django.db.models.signals import post_delete, pre_delete
+    from sample.models import Author, Book, Genre
+
+    selected = Author.objects.create(name="Selected")
+    retained = Author.objects.create(name="Retained")
+    book, other = Book.objects.bulk_create([
+        Book(author=author, title=author.name, isbn=str(index), published_date=date.today(), pages=20)
+        for index, author in enumerate((selected, retained))
+    ])
+    book_id, other_id = book.pk, other.pk
+    genres = Genre.objects.bulk_create([Genre(name=f"Genre {n}") for n in range(501)])
+    through = Book.genres.through
+    through.objects.bulk_create([
+        *(through(book=book, genre=genre) for genre in genres),
+        through(book=other, genre=genres[0]),
+    ])
+    original = set(through.objects.values_list("pk", "book_id", "genre_id"))
+    batches = []
+    events = []
+
+    def before(sender, instance, using, **kwargs):
+        """Observe the selected Book before its cascade."""
+        events.append(("pre", instance.pk, using))
+
+    def after(sender, instance, using, **kwargs):
+        """Observe the selected Book after its cascade."""
+        events.append(("post", instance.pk, using))
+
+    def observe(execute, sql, params, many, context):
+        """Fail on the second link DELETE after the first has executed."""
+        if sql.startswith("DELETE") and through._meta.db_table in sql:
+            assert '"book_id"' in sql and '"id"' in sql, "The mutation must retain the parent predicate and verified IDs"
+            batches.append(len(params))
+            if fail_later_batch and len(batches) == 2:
+                assert through.objects.filter(book_id=book_id).count() == 1, "The first batch must have executed"
+                raise RuntimeError("Injected later batch failure")
+        return execute(sql, params, many, context)
+
+    pre_delete.connect(before, sender=Book)
+    post_delete.connect(after, sender=Book)
+    try:
+        with connection.execute_wrapper(observe):
+            url = reverse("sample:author-delete", args=[selected.pk])
+            if fail_later_batch:
+                with pytest.raises(RuntimeError, match="Injected later batch failure"):
+                    client.post(url)
+            else:
+                response = client.post(url)
+                assert response.status_code == 302, "The protected delete must succeed"
+    finally:
+        pre_delete.disconnect(before, sender=Book)
+        post_delete.disconnect(after, sender=Book)
+
+    assert batches == [501, 2], "Both bounded statements must count the original parent bind"
+    expected = original if fail_later_batch else {row for row in original if row[1] == other_id}
+    assert set(through.objects.values_list("pk", "book_id", "genre_id")) == expected, "Exactly the expected links must survive"
+    expected_books = {book_id, other_id} if fail_later_batch else {other_id}
+    assert set(Book.objects.values_list("pk", flat=True)) == expected_books, "Exactly the expected Books must survive"
+    expected_events = [("pre", book_id, "default")]
+    if not fail_later_batch:
+        expected_events.append(("post", book_id, "default"))
+    assert events == expected_events, "Only the selected Book may emit Collector signals in order"
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("relation", ["author", "favorite_genre", "book"])
+def test_protected_delete_respects_pre_delete_reassignment(protected_relationships, client, relation):
+    """Keep deferred operations scoped to rows still matching after pre_delete."""
+    from datetime import date
+
+    from django.db.models.signals import pre_delete
+    from sample.models import Author, Book, Genre, Profile
+
+    author, other_author = Author.objects.bulk_create([Author(name="First"), Author(name="Second")])
+    genre, other_genre = Genre.objects.bulk_create([Genre(name="First"), Genre(name="Second")])
+    book, other_book = Book.objects.bulk_create([
+        Book(author=owner, title=owner.name, isbn=str(index), published_date=date.today(), pages=20)
+        for index, owner in enumerate((author, other_author))
+    ])
+    profile = Profile.objects.create(author=author, nickname="Protected", favorite_genre=genre)
+    link = Book.genres.through.objects.create(book=book, genre=genre)
+    parent, replacement, child, route = {
+        "author": (author, other_author, profile, "sample:author-delete"),
+        "favorite_genre": (genre, other_genre, profile, "sample:genre-delete"),
+        "book": (book, other_book, link, "sample:bigbook-delete"),
+    }[relation]
+
+    def reassign(sender, instance, using, **kwargs):
+        """Move the verified child away before the deferred statement runs."""
+        type(child).objects.using(using).filter(pk=child.pk).update(**{relation: replacement.pk})
+
+    pre_delete.connect(reassign, sender=type(parent))
+    try:
+        response = client.post(reverse(route, args=[parent.pk]))
+    finally:
+        pre_delete.disconnect(reassign, sender=type(parent))
+    assert response.status_code == 302, "The protected delete must succeed"
+    child.refresh_from_db()
+    assert getattr(child, f"{relation}_id") == replacement.pk, "The reassigned child must survive with its new parent"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_protected_delete_budgets_two_relationship_predicates(protected_relationships, monkeypatch):
+    """Budget both FK predicates while preserving the verified union across batches."""
+    from django.db import models
+    from django.test.utils import isolate_apps
+    from powercrud.async_manager import AsyncManager
+    from sample.models import Book
+    from powercrud.task_coordinator.relationships import RelationshipGuard, _GuardedCollector
+
+    with isolate_apps():
+        class LinkedBooks(models.Model):
+            """Represent a child that the Collector can reach through either parent field."""
+
+            first = models.ForeignKey(Book, models.CASCADE, related_name="+")
+            second = models.ForeignKey(Book, models.CASCADE, related_name="+")
+
+            class Meta:
+                app_label = "sample"
+
+        fields = [LinkedBooks._meta.get_field(name) for name in ("first", "second")]
+        parents = [Book(pk=pk) for pk in range(1, 1001)]
+        collector = _GuardedCollector(using="default")
+        sources = collector.get_del_batches(parents, fields)
+        assert [len(batch) for batch in sources] == [500, 500], "Each pair of IN lists must fit the source budget"
+        querysets = [collector.related_objects(LinkedBooks, fields, batch) for batch in sources]
+        ids = set(range(1, 502))
+        guard = RelationshipGuard(AsyncManager())
+        monkeypatch.setattr(type(querysets[0]), "values_list", lambda *args, **kwargs: ids)
+        batches = list(guard._verified_batches(querysets, {LinkedBooks: ids}, fixed_binds=1))
+        bind_counts = [len(batch.query.get_compiler(using="default").as_sql()[1]) for batch in batches]
+        assert bind_counts == [1500, 1001] * 2, "Each mutation must retain its source predicate and fit the total budget"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_protected_two_fk_delete_preserves_verified_union(settings):
+    """A signal can move a verified row between selected source batches."""
+    from django.db import models
+    from django.db.models.signals import pre_delete
+    from django.test.utils import isolate_apps
+    from powercrud.async_manager import AsyncManager
+    from powercrud.task_coordinator.models import CoordinationLock
+    from powercrud.task_coordinator.relationships import RelationshipGuard
+
+    if connection.vendor == "postgresql":
+        from django.db.backends.postgresql.psycopg_any import IsolationLevel
+
+        connection.settings_dict["OPTIONS"]["isolation_level"] = IsolationLevel.READ_COMMITTED
+    elif settings.SETTINGS_MODULE != "tests.settings_sqlserver":
+        pytest.skip("Requires the PostgreSQL or SQL Server acceptance database")
+    settings.TASK_COORDINATOR_DATABASE_ALIAS = "default"
+    CoordinationLock.objects.get_or_create(pk=1)
+
+    with isolate_apps("sample"):
+        class DeleteParent(models.Model):
+            """Parent selected for a guarded bulk delete."""
+
+            class Meta:
+                app_label = "sample"
+
+        class DeleteChild(models.Model):
+            """A child with two routes to the same parent model."""
+
+            first = models.ForeignKey(DeleteParent, models.CASCADE, related_name="+")
+            second = models.ForeignKey(DeleteParent, models.CASCADE, related_name="+")
+
+            class Meta:
+                app_label = "sample"
+
+        with connection.schema_editor() as editor:
+            editor.create_model(DeleteParent)
+            editor.create_model(DeleteChild)
+        try:
+            for _ in range(1001):
+                DeleteParent.objects.create()
+            *selected, retained = DeleteParent.objects.order_by("pk").values_list("pk", flat=True)
+            moved = DeleteChild.objects.create(first_id=selected[0], second_id=retained)
+            kept = DeleteChild.objects.create(first_id=retained, second_id=retained)
+
+            def reassign(sender, instance, using, **kwargs):
+                """Move the child into the other selected source batch."""
+                if instance.pk == selected[0]:
+                    DeleteChild.objects.using(using).filter(pk=moved.pk).update(first_id=selected[-1])
+
+            guard = RelationshipGuard(AsyncManager())
+            guard.fields = [DeleteChild._meta.get_field(name) for name in ("first", "second")]
+            pre_delete.connect(reassign, sender=DeleteParent)
+            try:
+                with transaction.atomic():
+                    assert guard.delete(DeleteParent, selected) == 1000, "All selected parents must be deleted"
+            finally:
+                pre_delete.disconnect(reassign, sender=DeleteParent)
+            assert list(DeleteParent.objects.values_list("pk", flat=True)) == [retained], "The unselected parent must survive"
+            assert list(DeleteChild.objects.values_list("pk", flat=True)) == [kept.pk], "Only the unrelated child may survive"
+        finally:
+            with connection.schema_editor() as editor:
+                editor.delete_model(DeleteChild)
+                editor.delete_model(DeleteParent)
+
+
+@pytest.mark.django_db(transaction=True)
 def test_protected_delete_refuses_owned_child_and_undeclared_targets(protected_relationships, settings, client):
     """Keep the real POST from mutating any row when protection cannot be established."""
     from datetime import date
     from django.utils import timezone
     from powercrud.async_manager import AsyncManager
     from sample.models import Author, Book
-    from task_coordinator.database_execution import prepare_execution, request_stop
-    from task_coordinator.database_resources import resource_key
-    from task_coordinator.types import ExecutionRef, TaskIdentity
+    from powercrud.task_coordinator.database_execution import prepare_execution, request_stop
+    from powercrud.task_coordinator.database_resources import resource_key
+    from powercrud.task_coordinator.types import ExecutionRef, TaskIdentity
 
     author = Author.objects.create(name="Owned parent")
     book = Book.objects.create(author=author, title="Owned book", isbn="2222222222", published_date=date.today(), pages=20)
@@ -225,7 +431,7 @@ def test_cooperating_writer_moves_between_locked_parents(protected_relationships
     """Use the same parent-lock API from a standalone persistence transaction."""
     from powercrud.async_manager import AsyncManager
     from sample.models import Author, Profile
-    from task_coordinator.relationships import RelationshipGuard
+    from powercrud.task_coordinator.relationships import RelationshipGuard
 
     old = Author.objects.create(name="Old parent")
     new = Author.objects.create(name="New parent")
@@ -313,7 +519,7 @@ def test_real_bulk_delete_commits_with_coordinator_marker(protected_relationship
     from django_q.worker import worker
     from sample.models import Author, Profile
     from sample.views import AuthorCRUDView
-    from task_coordinator.models import AttemptGate, Execution, Resource
+    from powercrud.task_coordinator.models import AttemptGate, Execution, Resource
 
     monkeypatch.setattr(AuthorCRUDView, "bulk_delete", True, raising=False)
     authors = [Author.objects.create(name=f"Bulk delete author {index}") for index in range(2)]
@@ -362,7 +568,7 @@ def test_database_authors_stop_uses_durable_state(protected_relationships, clien
     from django_q.worker import worker
     from powercrud.async_manager import AsyncManager
     from sample.models import Author, Genre
-    from task_coordinator.models import AttemptGate, Execution, Resource
+    from powercrud.task_coordinator.models import AttemptGate, Execution, Resource
 
     authors = [Author.objects.create(name=f"Stop boundary author {index}") for index in range(2)]
     genre = Genre.objects.create(name="Stop boundary genre")
@@ -490,9 +696,9 @@ def test_ordinary_edit_wins_against_overlapping_reservation(protected_relationsh
     from django.utils import timezone
     from powercrud.async_manager import AsyncManager
     from sample.models import Genre
-    from task_coordinator.database_execution import prepare_execution
-    from task_coordinator.database_resources import ResourceContention, resource_key
-    from task_coordinator.types import ExecutionRef, TaskIdentity
+    from powercrud.task_coordinator.database_execution import prepare_execution
+    from powercrud.task_coordinator.database_resources import ResourceContention, resource_key
+    from powercrud.task_coordinator.types import ExecutionRef, TaskIdentity
 
     first = Genre.objects.create(name="Before ordinary edit")
     second = Genre.objects.create(name="Disjoint")
@@ -555,8 +761,8 @@ def test_reparent_and_through_creation_refuse_a_locked_destination(protected_rel
     from django.db import connections
     from powercrud.async_manager import AsyncManager
     from sample.models import Author, Genre, Profile
-    from task_coordinator.database_resources import ResourceContention
-    from task_coordinator.relationships import RelationshipGuard
+    from powercrud.task_coordinator.database_resources import ResourceContention
+    from powercrud.task_coordinator.relationships import RelationshipGuard
 
     source = Author.objects.create(name="Source parent")
     destination = Author.objects.create(name="Destination parent")
@@ -603,8 +809,8 @@ def test_real_bulk_m2m_change_rolls_back_on_parent_contention(protected_relation
     from django_q.worker import worker
     from powercrud.async_manager import AsyncManager
     from sample.models import Author, Genre
-    from task_coordinator.models import AttemptGate, Execution, Resource
-    from task_coordinator.relationships import RelationshipGuard
+    from powercrud.task_coordinator.models import AttemptGate, Execution, Resource
+    from powercrud.task_coordinator.relationships import RelationshipGuard
 
     authors = Author.objects.bulk_create([Author(name=f"M2M author {index}") for index in range(size)])
     old = Genre.objects.create(name="Existing link")
@@ -613,7 +819,7 @@ def test_real_bulk_m2m_change_rolls_back_on_parent_contention(protected_relation
     chosen = proposed
     originals = [old] * size
     if size > 500:
-        from task_coordinator.database_resources import resource_key
+        from powercrud.task_coordinator.database_resources import resource_key
 
         originals = Genre.objects.bulk_create([Genre(name=f"Existing genre {index}") for index in range(size)])
         prefix = AsyncManager().conflict_model_prefix
@@ -677,8 +883,8 @@ def test_bulk_foreign_key_preparation_guards_writes(protected_relationships, cli
     from sample.models import Author, Book, Genre
     from sample.views import BookCRUDView
     from sample.async_manager import SampleAsyncManager
-    from task_coordinator.models import AttemptGate, Execution, Resource
-    from task_coordinator.relationships import RelationshipGuard
+    from powercrud.task_coordinator.models import AttemptGate, Execution, Resource
+    from powercrud.task_coordinator.relationships import RelationshipGuard
 
     monkeypatch.setattr("sample.models.time", SimpleNamespace(sleep=lambda _: None))
     monkeypatch.setattr(BookCRUDView, "bulk_update_persistence_backend_path", None)
@@ -794,7 +1000,7 @@ def test_fk_batch_protects_old_parent_when_clearing_nullable_field(protected_rel
     """Clearing a nullable FK still requires protection of its existing target."""
     from sample.async_manager import SampleAsyncManager
     from sample.models import Author, Genre, Profile
-    from task_coordinator.relationships import RelationshipGuard
+    from powercrud.task_coordinator.relationships import RelationshipGuard
 
     parent = Genre.objects.create(name="Original")
     author = Author.objects.create(name="Author")
@@ -818,9 +1024,9 @@ def test_mixed_batch_combines_targets_after_chunked_discovery(protected_relation
 
     from sample.async_manager import SampleAsyncManager
     from sample.models import Author, Book, Genre
-    from task_coordinator.database_execution import StopRequested
-    from task_coordinator.database_resources import ResourceContention
-    from task_coordinator.relationships import RelationshipGuard
+    from powercrud.task_coordinator.database_execution import StopRequested
+    from powercrud.task_coordinator.database_resources import ResourceContention
+    from powercrud.task_coordinator.relationships import RelationshipGuard
 
     old, new = Author.objects.bulk_create([Author(name=name) for name in ("Old", "New")])
     existing, proposed = Genre.objects.bulk_create([Genre(name=name) for name in ("Existing", "Proposed")])
@@ -891,8 +1097,8 @@ def test_mixed_batch_combines_targets_after_chunked_discovery(protected_relation
 def test_bulk_launch_preflight_respects_resource_bind_budget(monkeypatch, held_key, keys, expected_queries):
     """Bound the launch query, including the EXISTS projection, and short-circuit."""
     from powercrud.mixins.async_mixin import _has_held_bulk_resources
-    from task_coordinator import database_resources
-    from task_coordinator.models import Resource
+    from powercrud.task_coordinator import database_resources
+    from powercrud.task_coordinator.models import Resource
 
     monkeypatch.setattr(database_resources, "RESOURCE_STATEMENT_BINDS", 3)
     Resource.objects.bulk_create([

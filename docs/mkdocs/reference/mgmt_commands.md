@@ -531,48 +531,24 @@ See [Styling & Tailwind](../guides/styling_tailwind.md) for more details.
 
 ---
 
-## `pcrud_cleanup_async` - Cleanup Async Artifacts
-
-Remove stale locks, progress keys, and dashboard rows left behind by completed or abandoned async tasks.
-
-### Usage
+## `pcrud_install_recovery_schedule` {#pcrud_install_recovery_schedule}
 
 ```bash
-# Human-readable summary
+python manage.py pcrud_install_recovery_schedule
+```
+
+Run this after applying q2 migrations. It installs or repairs the PowerCRUD recovery schedule and preserves the next run on an existing row. Enable the q2 scheduler and resolve duplicate schedule rows before running it. If Django reports `powercrud.W002`, check these conditions on the database that stores the q2 schedule.
+
+## `pcrud_cleanup_async` - Cleanup Async Artifacts
+
+```bash
 python manage.py pcrud_cleanup_async
-
-# Structured output for scripts/monitoring
 python manage.py pcrud_cleanup_async --json
-
-# Force cleanup one unresolved task after reviewing its possible effects
-python manage.py pcrud_cleanup_async --force-task TASK_KEY --reason "worker confirmed stopped"
 ```
 
-### Behaviour
+Check the results for cleaned, skipped, uncertain and failed work. Use [the recovery guide](../task-coordinator/when-things-go-wrong.md) to investigate a job that still holds records.
 
-- Cleanup and reconciliation remain available when `POWERCRUD_SETTINGS["ASYNC_ENABLED"]` is `False`; that setting disables new launches.
-- Inspects active and indexed task identities, using retained terminal and q2 execution evidence before releasing resources. Missing results or lookup failures leave execution uncertain.
-- Removes conflict locks and progress entries when safe, then calls the configured async manager’s `cleanup_dashboard_data`. Interrupted cleanup remains discoverable for retry.
-- Returns successful, resumed, already completed, skipped, uncertain, and failed outcomes in text or JSON.
-- `--force-task` targets one retained task key and requires a nonblank `--reason`. Force cleanup may release protection while the worker is still running, and that worker may already have changed application data. Scheduled cleanup never forces tasks.
-
-### Example summary
-
-```
-PowerCRUD Async Cleanup Summary
-Active tasks inspected: 3
-
-Cleaned 2 task(s):
-  - 9f2b... (completed successfully) [locks=5, progress=1, dashboard=1]
-  - 174c... (completed with failure) [locks=3, progress=1, dashboard=1]
-
-Skipped 1 active task(s):
-  - 2cd0...: task still running
-```
-
-Use the JSON mode to feed the data into logging or alerting pipelines.
-
----
+For a reviewed intervention, target one task key with `--force-task` and supply a nonblank `--reason`. The separate audited release requires `--release-despite-unknown-effects` and `--actor`. See [Authorize a release](../task-coordinator/when-things-go-wrong.md#last-resort-force-cleanup) before using the override.
 
 ## `pcrud_help` - Open Documentation
 

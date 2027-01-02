@@ -343,7 +343,7 @@ class OperationMixin:
             )
             with write_transaction:
                 if manager is not None:
-                    from task_coordinator.relationships import RelationshipGuard
+                    from powercrud.task_coordinator.relationships import RelationshipGuard
 
                     guard = RelationshipGuard(manager, protect=task.protect_resources if protected else None)
                     check_write_checkpoint()
@@ -447,7 +447,7 @@ class OperationMixin:
                 reusable_source_ids = set(locked_source_ids) if task and task.database_write is not None else set()
                 guard = None
                 if manager is not None:
-                    from task_coordinator.relationships import RelationshipGuard
+                    from powercrud.task_coordinator.relationships import RelationshipGuard
 
                     guard = RelationshipGuard(manager, protect=task.protect_resources if protected else None)
                     guard.lock(queryset.model, self._get_bulk_update_selected_ids(queryset))
@@ -528,7 +528,7 @@ class OperationMixin:
                                 value = change["value"]
                                 foreign_keys[field] = None if value in (None, "", "null") else value
                         if not foreign_keys and not many_to_many and obj.pk in reusable_source_ids:
-                            from task_coordinator.database_execution import check_attempt
+                            from powercrud.task_coordinator.database_execution import check_attempt
 
                             guard.check_route(type(obj), instance=obj)
                             reservation = task.lease.reservations

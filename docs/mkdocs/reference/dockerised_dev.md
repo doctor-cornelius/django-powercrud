@@ -71,8 +71,7 @@ The development environment consists of five main services:
     **📦 Redis Cache (`redis`)**
 
     - In-memory data store for caching and session management
-    - Available for `django-q2` backend if specified
-    - Future-ready for Celery task queue integration
+    - Shares live progress across web and worker processes; the sample uses q2’s database queue
     - Password-protected for security
     - Exposes port 6379
 
@@ -94,7 +93,6 @@ The development environment consists of five main services:
 
 - **Session Storage**: Test session-based features like bulk selections
 - **Caching**: Evaluate caching strategies for large datasets
-- **Future Celery Support**: Ready for background task processing
 
 ### 3. **Asset Pipeline Isolation**
 
@@ -279,11 +277,9 @@ REDIS_PASSWORD=redis_password_dev
 - Transaction isolation testing
 - Async query execution with proper connection handling
 
-### Future Celery Integration
+### Background job settings
 
-- Redis already configured as message broker
-- Container architecture ready for Celery workers
-- Separate containers for different worker types
+The sample uses PostgreSQL for coordination and q2’s ORM queue. See [Bulk Editing (Async)](../guides/bulk_edit_async.md) for the app setup and worker commands.
 
 ## Troubleshooting
 

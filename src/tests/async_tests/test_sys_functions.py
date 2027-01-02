@@ -57,8 +57,8 @@ class TestSingleRecordConflicts(AsyncManagerTestMixin, TestCase):
 
     def test_check_for_conflicts_single_pk(self):
         """Recognize a durable resource owned by background work."""
-        from task_coordinator.database_resources import resource_key
-        from task_coordinator.models import Resource
+        from powercrud.task_coordinator.database_resources import resource_key
+        from powercrud.task_coordinator.models import Resource
 
         book = self._make_book("Async Test")
         model_name = f"{book._meta.app_label}.{book._meta.model_name}"

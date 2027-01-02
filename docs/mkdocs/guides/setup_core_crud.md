@@ -300,7 +300,7 @@ This is the quickest way to add filters. Use the dedicated [Filtering](filtering
 
 What happens at a high level:
 
-- With no `filterset_fields`, the list loads without generated filters. Sorting and pagination still work.
+- With no `filterset_fields`, the list loads without generated filters. Sorting and pagination still work. When a positive query-string page is beyond the last available page, the list shows the last page and corrects the URL. An HTMX response uses `HX-Replace-Url`; an ordinary request redirects.
 - `filterset_fields` asks PowerCRUD to build ordinary `django-filter` controls for those fields.
 - Leave `default_filterset_fields` unset to show every allowed filter. Set it to a smaller subset to keep the rest in **Add filter**.
 - Typed queryset annotations can be filters when the active queryset exposes the same `annotate(...)` name.

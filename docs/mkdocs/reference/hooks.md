@@ -42,7 +42,7 @@ If you want step-by-step walkthroughs rather than contracts, start with the adva
     | `async_task_lifecycle()` | Use this when you want async tasks to trigger project-specific side effects such as dashboard rows, audit entries, notifications, or cleanup logic. |
     | `BulkUpdatePersistenceBackend.persist_bulk_update()` | Use this when async bulk update needs to go through app-level write orchestration without depending on a live CRUD view instance. |
     | `resolve_bulk_update_persistence_backend()` | Resolve the configured import path into a concrete bulk update persistence backend instance. |
-    | `AsyncManager.resolve_manager()` | This lets workers and completion hooks find the same manager class your launch site configured, so custom lifecycle behavior stays consistent outside the request. |
+    | `AsyncManager.resolve_manager()` | Legacy resolver. Inside a running worker use `get_current_task().manager`. |
 
 ---
 
@@ -63,13 +63,13 @@ Keep the older override only when it is doing something broader than persistence
 - changing request/response flow
 - changing template context or UI behavior
 
-Upgrade notes:
+Scope of the persistence hooks:
 
 - `persist_single_object()` covers normal create/update forms and inline row update, but not delete flows.
 - `persist_bulk_update()` is the sync bulk-update hook only. Bulk delete remains separate.
 - `BulkUpdatePersistenceBackend` can encapsulate custom synchronous bulk persistence. A synchronous view using database coordination must preserve the guarded write path. [Synchronous Books example](../guides/advanced/persistence_hooks_async_bulk.md)
 - Live CRUD view instances are not passed into async workers.
-- Built-in single delete now redisplays cleanly when `model.delete()` raises `ValidationError`, but delete still has no persistence hook equivalent to `persist_single_object()`.
+- Single delete redisplays validation errors from `model.delete()` on the ordinary path and `before_protected_delete()` on the guarded path. Delete has no persistence hook equivalent to `persist_single_object()`.
 
 ---
 
@@ -576,7 +576,7 @@ Related docs:
                 report_error(task_name, kwargs.get("result"))
     ```
 
-- Related docs: [Async Manager](../guides/async_manager.md#5-lifecycle-hooks), [Async architecture & reference](./async.md)
+- Related docs: [Async Manager](../guides/async_manager.md#lifecycle-hooks), [Async architecture & reference](./async.md)
 
 ### `BulkUpdatePersistenceBackend.persist_bulk_update()`
 
@@ -621,20 +621,24 @@ Related docs:
 ### `resolve_bulk_update_persistence_backend()`
 
 - Purpose: Resolve the configured import path into a concrete bulk update persistence backend instance.
-- When it is called: By PowerCRUD's sync bulk path and async bulk worker when backend configuration is present.
+- When it is called: By the synchronous bulk path when configured. Coordinated background updates use the built-in writer.
 - Signature: `resolve_bulk_update_persistence_backend(backend_path, *, config=None)`
 - Default behavior: Returns `DefaultBulkUpdatePersistenceBackend` when no backend path is configured.
 - Related docs: [Bulk editing (async)](../guides/bulk_edit_async.md), [Async architecture & reference](./async.md)
 
-### `AsyncManager.resolve_manager()`
+### Worker manager and progress access
 
-- Purpose: This lets workers and completion hooks find the same manager class your launch site configured, so custom lifecycle behavior stays consistent outside the request.
-- When it is called: During async task execution and completion handling.
-- Signature: `AsyncManager.resolve_manager(manager_class_path, config=None)`
-- Default behavior: Resolves the configured manager class path and falls back to `AsyncManager` if resolution fails.
-- Related docs: [Async Manager](../guides/async_manager.md), [Async architecture & reference](./async.md)
+Inside a worker, use `get_current_task().manager` from `powercrud.async_context`. The [Async Manager example](../guides/async_manager.md#launch-and-observe-a-custom-job) shows how to publish progress using that manager.
 
-Keep the full async operational detail in the dedicated async docs:
+Override `grant_async_task_access(request, identity, action)` to allow a user other than the launch owner to view progress or request Stop. Return `True` for the permitted action. Override `get_async_progress_details(request, identity, observation)` to return a small, approved JSON detail object. See [Access to task progress](./async.md#access-to-task-progress) for the route and permission rules.
 
-- [Async Manager](../guides/async_manager.md)
-- [Async architecture & reference](./async.md)
+For synchronous bulk persistence with a configured coordinator, set `database_cooperating_bulk_persistence = True` only if your override uses the cooperating writer and protects affected records and relationships in the same transaction. The flag does not acquire protection. A guarded delete uses `before_protected_delete()` for custom model validation and does not call the model's custom `delete()` body.
+
+
+### `get_bulk_task_title(*, operation, selected_count, field_labels)`
+
+Return the title for the job shown in progress and history. The default uses the operation, selected count, and affected field labels.
+
+### `async_queue_waiting_for_commit(request, task_name, selected_ids)`
+
+Return the pending-progress response when launch must wait for the enclosing database transaction. Keep the task key and progress route in any replacement response so the panel can follow the job after commit.

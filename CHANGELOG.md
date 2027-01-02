@@ -6,16 +6,6 @@ During the `0.x` series, breaking changes can occur, although we try to minimise
 
 Version numbers below correspond to published git tags. The more important releases include a little extra narrative and upgrade context; smaller patch releases remain deliberately brief. For full detail between any two versions, use the GitHub compare view for the matching tags.
 
-## Unreleased
-
-- **Fix (Books demos)**: background bulk updates use built-in persistence on both Books screens. The custom validation demo runs synchronously at `/sample/sync-book/`. Projects upgrading from 0.9.18 must remove custom persistence backends from coordinator-backed background views or move their custom writes to a synchronous view.
-
-- **Fix (bulk updates)**: synchronous bulk updates reject many-to-many through tables routed to a different database because those writes cannot share the bulk transaction.
-
-- **Documentation (async)**: provide a runnable custom job example and clarify launch enablement, status, and cleanup.
-
-- **Feature (async)**: add customisable bulk job titles and show saved outcomes in the sample dashboard.
-
 ## 0.9.19 (2027-01-01)
 - **Fix (install)**: improve clean installs and bulk diagnostics
 - **Fix (crud)**: preserve selection review compatibility

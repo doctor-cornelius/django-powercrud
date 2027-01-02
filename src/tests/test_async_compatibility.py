@@ -8,8 +8,8 @@ from django.urls import URLPattern, URLResolver
 
 from powercrud.async_manager import AsyncManager
 from powercrud.async_manager import AsyncConfigurationError, AsyncDisabledError
-from task_coordinator.config import CoordinatorConfig
-from task_coordinator.reconstruction import current_binding
+from powercrud.task_coordinator.config import CoordinatorConfig
+from powercrud.task_coordinator.reconstruction import current_binding
 
 
 def format_dashboard_user(user):
@@ -21,7 +21,7 @@ def _capturing_q2_submit(execution_id):
     """Return a q2 test seam that emits the real adapter pre-enqueue receiver."""
     def submit(func, *args, **kwargs):
         """Prepare a minimal task dictionary and run the registered capture path."""
-        from task_coordinator.q2 import _pre_enqueue
+        from powercrud.task_coordinator.q2 import _pre_enqueue
 
         q_options = kwargs.get("q_options") or {}
         task = {
@@ -117,15 +117,15 @@ class TestAsyncCompatibility(TestCase):
         import pickle
 
         from powercrud._coordinator.q2 import task_completion_hook as legacy_hook
-        from task_coordinator import TaskCoordinator
-        from task_coordinator.q2 import task_completion_hook
-        from task_coordinator.types import BusinessOutcome
+        from powercrud.task_coordinator import TaskCoordinator
+        from powercrud.task_coordinator.q2 import task_completion_hook
+        from powercrud.task_coordinator.types import BusinessOutcome
 
         manager = AsyncManager()
         task_key = "pre-extraction-task"
         cache_key = f"powercrud:async:task:{task_key}"
         config = manager.get_coordination_config().to_snapshot()
-        from task_coordinator.models import Execution
+        from powercrud.task_coordinator.models import Execution
 
         identity_data = {
             "version": 1,
@@ -160,15 +160,15 @@ class TestAsyncCompatibility(TestCase):
         from django_q import signals
 
         installed_apps = list(settings.INSTALLED_APPS)
-        if not apps.is_installed("task_coordinator"):
-            installed_apps.append("task_coordinator.apps.CoordinatorConfig")
+        if not apps.is_installed("powercrud.task_coordinator"):
+            installed_apps.append("powercrud.task_coordinator.apps.CoordinatorConfig")
 
         with override_settings(INSTALLED_APPS=installed_apps):
             for name in ("pre_enqueue", "pre_execute", "post_execute_in_worker", "post_execute"):
                 with self.subTest(signal=name):
                     responses = getattr(signals, name).send(sender=None, task={})
                     self.assertEqual(
-                        sum(receiver.__module__ == "task_coordinator.q2" for receiver, _ in responses),
+                        sum(receiver.__module__ == "powercrud.task_coordinator.q2" for receiver, _ in responses),
                         1,
                         f"Combined app startup must register the coordinator {name} receiver once.",
                     )
@@ -196,7 +196,7 @@ class TestAsyncCompatibility(TestCase):
         mock_task = type(
             "MockTask", (), {"name": "test_hook_task", "id": "mock_id", "success": True}
         )()
-        with patch("task_coordinator.q2.task_model"):
+        with patch("powercrud.task_coordinator.q2.task_model"):
             try:
                 task_completion_hook(mock_task)
                 hook_callable = True
@@ -241,8 +241,8 @@ class TestAsyncCompatibility(TestCase):
     def test_public_tracking_types_and_mro_remain_compatible(self):
         """Public tracking keeps the same config object and public manager ancestry."""
         from powercrud.async_dashboard import AsyncDashboardConfig, ModelTrackingAsyncManager
-        from task_coordinator.tracking import AsyncDashboardConfig as CoreConfig
-        from task_coordinator.tracking import ModelTrackingMixin
+        from powercrud.task_coordinator.tracking import AsyncDashboardConfig as CoreConfig
+        from powercrud.task_coordinator.tracking import ModelTrackingMixin
 
         self.assertIs(AsyncDashboardConfig, CoreConfig)
         self.assertTrue(issubclass(ModelTrackingAsyncManager, AsyncManager))
@@ -252,7 +252,7 @@ class TestAsyncCompatibility(TestCase):
     def test_public_context_and_descendant_helper_keep_legacy_behavior(self):
         """Public context exports share the core context and bind the public base manager."""
         from powercrud.async_context import TaskContext, task_context, get_current_task, register_descendant_conflicts
-        from task_coordinator.context import TaskContext as CoreTaskContext, get_current_task as core_get_current_task
+        from powercrud.task_coordinator.context import TaskContext as CoreTaskContext, get_current_task as core_get_current_task
 
         self.assertIs(TaskContext, CoreTaskContext, "Public context must re-export the same dataclass")
 
@@ -294,7 +294,7 @@ class TestAsyncCompatibility(TestCase):
         import uuid
 
         task_key = str(uuid.uuid4())
-        with patch("task_coordinator.q2.async_task", side_effect=_capturing_q2_submit("execution-id")) as enqueue:
+        with patch("powercrud.task_coordinator.q2.async_task", side_effect=_capturing_q2_submit("execution-id")) as enqueue:
             returned = AsyncManager().launch_async_task(lambda value: value, "payload", task_key)
         self.assertEqual(returned, task_key)
         self.assertEqual(enqueue.call_args.args[1], "payload")
@@ -347,12 +347,12 @@ class TestAsyncCompatibility(TestCase):
         values = ["ABCDEFAB-CDEF-4ABC-8DEF-ABCDEFABCDEF", "abcdefabcdef4abc8defabcdefabcdef", "{abcdefab-cdef-4abc-8def-abcdefabcdef}"]
         manager = AsyncManager()
         for index, value in enumerate(values):
-            with self.subTest(value=value), patch("task_coordinator.q2.async_task", side_effect=_capturing_q2_submit(f"exec-{index}")) as enqueue:
+            with self.subTest(value=value), patch("powercrud.task_coordinator.q2.async_task", side_effect=_capturing_q2_submit(f"exec-{index}")) as enqueue:
                 returned = manager.launch_async_task("worker", "payload", value)
                 self.assertEqual(returned, value, "Valid trailing UUID text must remain byte-for-byte unchanged")
                 self.assertEqual(enqueue.call_args.args, ("worker", "payload"), "Only the final UUID argument is consumed")
                 self.assertEqual(enqueue.call_args.kwargs["task_name"], value, "Transport identity must retain the original spelling")
-        with patch("task_coordinator.q2.async_task", return_value="exec") as enqueue:
+        with patch("powercrud.task_coordinator.q2.async_task", return_value="exec") as enqueue:
             with self.assertRaisesRegex(AsyncConfigurationError, "task_key must be a non-empty string"):
                 manager.launch_async_task("worker", values[0], task_key="")
         enqueue.assert_not_called()
@@ -363,7 +363,7 @@ class TestAsyncCompatibility(TestCase):
 
         manager = AsyncManager()
         literal_uuid = str(uuid.uuid4())
-        with patch("task_coordinator.q2.async_task", side_effect=_capturing_q2_submit("alias-exec")) as enqueue:
+        with patch("powercrud.task_coordinator.q2.async_task", side_effect=_capturing_q2_submit("alias-exec")) as enqueue:
             returned = manager.launch_async_task(
                 "worker", literal_uuid, task_key="same-key", task_name="same-key",
                 q_options={"task_name": "same-key"},
@@ -376,7 +376,7 @@ class TestAsyncCompatibility(TestCase):
         import uuid
         import warnings
 
-        with patch("task_coordinator.q2.async_task", side_effect=_capturing_q2_submit("warn-exec")):
+        with patch("powercrud.task_coordinator.q2.async_task", side_effect=_capturing_q2_submit("warn-exec")):
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always", DeprecationWarning)
                 AsyncManager().launch_async_task("worker", "payload", str(uuid.uuid4()))
@@ -385,7 +385,7 @@ class TestAsyncCompatibility(TestCase):
     def test_conflicting_q_options_task_name_fails_before_reservation(self):
         """A q2 task-name alias cannot silently diverge from the logical key."""
         manager = AsyncManager()
-        with patch("task_coordinator.q2.async_task") as enqueue:
+        with patch("powercrud.task_coordinator.q2.async_task") as enqueue:
             with self.assertRaisesRegex(AsyncConfigurationError, "task_key conflicts"):
                 manager.launch_async_task(
                     "worker", task_key="logical-key", q_options={"task_name": "other-key"},
@@ -397,7 +397,7 @@ class TestAsyncCompatibility(TestCase):
     def test_public_launch_rejects_conflicting_manager_and_task_alias_metadata(self):
         """Caller metadata cannot contradict the selected manager or logical key."""
         manager = AsyncManager()
-        with patch("task_coordinator.q2.async_task") as enqueue:
+        with patch("powercrud.task_coordinator.q2.async_task") as enqueue:
             with self.assertRaisesRegex(AsyncConfigurationError, "task_key conflicts"):
                 manager.launch_async_task("application.worker", task_key="logical", task_name="other")
             with self.assertRaisesRegex(AsyncConfigurationError, "Caller manager metadata conflicts"):
@@ -409,11 +409,11 @@ class TestAsyncCompatibility(TestCase):
 
     def test_falsey_preparation_ids_reject_legacy_launch_before_reserving(self):
         """An invalid ID in a prepared q2 envelope fails before cache reservation."""
-        from task_coordinator.exceptions import SubmissionRejected
+        from powercrud.task_coordinator.exceptions import SubmissionRejected
 
         manager = AsyncManager()
         for execution_id in (None, "", False, 0):
-            with self.subTest(execution_id=execution_id), patch("task_coordinator.q2.async_task", side_effect=_capturing_q2_submit(execution_id)):
+            with self.subTest(execution_id=execution_id), patch("powercrud.task_coordinator.q2.async_task", side_effect=_capturing_q2_submit(execution_id)):
                 with self.assertRaisesRegex(SubmissionRejected, "execution identifier"):
                     manager.launch_async_task("worker", task_key="rejected", conflict_ids={"sample.Book": {987654}})
                 self.assertIsNone(manager.get_progress("rejected"), "Failed enqueue must remove progress")
@@ -422,7 +422,7 @@ class TestAsyncCompatibility(TestCase):
 
     def test_falsey_or_mismatched_return_preserves_legacy_launch_state(self):
         """A valid prepared envelope may already have been delivered when q2 returns."""
-        from task_coordinator.exceptions import SubmissionUncertain
+        from powercrud.task_coordinator.exceptions import SubmissionUncertain
 
         manager = AsyncManager()
         for index, returned in enumerate((None, "", False, 0, "different-id")):
@@ -435,7 +435,7 @@ class TestAsyncCompatibility(TestCase):
                 prepare(*args, **kwargs)
                 return returned
 
-            with self.subTest(returned=returned), patch("task_coordinator.q2.async_task", side_effect=submit):
+            with self.subTest(returned=returned), patch("powercrud.task_coordinator.q2.async_task", side_effect=submit):
                 with self.assertRaises(SubmissionUncertain):
                     manager.launch_async_task("worker", task_key=task_key, conflict_ids=conflicts)
                 self.assertIsNotNone(manager.get_task_identity(task_key), "A possibly accepted task remains retained")
@@ -447,7 +447,7 @@ class TestAsyncCompatibility(TestCase):
         from types import SimpleNamespace
 
         queue_settings = SimpleNamespace()
-        with patch("task_coordinator.q2.settings", queue_settings):
+        with patch("powercrud.task_coordinator.q2.settings", queue_settings):
             manager = AsyncManager()
             queue_settings.Q_CLUSTER = {"timeout": 123}
             self.assertIs(manager.qcluster_settings, queue_settings.Q_CLUSTER, "Settings must be read lazily")
@@ -526,7 +526,7 @@ class TestAsyncCompatibility(TestCase):
         manager = ModelTrackingAsyncManager(config={
             "record_model_path": "sample.AsyncTaskRecord", "format_user": format_dashboard_user,
         })
-        with patch("task_coordinator.q2.async_task", side_effect=_capturing_q2_submit("formatter-execution")):
+        with patch("powercrud.task_coordinator.q2.async_task", side_effect=_capturing_q2_submit("formatter-execution")):
             key = manager.launch_async_task("application.worker", task_key="formatter")
         identity, restored = manager.reconstruct_task_manager(key)
         self.assertEqual(identity.manager.config["format_user"], f"{__name__}.format_dashboard_user")
@@ -539,7 +539,7 @@ class TestAsyncCompatibility(TestCase):
         manager = ModelTrackingAsyncManager(config={
             "record_model_path": "sample.AsyncTaskRecord", "format_user": lambda user: user,
         })
-        with patch("task_coordinator.q2.async_task") as enqueue:
+        with patch("powercrud.task_coordinator.q2.async_task") as enqueue:
             with self.assertRaisesRegex(AsyncConfigurationError, "format_user.*importable module-level"):
                 manager.launch_async_task("application.worker")
         enqueue.assert_not_called()
@@ -547,7 +547,7 @@ class TestAsyncCompatibility(TestCase):
     def test_background_bulk_launch_refuses_custom_persistence(self):
         """Reject custom background persistence before publishing a delivery."""
         manager = AsyncManager()
-        with patch("task_coordinator.q2.async_task") as enqueue:
+        with patch("powercrud.task_coordinator.q2.async_task") as enqueue:
             with self.assertRaisesRegex(AsyncConfigurationError, "A custom persistence backend cannot be used for background bulk updates"):
                 manager.launch_async_task(
                     "powercrud.tasks.bulk_update_task", "sample.Book", [], None,
@@ -557,8 +557,8 @@ class TestAsyncCompatibility(TestCase):
 
     def test_public_explicit_executor_wins_over_construction_binding(self):
         """Optional public dependencies must use None-only selection precedence."""
-        from task_coordinator.q2 import Q2Adapter
-        from task_coordinator.reconstruction import construction_scope
+        from powercrud.task_coordinator.q2 import Q2Adapter
+        from powercrud.task_coordinator.reconstruction import construction_scope
 
         class FalseyExecutor(Q2Adapter):
             """Keep executor presence distinct from its boolean value."""

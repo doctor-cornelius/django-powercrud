@@ -19,10 +19,10 @@ PowerCRUD extends [Neapolitan](https://github.com/carltongibson/neapolitan)’s 
   HTMX responses, modal forms, inline row editing, and filter sidebars are configured through class attributes rather than custom templates.
 
 - **Bulk operations that scale**  
-  Start synchronously with selection persistence and validation controls, then opt into async queueing with conflict locks, progress polling, and an optional dashboard when jobs run longer.
+  Start synchronously with selection persistence and validation controls, then opt into background jobs with database reservations, progress polling, and an optional dashboard when jobs run longer.
 
 - **One async toolkit everywhere**  
-  The async manager, conflict handling, and progress API are reusable from admin actions, management commands, or bespoke launch sites so background work behaves consistently.
+  The async manager is reusable from admin actions and management commands. PowerCRUD uses the standalone Task Coordinator to run and track background bulk jobs.
 
 - **Batteries included**  
   Sample app, Docker dev stack, management commands, Tailwind safelist tooling, and a maintained pytest/Playwright suite keep the project teachable and testable.
@@ -34,7 +34,7 @@ See the [full documentation](https://doctor-cornelius.github.io/django-powercrud
 - HTMX-enabled CRUD views with modal create/edit/delete flows.
 - Inline row editing with dependency-aware widgets, lock checks, and permission guards.
 - Bulk edit/delete with selection persistence and an optional async path.
-- Async infrastructure: conflict locks, progress cache, django-q2 workers, cleanup command, optional dashboard persistence.
+- Background jobs: django-q2 workers, database reservations, live progress and optional dashboard history.
 - Filtering, sorting, and pagination helpers backed by tuned templates.
 - First-party presentation packs: built-in DaisyUI and maintained Bootstrap 5 templates, assets, and widget presentation.
 - Independent template packs: a tested public contract for authors to create and publish another framework integration.
@@ -135,7 +135,7 @@ class ProjectAsyncCRUDView(PowerCRUDAsyncMixin, CRUDView):
     async_manager_class_path = "myapp.async_manager.AppAsyncManager"
 ```
 
-Here async queueing is explicit: you opt in by using `PowerCRUDAsyncMixin`, enabling `bulk_async`, setting `POWERCRUD_SETTINGS["ASYNC_ENABLED"] = True`, and configuring django-q2 (`django_q` in `INSTALLED_APPS`, `Q_CLUSTER`, a running worker, and a shared cache). Selections below the configured threshold run synchronously. Direct manager launches also require global enablement.
+Install `django-powercrud[async]` and follow the [background setup guide](https://doctor-cornelius.github.io/django-powercrud/guides/bulk_edit_async/) for the coordinator database, Django apps, and q2 worker. Selections below the configured threshold run synchronously.
 
 ## Getting Started
 

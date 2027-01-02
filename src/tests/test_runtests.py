@@ -83,7 +83,7 @@ def test_coordinator_selection_overrides_inherited_consumer_settings(tmp_path):
     """Coordinator routing always uses its independent configuration and data."""
     result, log = _run_runtests(
         tmp_path,
-        "--suite", "coordinator", "--pytest", "packages/django-task-coordinator/tests/coordinator_tests/test_suite_isolation.py",
+        "--suite", "coordinator", "--pytest", "src/coordinator_tests/test_suite_isolation.py",
         inherited_settings="tests.settings",
     )
     assert result.returncode == 0, "Coordinator test routing should succeed"
@@ -93,7 +93,7 @@ def test_coordinator_selection_overrides_inherited_consumer_settings(tmp_path):
 
 def test_coordinator_path_inference_accepts_plain_and_dot_paths(tmp_path):
     """Coordinator ownership should be inferred from normalized focused paths."""
-    for path in ("packages/django-task-coordinator/tests/coordinator_tests/test_suite_isolation.py", "./packages/django-task-coordinator/tests/coordinator_tests/test_suite_isolation.py"):
+    for path in ("src/coordinator_tests/test_suite_isolation.py", "./src/coordinator_tests/test_suite_isolation.py"):
         result, log = _run_runtests(tmp_path, path)
         assert result.returncode == 0, "Plain focused coordinator invocation should succeed"
         assert "pytest|coordinator_tests.settings|.test-artifacts/coverage/coordinator/.coverage|" in log, "Dot-prefixed coordinator path should select isolated settings"
@@ -101,7 +101,7 @@ def test_coordinator_path_inference_accepts_plain_and_dot_paths(tmp_path):
 
 def test_coordinator_directory_path_is_inferred(tmp_path):
     """Selecting the coordinator directory itself should select its suite."""
-    result, log = _run_runtests(tmp_path, "--pytest", "./packages/django-task-coordinator/tests/coordinator_tests")
+    result, log = _run_runtests(tmp_path, "--pytest", "./src/coordinator_tests")
     assert result.returncode == 0, "Coordinator directory routing should succeed"
     assert "-c pytest-coordinator.ini" in log, "Coordinator directory should use coordinator pytest configuration"
 
@@ -141,7 +141,7 @@ def test_runner_rejects_mixed_suite_paths_before_pytest(tmp_path):
     """One pytest process must not combine tests that require different settings."""
     result, log = _run_runtests(
         tmp_path,
-        "--pytest", "packages/django-task-coordinator/tests/coordinator_tests/test_suite_isolation.py", "src/tests/test_async_compatibility.py",
+        "--pytest", "src/coordinator_tests/test_suite_isolation.py", "src/tests/test_async_compatibility.py",
     )
     assert result.returncode != 0, "Mixed suite paths should be rejected"
     assert "cannot mix coordinator and PowerCRUD" in result.stdout, "Rejection should explain suite ownership"
@@ -205,7 +205,7 @@ def test_consumer_directory_excludes_minimal_settings_module(tmp_path, mode, pat
         assert "python|" not in log and "npm|" not in log, "Directory collection must skip preflight and assets"
 
 
-@pytest.mark.parametrize("path", ["packages/django-task-coordinator/tests/../tests/coordinator_tests/", "packages/django-task-coordinator/tests/./coordinator_tests/"])
+@pytest.mark.parametrize("path", ["src/coordinator_tests/../coordinator_tests/", "src/./coordinator_tests/"])
 def test_equivalent_coordinator_directories_infer_owned_settings(tmp_path, path):
     """Directory normalization should infer actual ownership before selecting settings."""
     result, log = _run_runtests(tmp_path, path, inherited_settings="tests.settings_bootstrap")
@@ -349,7 +349,7 @@ def test_all_suite_rejects_focused_paths(tmp_path):
 def test_focused_suites_keep_distinct_coverage_files(tmp_path):
     """Focused coordinator and consumer runs must select independent data files."""
     coordinator, coordinator_log = _run_runtests(
-        tmp_path, "--suite", "coordinator", "--pytest", "packages/django-task-coordinator/tests/coordinator_tests/test_suite_isolation.py",
+        tmp_path, "--suite", "coordinator", "--pytest", "src/coordinator_tests/test_suite_isolation.py",
     )
     consumer, consumer_log = _run_runtests(
         tmp_path, "--suite", "powercrud", "--pytest", "src/tests/test_async_compatibility.py",
@@ -405,6 +405,6 @@ def test_runner_propagates_pytest_failure_status(tmp_path):
     """A pytest failure must remain a failing runtests exit status."""
     result, _ = _run_runtests(
         tmp_path,
-        "--suite", "coordinator", "--pytest", "packages/django-task-coordinator/tests/coordinator_tests/test_suite_isolation.py", pytest_exit=7,
+        "--suite", "coordinator", "--pytest", "src/coordinator_tests/test_suite_isolation.py", pytest_exit=7,
     )
     assert result.returncode == 7, "runtests should return the pytest failure status unchanged"

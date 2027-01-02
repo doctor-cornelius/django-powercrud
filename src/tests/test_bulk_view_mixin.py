@@ -16,7 +16,7 @@ from django.test import RequestFactory, TestCase
 
 from powercrud.mixins.async_mixin import AsyncMixin
 from powercrud.async_manager import AsyncManager
-from task_coordinator.exceptions import SubmissionRejected, SubmissionUncertain
+from powercrud.task_coordinator.exceptions import SubmissionRejected, SubmissionUncertain
 from powercrud.async_progress import progress_view
 from powercrud.mixins.bulk_mixin.metadata_mixin import MetadataMixin
 from powercrud.mixins.bulk_mixin.operation_mixin import OperationMixin
@@ -543,7 +543,7 @@ def test_async_bulk_update_submits_pickle_safe_field_metadata(rf, monkeypatch):
             captured["kwargs"] = kwargs
 
     manager = CapturingManager()
-    monkeypatch.setattr("task_coordinator.database_execution.validate_database_alias", lambda alias: None)
+    monkeypatch.setattr("powercrud.task_coordinator.database_execution.validate_database_alias", lambda alias: None)
     monkeypatch.setattr(view, "get_async_manager", lambda: manager)
     monkeypatch.setattr(view, "get_async_manager_class_path", lambda: "sample.Manager")
     monkeypatch.setattr(view, "get_async_manager_config", lambda: None)
@@ -605,7 +605,7 @@ def test_bulk_submission_runs_only_after_commit(rf, monkeypatch, settings, delet
     view = HarnessView(request)
     settings.TASK_COORDINATOR_DATABASE_ALIAS = Book.objects.db
     manager = AsyncManager()
-    monkeypatch.setattr("task_coordinator.database_execution.validate_database_alias", lambda alias: None)
+    monkeypatch.setattr("powercrud.task_coordinator.database_execution.validate_database_alias", lambda alias: None)
     task_key = manager.generate_task_name()
     alias = Book.objects.db
     observed = []
@@ -1464,7 +1464,7 @@ def test_async_refusal_leaves_no_launch_state(
 
     from django.contrib.auth import get_user_model
     from django_q.models import OrmQ, Task
-    from task_coordinator.models import Execution, PendingAccess, Resource
+    from powercrud.task_coordinator.models import Execution, PendingAccess, Resource
 
     book, other = review_records
     alias = Book.objects.db

@@ -80,7 +80,7 @@ def test_should_process_async_does_not_fall_back_when_q2_is_unavailable(monkeypa
 
 def test_async_bulk_configuration_error_precedes_conflict_check(monkeypatch):
     """Setup errors are rendered before conflict checks or either CRUD branch."""
-    from task_coordinator.exceptions import AsyncDisabledError
+    from powercrud.task_coordinator.exceptions import AsyncDisabledError
 
     for delete_selected in (True, False):
         captured = {}
@@ -113,7 +113,7 @@ def test_async_bulk_configuration_error_precedes_conflict_check(monkeypatch):
 
 def _stub_async_database_preflight(monkeypatch):
     """Observe the launch payload without reserving rows or connecting to a database."""
-    monkeypatch.setattr("task_coordinator.database_execution.validate_database_alias", lambda alias: None)
+    monkeypatch.setattr("powercrud.task_coordinator.database_execution.validate_database_alias", lambda alias: None)
     monkeypatch.setattr("powercrud.mixins.async_mixin._has_held_bulk_resources", lambda alias, keys: False)
     monkeypatch.setattr(
         "powercrud.mixins.async_mixin.transaction.get_connection",

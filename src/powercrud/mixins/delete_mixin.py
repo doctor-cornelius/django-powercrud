@@ -51,7 +51,7 @@ class DeleteMixin:
         """Delete an authorized record and render model validation refusals."""
         try:
             if getattr(self, "_database_post_alias", None):
-                from task_coordinator.relationships import RelationshipGuard
+                from powercrud.task_coordinator.relationships import RelationshipGuard
 
                 RelationshipGuard(self.get_async_manager()).delete(type(self.object), {self.object.pk})
             else:

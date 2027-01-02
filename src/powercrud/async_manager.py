@@ -16,24 +16,21 @@ from powercrud.conf import DEFAULTS, get_powercrud_setting
 from powercrud._async_dependency import (
     AsyncConfigurationError,
     AsyncDisabledError,
-    coordinator_available,
-    require_coordinator,
+    require_q2,
 )
+from powercrud.task_coordinator import TaskCoordinator
+from powercrud.task_coordinator.config import CoordinatorConfig as CoreCoordinatorConfig
+from powercrud.task_coordinator.q2 import Q2Adapter
+from powercrud.task_coordinator.reconstruction import construct_manager, current_binding
+from powercrud.task_coordinator.types import ManagerSpec, TaskCall
 
-if coordinator_available:
-    from task_coordinator import TaskCoordinator
-    from task_coordinator.config import CoordinatorConfig as CoreCoordinatorConfig
-    from task_coordinator.q2 import Q2Adapter
-    from task_coordinator.reconstruction import construct_manager, current_binding
-    from task_coordinator.types import ManagerSpec, TaskCall
 
-    @dataclass(frozen=True, kw_only=True)
-    class CoordinatorConfig(CoreCoordinatorConfig):
-        """Preserve the configuration defaults of the PowerCRUD public export."""
+@dataclass(frozen=True, kw_only=True)
+class CoordinatorConfig(CoreCoordinatorConfig):
+    """Preserve the configuration defaults of the PowerCRUD public export."""
 
-        key_namespace: str = "powercrud"
-else:
-    TaskCoordinator = object
+    key_namespace: str = "powercrud"
+
 
 log = logging.getLogger(__name__)
 
@@ -65,7 +62,6 @@ class AsyncManager(TaskCoordinator):
 
     def __init__(self, *, coordination_config=None, executor=None):
         """Build a public manager with an explicit or translated configuration."""
-        require_coordinator()
         try:
             self._probe_timeout_ms = get_powercrud_setting(
                 "QCLUSTER_PROBE_TIMEOUT_MS", DEFAULTS["QCLUSTER_PROBE_TIMEOUT_MS"]
@@ -107,6 +103,11 @@ class AsyncManager(TaskCoordinator):
                 "Async task launches are disabled; set POWERCRUD_SETTINGS['ASYNC_ENABLED'] = True."
             )
         return enabled
+
+    def validate_async_configuration(self, *, call=None, options=None):
+        """Check the optional q2 dependency before validating launch settings."""
+        require_q2()
+        return super().validate_async_configuration(call=call, options=options)
 
     def launch_async_task(
         self,
@@ -245,7 +246,6 @@ class AsyncManager(TaskCoordinator):
     @classmethod
     def resolve_manager(cls, manager_class_path, config=None):
         """Resolve an explicit manager path without hiding invalid metadata."""
-        require_coordinator()
         if not manager_class_path:
             return cls()
         binding = current_binding()
@@ -316,6 +316,5 @@ __all__ = [
     "AsyncConfigurationError",
     "AsyncDisabledError",
     "AsyncManager",
+    "CoordinatorConfig",
 ]
-if coordinator_available:
-    __all__.append("CoordinatorConfig")

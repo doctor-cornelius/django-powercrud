@@ -11,7 +11,7 @@ def recovery_schedule_defaults():
     """Return the q2 row settings for database recovery."""
     from django.conf import settings
     from django_q.models import Schedule
-    from task_coordinator.config import database_timing
+    from powercrud.task_coordinator.config import database_timing
 
     interval = database_timing(getattr(settings, "POWERCRUD_SETTINGS", {}).get("CONFLICT_TTL", 3600))["RECOVERY_INTERVAL"]
     minutes, seconds = divmod(interval, 60)
@@ -51,8 +51,8 @@ def check_recovery_schedule(app_configs=None, **kwargs):
         message = f"The q2 recovery schedule could not be checked on {alias!r}."
     return [Warning(
         message,
-        hint="Apply q2 migrations, enable the default q2 scheduler and run install_recovery_schedule. Resolve duplicate schedule rows first.",
-        id="powercrud.W001",
+        hint="Apply q2 migrations, enable the default q2 scheduler and run pcrud_install_recovery_schedule. Resolve duplicate schedule rows first.",
+        id="powercrud.W002",
     )]
 
 

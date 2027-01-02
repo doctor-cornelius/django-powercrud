@@ -13,8 +13,8 @@ from django.utils import timezone
 from powercrud.async_manager import AsyncManager
 from powercrud.async_progress import can_access_task, progress_view, requester
 from django.test import override_settings
-from task_coordinator.config import CoordinatorConfig
-from task_coordinator.types import ExecutionRef, TaskIdentity
+from powercrud.task_coordinator.config import CoordinatorConfig
+from powercrud.task_coordinator.types import ExecutionRef, TaskIdentity
 
 
 class AsyncManagerTestMixin:
@@ -38,7 +38,7 @@ class AsyncManagerTestMixin:
                  "requester": [self.user._meta.label_lower, str(self.user.pk)], **locator},
             ),
         )
-        from task_coordinator.models import Execution
+        from powercrud.task_coordinator.models import Execution
 
         Execution.objects.create(
             pk=execution_id, namespace=self.async_manager.get_coordination_config().key_namespace,
@@ -140,7 +140,7 @@ class TestProgressPolling(AsyncManagerTestMixin, TestCase):
 
     def test_poll_uses_matching_reservation_when_progress_counter_is_missing(self):
         """The modal stays live while the matching job waits or runs without a progress payload."""
-        from task_coordinator.models import Execution
+        from powercrud.task_coordinator.models import Execution
 
         identity = self._retain_identity(self.task_name, "missing-progress", state="queued", lease_managed=True)
         self.async_manager.remove_progress_key(self.task_name)
@@ -177,7 +177,7 @@ class TestProgressPolling(AsyncManagerTestMixin, TestCase):
 
     def test_database_pending_access_requires_matching_principal_and_row(self):
         """A pending submission's owner is resolved from the active database transaction."""
-        from task_coordinator.models import PendingAccess
+        from powercrud.task_coordinator.models import PendingAccess
 
         config = CoordinatorConfig(enabled=True, key_namespace="pending-test", database_alias="default")
         manager = AsyncManager(coordination_config=config)
@@ -199,7 +199,7 @@ class TestProgressPolling(AsyncManagerTestMixin, TestCase):
         """A polling grant and a missing CSRF token both leave admission open."""
         from django.middleware.csrf import get_token
         from django.urls import reverse
-        from task_coordinator.models import Execution
+        from powercrud.task_coordinator.models import Execution
 
         identity = self._retain_identity(
             self.task_name, "queued", state="queued", lease_managed=True,
@@ -248,9 +248,9 @@ class TestProgressPolling(AsyncManagerTestMixin, TestCase):
     def test_delegation_and_approved_details(self):
         """Grant access independently for each action and filter raw worker output."""
         delegate = get_user_model().objects.create_user(username="delegate")
-        from task_coordinator.models import Execution
-        from task_coordinator.state import terminal_snapshot
-        from task_coordinator.types import BusinessOutcome, Completion
+        from powercrud.task_coordinator.models import Execution
+        from powercrud.task_coordinator.state import terminal_snapshot
+        from powercrud.task_coordinator.types import BusinessOutcome, Completion
 
         task_id = self.task_name
         identity = self._retain_identity(task_id, "delegate-outcome", state="closed")
@@ -289,7 +289,7 @@ class TestProgressPolling(AsyncManagerTestMixin, TestCase):
 
     def test_temporary_submission_owner_can_poll(self):
         """Owner-bound deferred submission status remains readable before enqueue."""
-        from task_coordinator.models import PendingAccess
+        from powercrud.task_coordinator.models import PendingAccess
 
         PendingAccess.objects.create(
             namespace=self.async_manager.get_coordination_config().key_namespace,
@@ -329,7 +329,7 @@ class TestProgressFactory(TestCase):
         """The bound factory must control polling even when logical keys match."""
         user = get_user_model().objects.create_user(username="factory-owner")
         for manager, execution_id in ((self.first, "factory-first-exec"), (self.second, "factory-second-exec")):
-            from task_coordinator.models import Execution
+            from powercrud.task_coordinator.models import Execution
 
             identity = TaskIdentity(
                 "shared-key", manager.get_manager_spec(), manager.get_coordination_config().to_snapshot(),

@@ -40,7 +40,7 @@ The sample app includes four interconnected models that showcase different relat
     - `isbn_empty` GeneratedField for complex database expressions
     - `uneditable_field` for testing non-editable fields
     - Custom `clean()` and `save()` methods
-    - Delayed `delete()` method for async testing
+    - Guarded delete validation via `before_protected_delete()`
     - Properties with custom display names
     - Unique constraint on `title` + `author`
 
@@ -517,12 +517,7 @@ The `Book` sample includes a separate update-guard demo on the busier inline-edi
 - The built-in Edit action renders disabled with a tooltip reason.
 - Inline-editable cells stay visible but render as disabled affordances with the same reason, so the sample shows both update surfaces together on a screen that already exercises inline editing.
 
-The same `Book` screen now also includes a bulk-validation demo:
-
-- If a selected row is titled `Bulk Validation Sample Book`, `BookBulkUpdateService` rejects a sample bulk `bestseller=true` update.
-- If the selection stays below `bulk_min_async_records`, PowerCRUD re-renders the bulk edit modal with the handled error payload instead of treating the result as a server failure.
-- If the selection reaches the async threshold, the queued task fails instead and the sample async dashboard shows the failure state.
-- That makes `BookCRUDView` the sample app reference for shared sync/async bulk persistence wiring plus the current difference between sync modal errors and async task-level failures.
+Open `/sample/sync-book/` for the custom bulk-validation example. Select **Bulk Validation Sample Book** and try to set **Bestseller** to true. The view displays the rejection in the modal without writing or queuing a job. Both background Books views use the built-in writer.
 
 ### ProfileCRUDView alignment and queryset demo
 
@@ -689,7 +684,7 @@ The top-left sample login menu includes a viewer and manager:
 ### Feature Testing
 
 - **Bulk Operations**: Test edit/delete on multiple books with validation
-- **Async Processing**: Book deletion includes artificial delay for async testing  
+- **Background Processing**: the Books views can queue built-in bulk edits and deletes
 - **Complex Relationships**: M2M genres, ForeignKey authors, OneToOne profiles
 - **Field Types**: Generated fields, boolean displays, date formatting
 

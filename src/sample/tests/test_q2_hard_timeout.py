@@ -50,9 +50,9 @@ def _run_cluster():
 
     from django.core.management import call_command
     from sample.models import Book
-    from task_coordinator import q2
-    from task_coordinator.context import get_current_task
-    from task_coordinator.database_execution import DatabaseLeaseReservations
+    from powercrud.task_coordinator import q2
+    from powercrud.task_coordinator.context import get_current_task
+    from powercrud.task_coordinator.database_execution import DatabaseLeaseReservations
 
     case = config["case"]
     ready = Path(os.environ["POWERCRUD_HARD_KILL_READY"])
@@ -100,8 +100,8 @@ else:
     from sample.async_manager import SampleAsyncManager
     from sample.models import AsyncTaskRecord, Author, Book
     from sample.tests.test_async_samples import _login_sample_manager
-    from task_coordinator.database_execution import read_execution_evidence, request_stop
-    from task_coordinator.models import Attempt, AttemptGate, CoordinationLock, Execution, Resource
+    from powercrud.task_coordinator.database_execution import read_execution_evidence, request_stop
+    from powercrud.task_coordinator.models import Attempt, AttemptGate, CoordinationLock, Execution, Resource
     from unittest.mock import patch
 
     class UncoveredTimeoutManager(SampleAsyncManager):

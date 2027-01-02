@@ -258,8 +258,8 @@ class SampleAsyncContextDemoTests(TestCase):
 
     def test_sample_record_conflict_clears_after_task_releases_reservation(self):
         """Reject the same edit while locked and save it after release."""
-        from task_coordinator.database_resources import resource_key
-        from task_coordinator.models import Resource
+        from powercrud.task_coordinator.database_resources import resource_key
+        from powercrud.task_coordinator.models import Resource
 
         self.enterContext(self.settings(TASK_COORDINATOR_DATABASE_ALIAS="default"))
         _login_sample_manager(self.client)
@@ -964,7 +964,7 @@ class SampleBookBulkLifecycleTests(TransactionTestCase):
         """Use the supported database route for a live Books delivery."""
         from django.db import connection
         from psycopg import IsolationLevel
-        from task_coordinator.models import CoordinationLock
+        from powercrud.task_coordinator.models import CoordinationLock
 
         if connection.vendor != "postgresql":
             self.skipTest("This automated Books delivery test is verified only on PostgreSQL.")
@@ -1001,9 +1001,9 @@ class SampleBookBulkLifecycleTests(TransactionTestCase):
         """Publish a covered rollback, release it, and refuse its late ORM copy."""
         from datetime import timedelta
         from django.db.models.functions import Now
-        from task_coordinator.database_execution import claim_execution, recover_expired_attempt, request_stop
-        from task_coordinator.models import Attempt, AttemptGate, Execution, Resource
-        from task_coordinator.retirement import retire_execution
+        from powercrud.task_coordinator.database_execution import claim_execution, recover_expired_attempt, request_stop
+        from powercrud.task_coordinator.models import Attempt, AttemptGate, Execution, Resource
+        from powercrud.task_coordinator.retirement import retire_execution
         from django.utils import timezone
 
         books = [self._book("First timed-out book"), self._book("Second timed-out book")]
@@ -1068,9 +1068,9 @@ class SampleBookBulkLifecycleTests(TransactionTestCase):
         from datetime import timedelta
         from django.db.models.functions import Now
         from django.utils import timezone
-        from task_coordinator.database_execution import claim_execution, guarded_attempt
-        from task_coordinator.models import Attempt, Execution, Resource
-        from task_coordinator.retirement import retire_execution
+        from powercrud.task_coordinator.database_execution import claim_execution, guarded_attempt
+        from powercrud.task_coordinator.models import Attempt, Execution, Resource
+        from powercrud.task_coordinator.retirement import retire_execution
 
         books = [self._book("First committed book"), self._book("Second committed book")]
         ids = [book.pk for book in books]
@@ -1129,7 +1129,7 @@ class SampleBookBulkLifecycleTests(TransactionTestCase):
         """Run the stop journey on the configured writable PostgreSQL alias."""
         from django.db import connection
         from psycopg import IsolationLevel
-        from task_coordinator.models import CoordinationLock
+        from powercrud.task_coordinator.models import CoordinationLock
 
         if connection.vendor != "postgresql":
             self.skipTest("This automated Stop test is verified only on PostgreSQL.")
@@ -1148,7 +1148,7 @@ class SampleBookBulkLifecycleTests(TransactionTestCase):
     def _exercise_author_stop(self, *, stop_in_preparation=False):
         """Submit and deliver a genre edit, then stop it at the first write."""
         from concurrent.futures import ThreadPoolExecutor
-        from task_coordinator.relationships import RelationshipGuard
+        from powercrud.task_coordinator.relationships import RelationshipGuard
 
         authors = [self.author, Author.objects.create(name="Second lifecycle author")]
         genre = Genre.objects.create(name="Stop demonstration genre")
@@ -1365,7 +1365,7 @@ class SampleBookBulkLifecycleTests(TransactionTestCase):
 
     def test_configured_custom_backend_refuses_background_submission(self):
         """Refuse a background route explicitly configured with a custom backend."""
-        from task_coordinator.models import PendingAccess
+        from powercrud.task_coordinator.models import PendingAccess
 
         self._configure_database_book_worker()
         books = [self._book("First custom update"), self._book("Second custom update")]

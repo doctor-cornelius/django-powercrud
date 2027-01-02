@@ -34,9 +34,9 @@ def test_database_bulk_post_defers_real_delivery(settings, monkeypatch, client, 
     from powercrud.async_manager import AsyncManager
     from sample.models import Author, Genre
     from sample.views import AuthorCRUDView
-    from task_coordinator.config import CoordinatorConfig
-    from task_coordinator.exceptions import SubmissionRejected
-    from task_coordinator.models import CoordinationLock, Execution, PendingAccess, Resource
+    from powercrud.task_coordinator.config import CoordinatorConfig
+    from powercrud.task_coordinator.exceptions import SubmissionRejected
+    from powercrud.task_coordinator.models import CoordinationLock, Execution, PendingAccess, Resource
 
     if connection.vendor != "postgresql":
         pytest.skip("Database coordination requires PostgreSQL")
@@ -137,7 +137,7 @@ def test_database_bulk_post_defers_real_delivery(settings, monkeypatch, client, 
 
         monkeypatch.setattr(type(broker), "enqueue", fail_enqueue)
     if boundary in {"prepare_refusal", "prepare_commit_error"}:
-        from task_coordinator import database_execution
+        from powercrud.task_coordinator import database_execution
 
         prepare = database_execution.prepare_execution
 
@@ -201,7 +201,7 @@ def test_database_bulk_post_defers_real_delivery(settings, monkeypatch, client, 
             execution.refresh_from_db()
             assert execution.claim_count == 1, "The actual uncertain delivery must admit its first attempt"
         if boundary == "dependent_mismatch":
-            from task_coordinator.models import AttemptGate
+            from powercrud.task_coordinator.models import AttemptGate
 
             original_write = router.db_for_write
             through = Author.genres.through
@@ -270,12 +270,12 @@ def test_database_coordinator_bypasses_read_router(settings, monkeypatch):
     from django.utils import timezone
     from powercrud.async_manager import AsyncManager
     from sample.models import Genre
-    from task_coordinator import models
-    from task_coordinator.database_execution import (
+    from powercrud.task_coordinator import models
+    from powercrud.task_coordinator.database_execution import (
         StopRequested, claim_execution, guarded_attempt, prepare_execution, record_attempt_end,
         recover_expired_attempt, release_fenced_execution, request_stop, validate_database_alias,
     )
-    from task_coordinator.types import ExecutionRef, TaskIdentity
+    from powercrud.task_coordinator.types import ExecutionRef, TaskIdentity
 
     if connection.vendor != "postgresql":
         pytest.skip("Database coordination requires PostgreSQL")
@@ -337,8 +337,8 @@ def test_database_coordinator_runs_builtin_bulk_update(settings, monkeypatch, cl
     from powercrud.tasks import bulk_update_task
     from sample.models import Genre
     from sample.views import GenreCRUDView
-    from task_coordinator.config import CoordinatorConfig
-    from task_coordinator.models import AttemptGate, CoordinationLock, Execution
+    from powercrud.task_coordinator.config import CoordinatorConfig
+    from powercrud.task_coordinator.models import AttemptGate, CoordinationLock, Execution
 
     if connection.vendor != "postgresql":
         pytest.skip("Database coordination requires PostgreSQL")
@@ -367,6 +367,19 @@ def test_database_coordinator_runs_builtin_bulk_update(settings, monkeypatch, cl
             return update_progress(self, task_name, progress, *args, **kwargs)
 
         monkeypatch.setattr(AsyncManager, "update_progress", fail_final_report)
+    if alias != "default":
+        from powercrud.task_coordinator.exceptions import AsyncConfigurationError
+
+        with monkeypatch.context() as mismatched_router:
+            mismatched_router.setattr(router, "db_for_write", lambda model, **hints: "default")
+            with pytest.raises(AsyncConfigurationError, match="configured coordinator write database"):
+                manager.launch_async_task(
+                    bulk_update_task, "sample.Genre", [genre.pk], None, ["name"], ["name"],
+                    [{"field": "name", "value": "Wrong database", "info": {}}],
+                    conflict_ids={"sample.Genre": {genre.pk}}, sync=False, ack_failure=True,
+                )
+        assert not Execution.objects.exists(), "A mismatched write alias must be refused before registration"
+
     key = manager.launch_async_task(
         bulk_update_task, "sample.Genre", [genre.pk], None, ["name"], ["name"],
         [{"field": "name", "value": "After database bulk update", "info": {}}],
@@ -399,6 +412,8 @@ def test_database_coordinator_runs_builtin_bulk_update(settings, monkeypatch, cl
     with CaptureQueriesContext(writer) as executed:
         result = worker(*delivery["args"], **delivery["kwargs"])
     if alias != "default":
+        selects = [entry["sql"].lower() for entry in executed if entry["sql"].lstrip().lower().startswith("select ")]
+        assert any(Genre._meta.db_table in sql for sql in selects), "The worker must load the selection on the named writer"
         updates = [entry["sql"].lower() for entry in executed if entry["sql"].lstrip().lower().startswith("update ")]
         assert any(Genre._meta.db_table in sql for sql in updates), "The named writer must execute the business update"
         assert any(AttemptGate._meta.db_table in sql and "committed_at" in sql for sql in updates), "The same named writer must execute the gate update"
@@ -496,8 +511,8 @@ def test_two_books_share_a_genre_in_one_q2_job(blocked, settings, monkeypatch):
 
     from powercrud.async_manager import AsyncManager
     from sample.models import Author, Book, Genre
-    from task_coordinator.database_resources import resource_key
-    from task_coordinator.models import CoordinationLock, Resource
+    from powercrud.task_coordinator.database_resources import resource_key
+    from powercrud.task_coordinator.models import CoordinationLock, Resource
 
     if connection.vendor != "postgresql":
         pytest.skip("Database-backed q2 relationship coverage uses PostgreSQL")

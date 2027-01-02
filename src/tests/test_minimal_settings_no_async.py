@@ -82,7 +82,7 @@ def test_explicit_launch_reports_missing_q2_without_task_state(settings, tmp_pat
         pytest.skip("This case requires the isolated environment without django-q2.")
     _assert_q2_absent()
 
-    from task_coordinator.q2 import Q2Adapter
+    from powercrud.task_coordinator.q2 import Q2Adapter
     from powercrud.async_manager import AsyncConfigurationError, AsyncManager
 
     settings.POWERCRUD_SETTINGS = {"ASYNC_ENABLED": True}
@@ -96,7 +96,7 @@ def test_explicit_launch_reports_missing_q2_without_task_state(settings, tmp_pat
     task_key = "missing-django-q2"
     conflicts = {Author._meta.label: {1}}
     with patch.object(Q2Adapter, "submit") as submit:
-        with pytest.raises(AsyncConfigurationError, match="django-q2 is not installed"):
+        with pytest.raises(AsyncConfigurationError, match=r"install django-powercrud\[async\]"):
             manager.launch_async_task(str, task_key=task_key, conflict_ids=conflicts)
         submit.assert_not_called()
     assert manager.get_task_identity(task_key) is None, "Failed validation must not retain an identity."
@@ -105,16 +105,15 @@ def test_explicit_launch_reports_missing_q2_without_task_state(settings, tmp_pat
     assert not manager.check_conflict(conflicts), "Failed validation must leave the resource unreserved."
 
 
-def test_explicit_async_use_reports_missing_coordinator():
-    """Fail before constructing a manager or accessing any task state."""
+def test_explicit_async_use_reports_missing_q2():
+    """Fail with installation guidance when q2 is unavailable."""
     if os.environ.get("POWERCRUD_TEST_BLOCK_ASYNC_IMPORTS") != "1":
-        pytest.skip("This case requires blocked imports for the optional distributions.")
+        pytest.skip("This case requires blocked django-q2 imports.")
 
     from powercrud.async_manager import AsyncConfigurationError, AsyncManager
 
     with pytest.raises(AsyncConfigurationError, match=r"install django-powercrud\[async\]"):
         AsyncManager().launch_async_task(str)
-    assert "task_coordinator" not in sys.modules, "Sync startup must work without the coordinator."
     assert "django_q" not in sys.modules, "Sync startup must work without django-q2."
 
 

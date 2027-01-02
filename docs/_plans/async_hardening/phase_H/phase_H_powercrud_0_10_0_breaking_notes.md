@@ -1,0 +1,10 @@
+- Remove `CLEANUP_GRACE_PERIOD`, `MAX_TASK_DURATION` and `CLEANUP_SCHEDULE_INTERVAL` and replace `CONFLICT_TTL` with `TASK_COORDINATOR_TIMING["QUEUE_WAIT"]`. Replace these removed methods: `add_conflict_ids()`, `remove_conflict_ids()`, `add_active_task()`, `remove_active_task()`, `get_active_tasks()`, `is_active_task()`, `clear_expired_progress_keys()` and `validate_cache_backend()`. [Deprecations](https://doctor-cornelius.github.io/django-powercrud/reference/deprecations/#async-settings-and-manager-methods)
+- Background bulk jobs refuse custom persistence backends. If you carry forward a 0.9.18 background view with custom persistence, switch it to the built-in writer or move your custom writes to a synchronous view.
+- With coordination configured, a synchronous `persist_bulk_update()` override must set `database_cooperating_bulk_persistence = True` and use a cooperating writer.
+- Guarded deletes bypass custom `delete()` methods. Move validation to `before_protected_delete()` and declare the related models reached by the delete.
+- Related writes, including many-to-many updates, must use the coordinator's database.
+- Synchronous bulk updates refuse many-to-many changes when the through table is routed to a different database, even without coordination.
+- Update copied progress templates and custom polling clients for the new JSON response and Stop request.
+- Staff and superusers need an explicit grant to view another user's job.
+- Dashboard formatters must be importable functions.
+- Task keys cannot be reused within a namespace.

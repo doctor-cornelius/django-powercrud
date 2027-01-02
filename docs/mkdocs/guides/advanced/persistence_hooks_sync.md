@@ -143,73 +143,52 @@ This hook is for **sync bulk update**. Bulk delete is separate, and async bulk u
 
 ---
 
-## 8. A small sync bulk-service example
+## 8. Keep custom validation separate from the write
 
-The sample app includes a tutorial-oriented bulk service:
+Use a service to validate the proposed changes and return the normal bulk error payload if validation fails. Hand successful changes to the built-in writer so it can apply the same database protection as other PowerCRUD writes.
 
-```python
-from powercrud.bulk_persistence import (
-    BulkUpdateExecutionContext,
-    DefaultBulkUpdatePersistenceBackend,
-)
-
-
-class BookBulkUpdateService:
-    """Small example service used by the sync bulk tutorial."""
-
-    def apply(
-        self,
-        *,
-        queryset,
-        bulk_fields,
-        fields_to_update,
-        field_data,
-        context,
-        progress_callback=None,
-    ):
-        return DefaultBulkUpdatePersistenceBackend().persist_bulk_update(
-            queryset=queryset,
-            bulk_fields=bulk_fields,
-            fields_to_update=fields_to_update,
-            field_data=field_data,
-            context=context,
-            progress_callback=progress_callback,
-        )
-```
-
-This example still uses PowerCRUD's built-in bulk update behavior. The point is that your app now has one clear bulk-write hook where extra orchestration can live.
-
----
-
-## 9. Wiring sync bulk into `BookCRUDView`
+## 9. Wire a cooperating synchronous view {#9-wire-a-cooperating-synchronous-view}
 
 ```python
-from sample.services import BookBulkUpdateService
+from neapolitan.views import CRUDView
+from powercrud.mixins import PowerCRUDAsyncMixin
+
+from .models import Book
 
 
-class BookCRUDView(SampleCRUDMixin):
+class BookView(PowerCRUDAsyncMixin, CRUDView):
+    model = Book
+    base_template_path = "catalogue/base.html"
+    use_htmx = True
+    use_modal = True
+    fields = ["title", "pages"]
+    bulk_fields = ["pages"]
+    bulk_async = False
+    database_cooperating_bulk_persistence = True
+
     def persist_bulk_update(
-        self,
-        *,
-        queryset,
-        fields_to_update,
-        field_data,
-        progress_callback=None,
+        self, *, queryset, fields_to_update, field_data, progress_callback=None
     ):
-        return BookBulkUpdateService().apply(
+        if any(
+            field["field"] == "pages" and int(field["value"]) < 10
+            for field in field_data
+        ):
+            return {
+                "success": False,
+                "success_records": 0,
+                "errors": [("pages", ["A book must have at least ten pages."])],
+            }
+        return super().persist_bulk_update(
             queryset=queryset,
-            bulk_fields=list(self.bulk_fields),
             fields_to_update=fields_to_update,
             field_data=field_data,
-            context=self._build_bulk_update_execution_context(
-                queryset=queryset,
-                mode="sync",
-            ),
             progress_callback=progress_callback,
         )
 ```
 
-This keeps the view logic simple while giving your app one bulk-update service to grow later.
+The flag tells PowerCRUD that the override cooperates with the database guard. This hook validates the submitted value before writing anything. With no custom backend path, the parent hook uses the built-in writer and applies its guard when a coordinator alias is configured. The flag itself acquires no reservation. See the [sample's synchronous Books view](../../reference/sample_app.md) for a fuller validation service.
+
+See [Guarded deletes](../bulk_edit_sync.md#guarded-deletes) for delete validation and supported relationships.
 
 ### Validation errors in service-owned bulk writes
 

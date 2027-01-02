@@ -60,9 +60,9 @@ def test_g4_bulk_cost(client, settings, monkeypatch, request, kind, size):
     from django_q.signing import SignedPackage
     from django_q.worker import worker
     from sample.models import Author, Book, Genre
-    from task_coordinator.manager import TaskCoordinator
+    from powercrud.task_coordinator.manager import TaskCoordinator
     from redis import Redis
-    import task_coordinator
+    from powercrud import task_coordinator
 
     database = os.environ["POWERCRUD_G4"] == "database"
     root = Path(__file__).resolve().parents[2]
@@ -96,7 +96,7 @@ def test_g4_bulk_cost(client, settings, monkeypatch, request, kind, size):
         ),
     }
     if database:
-        from task_coordinator.models import CoordinationLock
+        from powercrud.task_coordinator.models import CoordinationLock
 
         CoordinationLock.objects.get_or_create(pk=1)
     monkeypatch.setattr("sample.models.time", SimpleNamespace(sleep=lambda _: None))

@@ -5,11 +5,11 @@ if os.environ.get("POWERCRUD_TEST_BLOCK_ASYNC_IMPORTS") == "1":
     from importlib.abc import MetaPathFinder
 
     class AsyncImportGuard(MetaPathFinder):
-        """Exercise synchronous startup without either optional package."""
+        """Exercise synchronous startup without django-q2."""
 
         def find_spec(self, fullname, path=None, target=None):
             """Make imports fail as they would in a base installation."""
-            if fullname.partition(".")[0] in {"task_coordinator", "django_q"}:
+            if fullname.partition(".")[0] == "django_q":
                 raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
             return None
 

@@ -49,7 +49,7 @@ Search scope was `packages/django-task-coordinator`, `src` and `docs/mkdocs`. Ea
 - Inventory all producers, namespaces, broker routes, worker and monitor processes. Block new coordinated submissions and pause schedules that launch them.
 - Account for queued, already-dequeued, running, retryable and suppressed deliveries, including locked or unacknowledged receipts and copies in worker or monitor queues. For Redis, account for lost workers after admission as well as messages still queued.
 - Reconcile interrupted acquisition, handover, release and external cleanup, including cleanup left pending after release. Keep unexplained receipts and inconsistent closure evidence for investigation. Release stranded protection only after proving the old writer exited or was durably fenced and identifying the exact owner and generation.
-- Capture the drain evidence before replacing old processes. Phase H owns the maintenance-window rehearsal and rollback checks. [Phase H cutover](../0_async_hardening-notes.md#phase-h--validate-rehearse-and-release)
+- Capture the drain evidence before replacing old processes. Phase H covers the 0.9.19 upgrade and downgrade check and downstream instructions. [Phase H checklist](../0_async_hardening-plan.md#phase-h--validate-and-release)
 
 ## Proposed retentions
 

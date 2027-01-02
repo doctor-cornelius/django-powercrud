@@ -3,7 +3,7 @@
 PowerCRUD has two server-side pytest suites with separate Django settings and coverage data:
 
 - **PowerCRUD consumer suite** covers CRUD behavior, sample flows, template packs, management commands, and compatibility with public PowerCRUD imports and URLs. Root pytest discovery selects `src/tests` and `src/sample/tests`.
-- **Coordinator suite** covers reusable async task coordination in `packages/django-task-coordinator/tests/coordinator_tests`. It uses its own settings, test app, models and fixtures. Select it with `runtests` or `pytest-coordinator.ini`.
+- **Coordinator suite** covers reusable async task coordination in `src/coordinator_tests`. It uses its own settings, test app, models and fixtures. Select it with `runtests` or `pytest-coordinator.ini`.
 
 The suites run in separate pytest processes because they use different Django settings and installed apps. The known minimal-settings test also runs in its own process. Browser tests remain part of the existing Playwright workflow.
 
@@ -36,13 +36,25 @@ The supported development workflow uses the existing Django container. From the 
 
 The minimal-settings selection exercises synchronous behaviour without registering the q2 Django app. The normal test image still has the dependency installed. The explicit dependency-absence test requires an isolated interpreter without django-q2 and is skipped in the standard run. Set `POWERCRUD_TEST_REQUIRE_Q2_ABSENT=1` in that isolated interpreter and run the focused minimal-settings command below.
 
+## Manual SQL Server acceptance
+
+Run this from the repository root on a Linux x86-64 Docker host:
+
+```bash
+./scripts/test_sqlserver.sh
+```
+
+The command starts the opt-in SQL Server Developer Edition service and pinned Python test runner in their own Compose project. It uses a dedicated test database, fails on skipped required checks, and removes the containers and test data when it exits. The command accepts the Microsoft container and ODBC driver license terms as part of setup.
+
+Run this check before releases that change coordinator or bulk-write paths and after major Django or mssql-django upgrades. It runs manually outside CI.
+
 ## Focused tests and settings
 
 Test paths and node IDs are relative to the repository root, including when the runner is started through the container wrapper. With no `--suite`, the runner infers ownership from the paths. It normalizes directory spellings such as `./`, trailing slashes, and `..` before checking ownership, while preserving pytest node selectors. The coordinator directory itself selects the coordinator suite.
 
 ```bash
 # Coordinator path: automatically uses coordinator settings and coverage
-./runproj exec "./runtests --pytest packages/django-task-coordinator/tests/coordinator_tests/test_lifecycle.py"
+./runproj exec "./runtests --pytest src/coordinator_tests/test_lifecycle.py"
 
 # PowerCRUD path: automatically uses consumer settings
 ./runproj exec "./runtests --pytest src/tests/test_async_compatibility.py"
@@ -132,4 +144,4 @@ The commands above run from the repository root in an environment with the proje
 - For the supported template-pack acceptance matrix, see [Testing and accepting a template pack](../template_packs/testing-and-acceptance.md).
 - GitHub Actions runs the Python/Django compatibility matrix and the blocking browser smoke workflow. Local runner behavior and workflow configuration do not imply that a CI run has passed.
 
-The async browser checks exercise controlled polling and open a saved failure from the task list in DaisyUI and Bootstrap. The Phase D walkthrough uses the normal Compose worker to verify actual job delivery separately.
+The async browser checks exercise controlled polling and open a saved failure from the task list in DaisyUI and Bootstrap. To check actual delivery, run a separate q2 worker with the same database and queue settings as the sample and submit a background bulk edit.

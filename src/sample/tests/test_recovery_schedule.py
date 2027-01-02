@@ -16,8 +16,10 @@ def test_recovery_schedule_check_and_installation():
     rows = Schedule.objects.filter(func=schedules.RECOVERY_FUNCTION)
     check = schedules.check_recovery_schedule
     assert check(databases=[]) == [], "Checks on unrequested databases must skip the schedule query"
-    assert check(databases=["default"]), "A missing schedule must warn"
-    call_command("install_recovery_schedule")
+    warning, = check(databases=["default"])
+    assert warning.id == "powercrud.W002", "Recovery must have its own check ID"
+    assert "pcrud_install_recovery_schedule" in warning.hint, "The hint must name the packaged command"
+    call_command("pcrud_install_recovery_schedule")
     row = rows.get()
     assert row.minutes == 5, "The default interval must be five minutes"
     assert check(databases=["default"]) == [], "An installed schedule must pass"

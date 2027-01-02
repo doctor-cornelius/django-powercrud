@@ -21,9 +21,9 @@ PowerCRUD extends [`Neapolitan`](https://github.com/carltongibson/neapolitan)’
 
 3. **Handle long-running work**  
 
-    - [Async Manager](guides/async_manager.md) explains locks, progress storage, and reusable helpers.  
+    - [Async Manager](guides/async_manager.md) shows how to launch, observe, and authorize PowerCRUD jobs.
     - [Bulk editing (async)](guides/bulk_edit_async.md) queues jobs through django-q2.  
-    - [Async Bulk Persistence](guides/advanced/persistence_hooks_async_bulk.md) shows how to keep sync and async bulk update behavior aligned.
+    - [Async Bulk Persistence](guides/advanced/persistence_hooks_async_bulk.md) explains when to use a synchronous custom persistence hook.
     - [Async dashboard add-on](guides/async_dashboard.md) persists lifecycle data.
 
 4. **Tune styling and behaviour**  
@@ -48,7 +48,7 @@ PowerCRUD extends [`Neapolitan`](https://github.com/carltongibson/neapolitan)’
 - Sortable tables with pagination and responsive column controls
 - Reactive filtering and search with M2M logic and custom queryset handling
 - Bulk edit and delete operations with atomic transactions and async processing
-- Async task management with progress tracking, conflict locks, and lifecycle monitoring
+- Background jobs with database reservations, live progress, and optional history
 - DaisyUI/Tailwind default styling, a supported Bootstrap 5 pack, and explicit template-pack extension points
 - Crispy forms integration and HTML5 widgets
 - Management commands for template bootstrapping and asset utilities
@@ -56,10 +56,7 @@ PowerCRUD extends [`Neapolitan`](https://github.com/carltongibson/neapolitan)’
 
 ## Async in brief
 
-1. View reserves locks and enqueues a worker.  
-2. Worker runs via django-q2, updates progress, and returns results.  
-3. Completion hook clears locks, emits lifecycle events, and optionally records dashboard rows.  
-4. Cleanup command or schedule reconciles anything stuck.
+PowerCRUD submits bulk jobs through [Task Coordinator](task-coordinator/index.md). The coordinator reserves records in the database, django-q2 runs the job, and PowerCRUD shows progress and the outcome. Start with [Bulk Editing (Async)](guides/bulk_edit_async.md) to configure your project.
 
 See [Async architecture](reference/async.md) for details.
 

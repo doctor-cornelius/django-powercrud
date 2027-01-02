@@ -999,8 +999,8 @@ class InlineEditingMixin:
             return metadata
 
         try:
-            from task_coordinator.database_resources import resource_key
-            from task_coordinator.models import Execution, Resource
+            from powercrud.task_coordinator.database_resources import resource_key
+            from powercrud.task_coordinator.models import Execution, Resource
 
             config = manager.get_coordination_config()
             alias = config.database_alias

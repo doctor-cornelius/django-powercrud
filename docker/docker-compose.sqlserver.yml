@@ -1,0 +1,33 @@
+services:
+  sqlserver:
+    profiles: [sqlserver]
+    image: mcr.microsoft.com/mssql/server:2022-latest@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: ${POWERCRUD_SQLSERVER_PASSWORD:?Use scripts/test_sqlserver.sh}
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -C -Q 'SELECT 1' -b"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+  tests:
+    profiles: [sqlserver]
+    image: powercrud-sqlserver-tests:local
+    build:
+      context: ..
+      dockerfile: docker/dockerfile_sqlserver_tests
+    depends_on:
+      sqlserver:
+        condition: service_healthy
+    working_dir: /project
+    volumes:
+      - ..:/project:ro
+    environment:
+      POWERCRUD_SQLSERVER_PASSWORD: ${POWERCRUD_SQLSERVER_PASSWORD:?Use scripts/test_sqlserver.sh}
+      DJANGO_SETTINGS_MODULE: tests.settings_sqlserver
+      POWERCRUD_Q2_HARD_KILL_TESTS: "1"
+      POWERCRUD_TEST_STATIC_ROOT: /tmp/powercrud-static
+      POWERCRUD_TEST_CACHE_DIR: /tmp/powercrud-cache
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONPATH: /project/src

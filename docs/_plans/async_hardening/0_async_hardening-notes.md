@@ -2,11 +2,11 @@
 
 ## Direction after Phase D
 
-The [roadmap](master.md) and [checklist](0_async_hardening-plan.md) set the sequence for independent packaging, lifecycle formalisation, database storage redesign, then a single production cutover. See the [review evaluation](review_post_D/review_evaluation.md) and [review decisions](review_post_D/review_decisions.md).
+The [roadmap](master.md) and [checklist](0_async_hardening-plan.md) set the sequence for independent packaging, lifecycle formalisation, database storage redesign, then artifact verification, an upgrade check and publication. See the [review evaluation](review_post_D/review_evaluation.md) and [review decisions](review_post_D/review_decisions.md).
 
 The coordinator owns reservations, attempts, leases, guarded writes, outcomes and reconciliation, with a narrow q2 adapter. PowerCRUD owns CRUD, application settings translation, legacy entry points and HTMX presentation. The authoritative store will use coordinator-owned database tables. Django cache remains available for non-authoritative progress, and Redis can still be used for caching and q2 delivery.
 
-Released-version exposure and an interim patch are outside this review. DDMS does not use PowerCRUD async. Its separate q2 schedules are outside the coordinator cutover.
+Released-version exposure and an interim patch are outside this review. DDMS does not use PowerCRUD async. Michael runs no PowerCRUD background jobs in production.
 
 ### Evidence carried forward
 
@@ -209,10 +209,10 @@ Run the opt-in q2 pre-commit test with the Phase H SQL Server Django settings an
 
 Update a stable page during F or G when its current text would actively
 mislead someone using the branch. Add deferred corrections and affected pages
-to this register as they are identified. H4 verifies each entry against the
+to this register as they are identified. H3 verifies each entry against the
 release design.
 
-| Deferred item | H4 disposition |
+| Deferred item | H3 disposition |
 | --- | --- |
 | F4 delegation in `reference/async.md` | Recheck task ownership, per-action grants, legacy tasks and host route responsibilities. |
 | F5 Request stop in `reference/async.md` | Recheck the supported write boundary, permissions and reported outcomes against the released modal and endpoint. |
@@ -233,32 +233,30 @@ release design.
 | PowerCRUD unresolved outcome message | Review the message shown when admission has closed and the task outcome is unknown. Use wording that directs the user to administrator assistance instead of reporting that status is unavailable. |
 | Late rollback without attempt-end evidence | Explain that a fenced rollback after unresolved closure still requires matching attempt-end evidence for ordinary release. While that evidence is missing, release requires the existing audited operator override with an actor, reason, and exact attempt and ownership checks. |
 | Database-backed handover configuration | Verify the coordinator and writer database aliases, write exclusion, attempt fencing and operator recovery against the Phase G design and Phase H evidence. |
-| Books custom persistence and background bulk updates | Correct the Books sample and `reference/sample_app.md`, audit dependent tests, benchmarks and docs, and include the verified 0.9.18 compatibility change in the Phase H upgrade guide. [Scope and evidence](#books-custom-backend-and-background-bulk-updates) |
-| Database coordination backend support and startup checks | Update coordinator installation and configuration, PowerCRUD configuration and its async guide, and the upgrade guide. List verified PostgreSQL and supported but unverified MySQL/MariaDB, Oracle and SQL Server, updating SQL Server if its manual H run passes. Explain that SQLite lacks the necessary row locks and that PowerCRUD runs synchronously with `POWERCRUD_SETTINGS['ASYNC_ENABLED'] = False` and the coordinator alias unset. Document the exact Read Committed setting for each backend and how to resolve each startup message, including how to silence warning `task_coordinator.W001`. |
-| G4 statement size and contention timing | The manual SQL Server acceptance criterion is a successful run at the default cap of 1,000 selected records, including a high-link-density delete. PowerCRUD's supported size remains 1,000 selected records. Larger selections are untested. Run 2,500 selected rows as exploratory characterization. One or more [remaining unchunked statements](phase_G/phase_G_g4_results.md#launch-preflight-follow-up-and-remaining-selection-sized-sql) are expected to exceed 2,100 binds even with the launch preflight's 500-bind budget. Record the first failure, the actual initial-resource count and the largest observed statement. The unchanged Django collector through-table delete binds selected record IDs plus through-row IDs. Exceeding 2,100 binds at the default cap is a predicted, unverified risk that the high-link-density case will test. Observe lock waits and overlapping active jobs. G4 tests covered NOWAIT refusal and clean ResourceContention under contention. Contention timings were unmeasured. |
+| Books custom persistence and background bulk updates | The sample and `reference/sample_app.md` already describe the split. Check both paths against the installed artifacts, audit dependent tests, benchmarks and docs, and include the verified 0.9.18 compatibility change in the upgrade guide. [Scope and evidence](#books-custom-backend-and-background-bulk-updates) |
+| Database coordination backend support and startup checks | Update coordinator installation and configuration, PowerCRUD configuration and its async guide, and the upgrade guide. List the verified PostgreSQL and SQL Server configurations and supported but unverified MySQL/MariaDB and Oracle. Link the pinned manual SQL Server acceptance setup. Explain that SQLite lacks the necessary row locks and that PowerCRUD runs synchronously with `POWERCRUD_SETTINGS['ASYNC_ENABLED'] = False` and the coordinator alias unset. Document the exact Read Committed setting for each backend and how to resolve each startup message, including how to silence warning `task_coordinator.W001`. |
+| G4 statement size and contention timing | Fix protected Collector deletion before the live SQL Server run. Verify the exact deletion boundary at 1,000 selected Books with about 1,500 links and separately above 2,048 links. Record bind counts, actual resources and exact survivors. Verify survivors and errors in the exploratory 2,500-row case. Record lock waits and overlap behaviour. [Phase H notes](phase_H/phase_H_notes.md#phase-h1--verify-concurrency-recovery-and-performance) |
 | Protected delete cascade declarations | Document in both packages' configuration and async guidance and the upgrade guide that every cascade on a protected delete path must be declared, including cascades to unprotected audit or history tables. |
 | PowerCRUD configuration and examples | Review the complete example, configuration reference, async reference, Async Manager guide and related sample paths against the installed release artifacts. |
+| Bulk form field-count headroom | H3.2 guidance now covers this in the synchronous and async bulk guides and the configuration reference. Django and PowerCRUD both default to 1,000, but the bulk form includes one field per selected row plus operation fields. Use 1,100 as an example for the default selection cap and allow more for forms that submit many many-to-many values. The sample app sets 10,000. [H1.3 evidence](phase_H/phase_H_notes.md#phase-h1--verify-concurrency-recovery-and-performance) |
 
-### Phase H — Validate, rehearse and release
+### Phase H — Validate and release
 
 #### Books custom backend and background bulk updates
 
 - At `cbcdec1a`, the reviewer confirmed that database-backed launch and worker admission reject a configured custom persistence backend and that launch marks custom persistence as lacking rollback evidence. Keep the refusal. A future supported contract would need separate approval and proof of write locking, commit evidence in the write transaction, and safe Stop and Retry. This follow-up is outside G5.2.
 - Source inspection of tag `0.9.18` confirmed that both Books views configured `sample.backends.BookBulkUpdateBackend`. The async view passed its path and config to `bulk_update_task`, which resolved it and called `persist_bulk_update` in async mode. The tagged PowerCRUD source has no guarded-callable check. No tagged build was run. Document in the upgrade guide that coordinated background bulk updates now require built-in saving and custom persistence can be used in a synchronous view.
-- Correct `BookCRUDView`, `PowerFieldBookCRUDView` and `reference/sample_app.md`. Keep the custom backend demo on a Book view with background editing off. Use built-in saving on the Books views that demonstrate background edits. Audit tests, benchmarks and docs for assumptions that either Books view runs its custom backend asynchronously.
+- `BookCRUDView` and `PowerFieldBookCRUDView` already use built-in saving for background edits. `SyncBookCRUDView` at `/sample/sync-book/` demonstrates the custom backend with background editing disabled. `reference/sample_app.md` describes the split. Verify these paths against the release artifacts and audit tests, benchmarks and docs for assumptions about asynchronous custom persistence.
 - **Manual 1,000-Book acceptance.** Use a view with built-in saving for the mixed author-and-genres edit. G4 used `/sample/bigbook/` with the custom backend disabled in test setup. Record the view and persistence configuration alongside the result. [G4 benchmark](../../../src/tests/bench_g4_bulk.py#L103)
 
 - In the manual SQL Server run with mssql-django, hold a released execution's row lock on one connection and dispatch completion through q2 on another. Capture the actual pyodbc diagnostic and verify that its native `(1222)` code produces a deferral without consuming pending obligations. Release the lock and verify that recovery settles the obligations. Record the SQL Server, ODBC driver and mssql-django versions and the diagnostic before clearing the backend warning.
 - On SQL Server with mssql-django, run recovery retirement discovery and a real ORM receipt scan. Verify the JSON route predicate, expiry comparison and lock behavior, a matching receipt blocking retirement, and compaction after receipt settlement. Inject discovery failure and record the returned summary. Record versions, aliases, SQL and observed outcomes.
 - Run the portable suite and use a documented PostgreSQL race command as release evidence. On PostgreSQL, exercise large overlapping bulk writes, rollback and timeouts. Reverify guarded outcomes and handover, delayed q2 delivery, and authorised progress and stop in the installed products. Record verified PostgreSQL configurations and benchmark against the pre-extraction implementation. Keep installed-artifact and real-worker evidence distinct from tests with injected faults.
-- Use a draft downstream upgrade guide for the H3 maintenance-window rehearsal. Block new coordinated submissions, pause only schedules that launch coordinated jobs, drain queued, running and retryable work including unacknowledged and suppressed deliveries, reconcile and verify the drain. Include database-backed identities issued before G3.1 that lack `database_timing`. Their leases still use the retained `CONFLICT_TTL`, one hour by default, so use the retained lease when checking that old attempts have settled. Stop old web and worker processes before starting their replacements. Rehearse the migrations, retained records and obsolete cache data handling, and the restart and re-enable sequence.
-- Before removing a legacy reader, inventory every producer, namespace, broker route, worker and monitor. Check broker queues and locked or unacknowledged receipts, including copies already in worker or monitor queues. Wait for active and retryable attempts to settle and reconcile interrupted cleanup, including cleanup pending after resource release. Keep unexplained receipts and inconsistent closure evidence for investigation. For stranded protection, record the old writer's exit or durable fence and verify the exact attempt and ownership generation before release. On Redis, an empty queue also requires accounting for dequeued work and workers lost after admission. Capture the drain evidence before stopping the old processes and rehearsing removal.
-- Rehearse rollback both before and after new tasks are accepted. Record whether migrations are additive, how to drain and reconcile the new store before restarting old processes, and how to preserve task outcomes and avoid duplicate delivery within q2's guarantees. Record any guide corrections and review the concurrency, compatibility, migration and simplification evidence before publication.
-- Rehearse rollback after the first retirement window with an actual `state="retired"`, `identity={}` row. Exercise the previous version's identity, status, recovery and delivery readers and verify the key reservation. Record which combinations remain safe and the required rollback procedure if the old readers cannot interpret the marker.
+- In H2, install released PowerCRUD 0.9.19 with representative application data, upgrade to the candidate artifacts, apply migrations, confirm the data is intact and complete one background job. Follow the documented downgrade to 0.9.19 and confirm that the app runs and application data is intact. Record package versions, exact schema steps, data checks and the job outcome.
 
-#### H4 — Update stable documentation before publication
+#### H3 — Update stable documentation before publication
 
-Start from the completed G design and reconcile claims with H1–H3 evidence.
+Start from the completed G design and reconcile claims with H1 and H2 evidence.
 
 1. **Coordinator documentation.** Add a dedicated `docs/mkdocs/task-coordinator/`
     section to the existing documentation site as the canonical guide. Keep the
@@ -266,8 +264,8 @@ Start from the completed G design and reconcile claims with H1–H3 evidence.
     release documentation. Explain the coordinator's responsibilities and
     django-q2's role in delivery, installation, migrations, settings, launch
     and observation APIs, and the runnable standalone example. Cover the
-    lifecycle and reported statuses, guarded transactions and WriteGuard
-    configuration, host access and delegation responsibilities for progress
+    lifecycle and reported statuses, guarded transactions and database resource
+    protection, host access and delegation responsibilities for progress
     routes, stop and cancellation, operator override, receipt recovery, and
     retry and safe replay. State intended database portability and identify
     the backends verified in H. Document remaining limitations, including
@@ -288,11 +286,7 @@ Start from the completed G design and reconcile claims with H1–H3 evidence.
     async setup where appropriate. Document cache use for progress display.
     Use *task*, *execution*, *attempt*, *resources* and *coordinator*
     consistently across both documentation sets.
-3. **Upgrade guide and release notes.** Finalise the guide used in H3 with
-    rehearsal corrections. Cover queues, schedules, migrations, old processes,
-    rollback, access to legacy tasks without a retained owner and the
-    many-to-many routing change. Prepare coordinator 0.x release notes and
-    PowerCRUD release notes that identify breaking changes.
+3. **Upgrade instructions and release notes.** Use the H2.5 evidence for the short upgrade instructions in the PowerCRUD release notes. Keep the verified downgrade sequence, including the coordinator history limitation, in the Phase H notes. List the breaking changes separately for the PowerCRUD release.
 4. **Acceptance and approval.** The implementer inventories every stable page
     that mentions async, coordination, WriteGuard, cache or q2 and records its
     review and disposition. Check settings tables against the release code.
@@ -302,14 +296,11 @@ Start from the completed G design and reconcile claims with H1–H3 evidence.
     historical descriptions of the cache-backed coordination store. Demonstrate
     from a clean install that a Django user can install the coordinator, run
     the standalone example and understand its guarantees and limitations
-    using the stable guide. Link the H3 rehearsal record, including any
-    rerun needed for substantive guide corrections. The user reviews the
-    coordinator introduction and the rehearsed upgrade guide before H5.
+    using the stable guide. Link the H2.5 upgrade evidence. Michael reviews the coordinator Overview before release.
 
-#### H5 — Publish the verified releases
+#### H4 — Bundle Task Coordinator in PowerCRUD 0.10.0
 
-Publish the coordinator after the design, upgrade evidence and H4 documentation
-are reviewed. Release PowerCRUD against that verified coordinator artifact.
+Bundle the coordinator in PowerCRUD and verify the trial artifacts and runtime. Michael reviews, merges to main and releases PowerCRUD. Verify the published package on Michael's request.
 
 ## Deferred execution options
 

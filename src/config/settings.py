@@ -63,7 +63,7 @@ INSTALLED_APPS = [
     "crispy_tailwind",
     # for async
     "django_q",
-    "task_coordinator",
+    "powercrud.task_coordinator",
     "django_redis",
     # project apps
     "powercrud",
@@ -203,6 +203,7 @@ DATABASES = {
 
 # django-q2 settings
 TASK_COORDINATOR_DATABASE_ALIAS = "default"
+TASK_COORDINATOR_TIMING = {"QUEUE_WAIT": 3600}  # 1 hour
 TASK_COORDINATOR_PROTECTED_RELATIONSHIPS = {
     "powercrud": (
         ("sample.Book", "author"),
@@ -235,9 +236,8 @@ POWERCRUD_SETTINGS = {
     "TAILWIND_SAFELIST_JSON_LOC": "sample/templates/sample/",
     # async settings
     "ASYNC_ENABLED": True,
-    "CONFLICT_TTL": 3600,  # 1 hour
     "PROGRESS_TTL": 7200,  # 2 hours
-    "CACHE_NAME": "default",  # Which cache from CACHES to use for async conflict/progress
+    "CACHE_NAME": "default",  # Cache alias for async progress and results
 }
 
 CACHES = {

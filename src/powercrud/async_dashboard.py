@@ -1,7 +1,7 @@
 """PowerCRUD compatibility exports for optional lifecycle tracking."""
 
 from powercrud.async_manager import AsyncManager
-from task_coordinator.tracking import AsyncDashboardConfig, ModelTrackingMixin
+from powercrud.task_coordinator.tracking import AsyncDashboardConfig, ModelTrackingMixin
 
 
 class ModelTrackingAsyncManager(ModelTrackingMixin, AsyncManager):

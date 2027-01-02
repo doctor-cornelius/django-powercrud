@@ -1,29 +1,17 @@
-"""Optional coordinator dependency at the PowerCRUD boundary."""
+"""Check for the optional q2 dependency at explicit PowerCRUD async entry points."""
 
-from django.core.exceptions import ImproperlyConfigured
+from importlib.util import find_spec
 
-try:
-    import task_coordinator
-except ModuleNotFoundError as error:
-    if error.name != "task_coordinator":
-        raise
-    task_coordinator = None
+from .task_coordinator.exceptions import AsyncConfigurationError, AsyncDisabledError
 
-coordinator_available = task_coordinator is not None
-
-if coordinator_available:
-    from task_coordinator.exceptions import AsyncConfigurationError, AsyncDisabledError
-else:
-    class AsyncConfigurationError(ImproperlyConfigured):
-        """Report async configuration errors in a synchronous installation."""
-
-    class AsyncDisabledError(AsyncConfigurationError):
-        """Report a disabled asynchronous launch."""
+__all__ = ["AsyncConfigurationError", "AsyncDisabledError", "require_q2"]
 
 
-def require_coordinator():
-    """Report how to enable async support before any task state is accessed."""
-    if not coordinator_available:
-        raise AsyncConfigurationError(
-            "django-task-coordinator is not installed; install django-powercrud[async]."
-        )
+def require_q2():
+    """Tell users how to enable background jobs before touching task state."""
+    try:
+        available = find_spec("django_q") is not None
+    except (ImportError, ValueError):
+        available = False
+    if not available:
+        raise AsyncConfigurationError("django-q2 is not installed; install django-powercrud[async].")
